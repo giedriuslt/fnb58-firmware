@@ -318,7 +318,11 @@ logic, host-tested); the board layer is `dac.rs`
   **Console probes**: `af` = full AFC commit (handshake path), `ad` =
   direct entry (no handshake), `ap` = ping sweep after entry (r257: the
   D- edge timeline after each ping, `edges: +t -t` in µs), `A5`/`A9`/
-  `A12` = set the AFC target and commit (r257; `A5` stops). Exchanges
+  `A12` = set the AFC target and commit (r257; `A5` stops); `Q5`/`Q9`/
+  `Q12`/`Q20` = the same for QC2 and `C<mV>` for a QC3 target (r259).
+  Bench, multi-protocol charger (r259): QC2 9 V and 12 V followed, 20 V
+  ignored (12 V-class charger); QC3 7.0, 10.55, 11.94 and 3.58 V
+  reached; AFC 9 V followed, 12 V refused. Exchanges
   log the wire envelope `[afc] wire ping= rx_lo= rx_hi= n=` (raw
   counts).
 - **The 12 V request (r252) is an fnb58 extension, not a reference

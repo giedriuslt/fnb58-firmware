@@ -2671,6 +2671,35 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             qc_task::commit_afc_direct();
             send_direct(b"[afc] console direct commit\r\n");
         }
+        // r259: QC2 fixed target + commit from the console (Q5 = stop/
+        // 5 V, Q9, Q12, Q20) — the QC2 screen's row choice and OK.
+        b'Q' if matches!(cmd, b"Q5" | b"Q9" | b"Q12" | b"Q20") => {
+            let idx = match cmd {
+                b"Q9" => 1,
+                b"Q12" => 2,
+                b"Q20" => 3,
+                _ => 0,
+            };
+            qc_task::TARGET.store(idx, Ordering::Relaxed);
+            qc_task::commit_fixed();
+            send_direct(b"[qc] console qc2 commit\r\n");
+        }
+        // r259: QC3 continuous target + commit, "C<mV>" (clamped to
+        // M3_MIN_MV..=M3_MAX_MV, snapped to the 200 mV step).
+        b'C' if cmd.len() > 1 && cmd[1..].iter().all(u8::is_ascii_digit) => {
+            let mut mv: u32 = 0;
+            for &c in &cmd[1..] {
+                mv = (mv * 10 + u32::from(c - b'0')).min(99_999);
+            }
+            let step = u32::from(qc_protocol::qc3::STEP_MV);
+            let mv = (mv / step * step).clamp(
+                u32::from(qc_task::M3_MIN_MV),
+                u32::from(qc_task::M3_MAX_MV),
+            ) as u16;
+            qc_task::M3_TARGET.store(mv, Ordering::Relaxed);
+            qc_task::commit_continuous();
+            send_direct(b"[qc] console qc3 commit\r\n");
+        }
         // r257: AFC target + commit from the console (A5 = stop/5 V,
         // A9, A12), the AFC screen's row choice and OK.
         b'A' if cmd == b"A5" || cmd == b"A9" || cmd == b"A12" => {
