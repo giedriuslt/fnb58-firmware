@@ -62,6 +62,10 @@ static SHOT_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// r225: console 'x' armed — advance one screen forward (the remote
 /// navigation the screenshot workflow drives: 'x' then 'shot').
 static NEXT_SCREEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// r261: console 'T' / 'T0'..'T5' armed - open the TRIGGER picker (0xFE)
+/// or a protocol page by its picker row (0..5); 0xFF = nothing armed.
+/// The screenshot workflow's way into the pages 'x' no longer reaches.
+static OPEN_TRIGGER: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
 /// r253: console 'bt' armed — flip the button click (the SET screen's
 /// BUTTON TONE row) and save it. Armed like 'x' because the save needs
 /// the settings store, which only the main loop holds; it is how the
@@ -751,6 +755,9 @@ async fn main(spawner: Spawner) {
     // r235: the PPS editors' held-button repeat (kws-x1's PPS_MV/A_REPEAT):
     // (button bit, dir, volts?, next-repeat ms).
     let mut pps_repeat: Option<(u8, i16, bool, u32)> = None;
+    // r261: the AVS editor's held-button repeat (kws-x1's AVS_MV_REPEAT,
+    // 500 mV): (button bit, dir, next-repeat ms).
+    let mut avs_repeat: Option<(u8, i16, u32)> = None;
     // LEXT probe: enable the 32.768 kHz crystal oscillator on PC14/PC15
     // and wait for its stable flag. If the board has the RTC crystal
     // footprint populated, lextstblf sets within a second; with nothing
@@ -971,6 +978,14 @@ async fn main(spawner: Spawner) {
         if ui.screen == Screen::Afc && !pd_task::BUSY.load(Ordering::Relaxed) {
             ui.draw_afc(&mut lcd).await;
         }
+        // r261: the TRIGGER picker and the AVS page - same gate (the
+        // picker's identity redraws on cursor/status change only).
+        if ui.screen == Screen::Trigger && !pd_task::BUSY.load(Ordering::Relaxed) {
+            ui.draw_trigger(&mut lcd).await;
+        }
+        if ui.screen == Screen::Avs && !pd_task::BUSY.load(Ordering::Relaxed) {
+            ui.draw_avs(&mut lcd, &pd_task::VIEW).await;
+        }
         // r199: the ripple screen — same BUSY gate (the capture itself
         // is DMA-driven and needs no executor; only the draw blocks).
         if ui.screen == Screen::Ripple && !pd_task::BUSY.load(Ordering::Relaxed) {            // kws-x1 main.rs:1282-1286: take the latest capture unless
@@ -1024,6 +1039,24 @@ async fn main(spawner: Spawner) {
         if NEXT_SCREEN.swap(false, Ordering::Relaxed) {
             ui.enter(&mut lcd, crate::ui::next_screen(ui.screen, 1)).await;
             sender.push(b"[ui] advanced\r\n");
+        }
+        // r261: console 'T' / 'T<row>' - the picker or a protocol page.
+        match OPEN_TRIGGER.swap(0xFF, Ordering::Relaxed) {
+            0xFF => {}
+            0xFE => {
+                ui.trig_pick = false;
+                ui.enter(&mut lcd, Screen::Trigger).await;
+                sender.push(b"[ui] trigger\r\n");
+            }
+            row => {
+                if let Some(&protocol) =
+                    trigger_core::menu::Protocol::ALL.get(usize::from(row))
+                {
+                    ui.trig_sel = protocol;
+                    ui.enter(&mut lcd, crate::ui::protocol_screen(protocol)).await;
+                    sender.push(b"[ui] trigger page\r\n");
+                }
+            }
         }
 
         // r253: console 'bt' — flip the button click and save it: the
@@ -1090,6 +1123,8 @@ async fn main(spawner: Spawner) {
                     Screen::Qc => ui.draw_qc(&mut lcd).await,
                     Screen::Qc3 => ui.draw_qc3(&mut lcd).await,
                     Screen::Afc => ui.draw_afc(&mut lcd).await,
+                    Screen::Trigger => ui.draw_trigger(&mut lcd).await,
+                    Screen::Avs => ui.draw_avs(&mut lcd, &pd_task::VIEW).await,
                     Screen::Ripple => {
                         let reference = Some(ripple::REFERENCE.load(Ordering::Relaxed));
                         // fresh=true: the shot forces the plot redraw.
@@ -1123,6 +1158,16 @@ async fn main(spawner: Spawner) {
             } else if (now_ms.wrapping_sub(next_ms) as i32) >= 0 {
                 ui.pps_step(volts, dir, if volts { 100 } else { 250 });
                 pps_repeat = Some((bit, dir, volts, now_ms.wrapping_add(150)));
+            }
+        }
+        // r261: the AVS editor's held repeat - 500 mV every 150 ms after
+        // a 500 ms delay.
+        if let Some((bit, dir, next_ms)) = avs_repeat {
+            if ui.screen != Screen::Avs || !ui.avs_focus || held & bit == 0 {
+                avs_repeat = None;
+            } else if (now_ms.wrapping_sub(next_ms) as i32) >= 0 {
+                ui.avs_step(i32::from(dir) * i32::from(trigger_core::avs::REPEAT_MV));
+                avs_repeat = Some((bit, dir, now_ms.wrapping_add(150)));
             }
         }
 
@@ -1251,6 +1296,27 @@ async fn main(spawner: Spawner) {
                         ui.force_repaint();
                         sender.push(b"[en] reset
 ");
+                    } else if ui.screen == Screen::Avs {
+                        // r261: the AVS request (the voltage editor's OK).
+                        // Like PPS it needs the live session's Selection.
+                        // UNTESTED on hardware (no AVS charger yet).
+                        if pd_task::SESSION_ACTIVE.load(Ordering::Relaxed) {
+                            pd_task::commit_avs(ui.avs_mv);
+                            let mut d = [0u8; 32];
+                            let mut n = 0;
+                            for &b in b"[pd] avs req=" {
+                                d[n] = b;
+                                n += 1;
+                            }
+                            n = push_dec(&mut d, n, u32::from(ui.avs_mv));
+                            for &b in b"mV\r\n" {
+                                d[n] = b;
+                                n += 1;
+                            }
+                            sender.push(&d[..n]);
+                        } else {
+                            sender.push(b"[pd] avs: no session\r\n");
+                        }
                     } else if ui.screen == Screen::Pd {
                         // r235: the PPS request (the amps editor's OK).
                         if pd_task::SESSION_ACTIVE.load(Ordering::Relaxed) {
@@ -1364,6 +1430,15 @@ async fn main(spawner: Spawner) {
                             None => sender.push(b"[cal] ok\r\n"),
                         }
                     }
+                }
+                Press::AvsVolts(dir) => {
+                    // r261: the AVS voltage editor (100 mV per press).
+                    ui.avs_step(i32::from(dir) * i32::from(trigger_core::avs::STEP_MV));
+                    avs_repeat = Some((
+                        if dir > 0 { 1u8 << buttons::RIGHT } else { 1u8 << buttons::LEFT },
+                        dir,
+                        now_ms.wrapping_add(500),
+                    ));
                 }
                 Press::PpsVolts(dir) => {
                     // r235: the PPS voltage editor (±20 mV per press).
@@ -2356,6 +2431,32 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
         b'x' => {
             NEXT_SCREEN.store(true, Ordering::Relaxed);
             send_direct(b"[ui] advance armed\r\n");
+        }
+        // r261: 'T' opens the TRIGGER picker, 'T0'..'T5' a protocol page
+        // by its row (PD FIXED, PD PPS, PD AVS, QC 2.0, QC 3.0, AFC).
+        b'T' if cmd.len() == 1 => {
+            OPEN_TRIGGER.store(0xFE, Ordering::Relaxed);
+            send_direct(b"[ui] trigger armed\r\n");
+        }
+        b'T' if cmd.len() == 2 && (b'0'..=b'5').contains(&cmd[1]) => {
+            OPEN_TRIGGER.store(cmd[1] - b'0', Ordering::Relaxed);
+            send_direct(b"[ui] trigger page armed\r\n");
+        }
+        // r261: an SPR AVS request from the console, "V<mV>" (the AVS
+        // page's OK; snapped down to the 100 mV step - the engine refuses
+        // a voltage outside the advertised range and logs it).
+        b'V' if cmd.len() > 1 && cmd[1..].iter().all(u8::is_ascii_digit) => {
+            let mut mv: u32 = 0;
+            for &c in &cmd[1..] {
+                mv = (mv * 10 + u32::from(c - b'0')).min(99_999);
+            }
+            let mv = (mv / 100 * 100).min(u32::from(u16::MAX)) as u16;
+            if pd_task::SESSION_ACTIVE.load(Ordering::Relaxed) {
+                pd_task::commit_avs(mv);
+                send_direct(b"[pd] console avs commit\r\n");
+            } else {
+                send_direct(b"[pd] avs: no session\r\n");
+            }
         }
         // r225: arm one screen advance (consumed by the main loop's
         // next tick — remote navigation for the screenshot workflow).

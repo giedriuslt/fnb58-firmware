@@ -92,49 +92,9 @@ impl fusb302_pd::phy::Platform for FnbPlatform {
     }
 }
 
-/// The FNB58's sink policy: a meter/tester powered from VBUS only, USB data
-/// not wired to the charger, no battery. The engine requests the target
-/// object's Maximum Current up to MAX_CURRENT_MA.
-pub struct FnbLimits;
-impl pd_protocol::pd_spr::Limits for FnbLimits {
-    // No VID, no metadata (USB PD section 6.1.5, 7.19.4.1).
-    const SINK_IDENTITY: pd_protocol::pd_spr::SinkIdentity =
-        pd_protocol::pd_spr::SinkIdentity::UNASSIGNED;
-    const SESSION_POLICY: pd_protocol::pd_spr::SessionPolicy =
-        pd_protocol::pd_spr::SessionPolicy {
-            pps_status_settle_ms: 300,
-            query_settle_ms: 500,
-            status_min_interval_ms: 200,
-            retry_delay_ms: 100,
-            pps_expiry_grace_ms: 5_000,
-            pps_status_max_deferrals: 3,
-            query_max_deferrals: 3,
-        };
-    const MAX_REQUEST_MV: u32 = 20_000;
-    // 3.3 V is the lowest SPR PPS voltage the library accepts.
-    const MIN_PPS_MV: u32 = 3_300;
-    const MAX_PPS_MV: u32 = 21_000;
-    // r171 (user directive): the boot contract is 5 V. The r170 I2C fix
-    // makes the Request land inside the charger's window, so the boot
-    // session completes a contract instead of spiraling into Hard Resets
-    // (the old reason for the 20 s source-window deferral is gone). The
-    // PPS screen's voltage selection arms the higher targets per request.
-    const TARGET_MV: u32 = 5_000;
-    // Smallest Fixed PDO Maximum Current this sink accepts (100 mA class).
-    const REQUEST_MA: u32 = 100;
-    // Fixed Requests ask for the object's Maximum Current up to this value.
-    const MAX_CURRENT_MA: u32 = 12_000;
-    // The charger-facing port has no USB data path to the charger.
-    const USB_COMMUNICATIONS_CAPABLE: bool = false;
-    const NO_USB_SUSPEND: bool = true;
-    // The tester works at vSafe5V; no higher-capability claim yet.
-    const HIGHER_CAPABILITY: bool = false;
-    const UNCONSTRAINED_POWER: bool = false;
-    // Powered from VBUS only: no battery, no own supply (Table 6.61 bit 1).
-    const SINK_POWER_MODES: u8 = 0b0000_0010;
-    const FIXED_TARGETS: &'static [u16] = &[5_000, 9_000, 12_000, 15_000, 20_000];
-    const PPS_REFRESH_MS: u64 = 4_000;
-}
+/// The FNB58's sink policy (r261: moved to trigger-core so the host
+/// tests check the real limits; SPR AVS on there).
+pub use trigger_core::limits::FnbLimits;
 
 pub type Session<'a, B, D, C> = fusb302_pd::phy::Session<'a, B, D, C, FnbPlatform>;
 

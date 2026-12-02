@@ -62,6 +62,15 @@ pub static DESIRED_MV: AtomicU16 = AtomicU16::new(5000);
 /// preview() validates against the engine's own offered range.
 pub static DESIRED_MA: AtomicU16 = AtomicU16::new(1000);
 pub static DESIRED_PPS: AtomicBool = AtomicBool::new(false);
+/// r261: the AVS request the AVS page commits (DESIRED_MV carries the
+/// voltage; the engine derives the operating current from the APDO). At
+/// most one of DESIRED_PPS / DESIRED_AVS is set.
+pub static DESIRED_AVS: AtomicBool = AtomicBool::new(false);
+
+/// r261: the established contract's supply kind, published by the control
+/// closure on every poll: 0 fixed, 1 PPS, 2 AVS, 0xFF none. The AVS page's
+/// ACTIVE row and the TRIGGER picker read it.
+pub static CONTRACT_KIND: AtomicU8 = AtomicU8::new(0xFF);
 
 /// r229: the advertised FIXED profiles of the last caps (the PD
 /// PROFILES screen's rows — the PD-native equivalents of the QC
@@ -139,6 +148,7 @@ pub static COMMIT: AtomicBool = AtomicBool::new(false);
 /// kind so the control closure's fixed match runs.
 pub fn commit_desired() {
     DESIRED_PPS.store(false, Ordering::Relaxed);
+    DESIRED_AVS.store(false, Ordering::Relaxed);
     COMMIT.store(true, Ordering::Relaxed);
 }
 
@@ -149,7 +159,30 @@ pub fn commit_pps(mv: u16, ma: u16) {
     DESIRED_MV.store(mv, Ordering::Relaxed);
     DESIRED_MA.store(ma, Ordering::Relaxed);
     DESIRED_PPS.store(true, Ordering::Relaxed);
+    DESIRED_AVS.store(false, Ordering::Relaxed);
     COMMIT.store(true, Ordering::Relaxed);
+}
+
+/// r261: arm an SPR AVS request (the AVS page's OK) at `mv`. preview()
+/// validates it against the engine's own view of the offer (9 V to the
+/// range end, 100 mV steps) and the engine picks the current (Table 6.22).
+/// UNTESTED on hardware: no AVS charger has been on the bench.
+pub fn commit_avs(mv: u16) {
+    DESIRED_MV.store(mv, Ordering::Relaxed);
+    DESIRED_PPS.store(false, Ordering::Relaxed);
+    DESIRED_AVS.store(true, Ordering::Relaxed);
+    COMMIT.store(true, Ordering::Relaxed);
+}
+
+/// r261: the current Source_Capabilities object words (the 'q' dump's
+/// evidence store), `count` of them valid.
+pub fn caps_raw() -> ([u32; 7], usize) {
+    let mut raws = [0u32; 7];
+    for (raw, slot) in raws.iter_mut().zip(CAPS_RAW.iter()) {
+        *raw = slot.load(Ordering::Relaxed);
+    }
+    let count = usize::from(CAPS_COUNT.load(Ordering::Relaxed)).min(raws.len());
+    (raws, count)
 }
 
 // --- r238: the CABLE screen (kws-x1's Detail::Cable page) -------------
@@ -1529,18 +1562,29 @@ pub async fn run() {
                     }
                 }
                 let established = selection.established_target();
+                CONTRACT_KIND.store(
+                    match established.map(|t| t.supply) {
+                        None => 0xFF,
+                        Some(Supply::Fixed) => 0,
+                        Some(Supply::Pps(_)) => 1,
+                        Some(Supply::Avs(_)) => 2,
+                    },
+                    Ordering::Relaxed,
+                );
                 let commit = COMMIT.swap(false, Ordering::Relaxed);
                 let desired = DESIRED_MV.load(Ordering::Relaxed);
                 let desired_ma = DESIRED_MA.load(Ordering::Relaxed);
                 let pps = DESIRED_PPS.load(Ordering::Relaxed);
+                let avs = DESIRED_AVS.load(Ordering::Relaxed);
                 let due = match established {
                     // boot: arm the fixed default before any contract
-                    // (a PPS request only ever comes from the screen).
-                    None => !pps,
+                    // (a PPS or AVS request only ever comes from a screen).
+                    None => !pps && !avs,
                     Some(current) => {
                         commit
                             && (current.mv != desired
                                 || matches!(current.supply, Supply::Pps(_)) != pps
+                                || matches!(current.supply, Supply::Avs(_)) != avs
                                 || (pps && current.ma != desired_ma))
                     }
                 };
@@ -1551,7 +1595,28 @@ pub async fn run() {
                 // holds the desired voltage (the position stored at the
                 // caps site); preview() then validates mv/ma against the
                 // ENGINE's own view of the offer, so stale caps only log.
-                let target = if pps {
+                let target = if avs {
+                    // r261: an SPR AVS request — the first advertised AVS
+                    // range (the engine's own options, so stale caps cannot
+                    // pick a wrong object) whose range holds the voltage;
+                    // avs_target() derives the current (Table 6.22) and
+                    // returns None off the 100 mV step or outside the range.
+                    let mut found = None;
+                    for index in 0..selection.option_count() {
+                        if let Some(option) = selection.option(index)
+                            && let Supply::Avs(object) = option.supply
+                            && let Some(target) = selection.avs_target(object, desired)
+                        {
+                            found = Some(target);
+                            break;
+                        }
+                    }
+                    let Some(target) = found else {
+                        crate::pd_log(b"[pd] avs: no range holds mv\r\n");
+                        return;
+                    };
+                    target
+                } else if pps {
                     let mut range = None;
                     for k in 0..PPS_N.load(Ordering::Relaxed).min(PPS_OBJ.len()) {
                         let min = PPS_MIN_MV[k].load(Ordering::Relaxed);

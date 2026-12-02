@@ -8,6 +8,8 @@ use crate::buttons;
 use crate::lcd::Lcd;
 use crate::pd_task::View;
 use settings_core::calibration::{Calibration, Quantity, Step, Wizard};
+use trigger_core::avs::AvsRange;
+use trigger_core::menu::{Protocol, Status};
 
 const BLACK: u16 = 0x0000;
 const WHITE: u16 = 0xFFFF;
@@ -58,6 +60,15 @@ pub enum Screen {
     Qc3,
     /// r198: the AFC screen (5 V / 9 V single-wire requests).
     Afc,
+    /// r261: the TRIGGER picker - the one starting screen for every
+    /// trigger protocol (PD fixed, PPS, AVS, QC2, QC3, AFC). OK enters the
+    /// row cursor, OK opens the chosen protocol's page; BACK on an
+    /// unfocused protocol page comes back here. The protocol pages left
+    /// the screen cycle.
+    Trigger,
+    /// r261: the PD AVS page (SPR AVS, 9 V to 15/20 V in 100 mV steps;
+    /// the current follows the APDO). UNTESTED on hardware.
+    Avs,
     /// r199: the ripple scope screen (kws-x1's Ripple tab).
     Ripple,
     /// r218: the settings screen (the stored settings; LR cycles the
@@ -72,14 +83,12 @@ pub enum Screen {
 /// The screen cycle order (LEFT/RIGHT walk it in both directions).
 /// r248: the user's order — the PD screens (the profiles and the PPS
 /// editor) right after the overview, then the trigger screens, the
-/// energy/rec pair, and everything else after.
-const SCREEN_CYCLE: [Screen; 15] = [
+/// energy/rec pair, and everything else after. r261: the six trigger
+/// pages (PD fixed, PPS, AVS, QC2, QC3, AFC) are reached through the one
+/// TRIGGER picker in their place.
+const SCREEN_CYCLE: [Screen; 11] = [
     Screen::Power,
-    Screen::Profiles,
-    Screen::Pd,
-    Screen::Qc,
-    Screen::Qc3,
-    Screen::Afc,
+    Screen::Trigger,
     Screen::Energy,
     Screen::Rec,
     Screen::Graph,
@@ -94,9 +103,68 @@ const SCREEN_CYCLE: [Screen; 15] = [
 /// r225: pub(crate) — the console 'x' command advances the screen
 /// remotely (the screenshot workflow's navigation).
 pub(crate) fn next_screen(screen: Screen, dir: i16) -> Screen {
+    // r261: a protocol page navigates as the TRIGGER picker it opened from.
+    let screen = if protocol_of(screen).is_some() {
+        Screen::Trigger
+    } else {
+        screen
+    };
     let i = SCREEN_CYCLE.iter().position(|&s| s == screen).unwrap_or(0);
     let next = (i as i16 + dir).rem_euclid(SCREEN_CYCLE.len() as i16) as usize;
     SCREEN_CYCLE[next]
+}
+
+/// r261: the page each picker row opens.
+pub(crate) fn protocol_screen(protocol: Protocol) -> Screen {
+    match protocol {
+        Protocol::PdFixed => Screen::Profiles,
+        Protocol::Pps => Screen::Pd,
+        Protocol::Avs => Screen::Avs,
+        Protocol::Qc2 => Screen::Qc,
+        Protocol::Qc3 => Screen::Qc3,
+        Protocol::Afc => Screen::Afc,
+    }
+}
+
+/// r261: the picker row a protocol page belongs to (None: not a protocol
+/// page).
+pub(crate) fn protocol_of(screen: Screen) -> Option<Protocol> {
+    Protocol::ALL
+        .into_iter()
+        .find(|&protocol| protocol_screen(protocol) == screen)
+}
+
+/// r261: the picker's live facts - the advertised PD kinds (from the
+/// caps evidence store) and the protocol holding the output.
+pub(crate) fn trigger_facts() -> trigger_core::menu::Facts {
+    use core::sync::atomic::Ordering;
+    let (raws, count) = crate::pd_task::caps_raw();
+    let mut ranges = [AvsRange::default(); trigger_core::avs::MAX_RANGES];
+    let avs_n = trigger_core::avs::collect(&raws[..count], &mut ranges);
+    let state = crate::qc_task::STATE.load(Ordering::Relaxed);
+    // The overview badge's rule: QC/AFC session states 3/5/7.
+    let dpdm = (state == 3 || state == 5 || state == 7)
+        .then(|| crate::qc_task::MODE.load(Ordering::Relaxed));
+    let view = &crate::pd_task::VIEW;
+    let contracted =
+        view.phase.load(Ordering::Relaxed) == 11 || view.contract.load(Ordering::Relaxed);
+    let kind = crate::pd_task::CONTRACT_KIND.load(Ordering::Relaxed);
+    let pd_kind = contracted.then_some(if kind == 0xFF { 0 } else { kind });
+    trigger_core::menu::Facts {
+        caps_seen: count > 0,
+        fixed_n: crate::pd_task::CAPS_N.load(Ordering::Relaxed),
+        pps_n: crate::pd_task::PPS_N.load(Ordering::Relaxed),
+        avs_n,
+        active: trigger_core::menu::active(dpdm, pd_kind),
+    }
+}
+
+/// r261: the AVS ranges of the current caps.
+pub(crate) fn avs_ranges() -> ([AvsRange; trigger_core::avs::MAX_RANGES], usize) {
+    let (raws, count) = crate::pd_task::caps_raw();
+    let mut ranges = [AvsRange::default(); trigger_core::avs::MAX_RANGES];
+    let n = trigger_core::avs::collect(&raws[..count], &mut ranges);
+    (ranges, n)
 }
 
 /// What a button press means to the UI (buttons.rs order:
@@ -146,6 +214,8 @@ pub enum Press {
     /// r239: the REC menu's execute — the highlighted action (START /
     /// STOP / RESUME / CLEAR by state).
     RecRun(usize),
+    /// r261: the AVS page's voltage editor (one press = 100 mV).
+    AvsVolts(i16),
 }
 
 /// r199: what LEFT/RIGHT adjust on the open ripple screen, in OK's order
@@ -347,6 +417,16 @@ pub struct Ui {
     pub pps_mv: u16,
     pub pps_ma: u16,
     pps_drawn: (u16, u16, u16, usize, u16, u16, bool),
+    /// r261: the TRIGGER picker - the row cursor's mode (OK-gated, the
+    /// r222 directive), the highlighted protocol, and the body's identity.
+    pub trig_pick: bool,
+    pub trig_sel: Protocol,
+    trig_drawn: Option<(bool, Protocol, [u8; 6])>,
+    /// r261: the AVS page - the voltage editor's focus, the set voltage,
+    /// and the body's identity.
+    pub avs_focus: bool,
+    pub avs_mv: u16,
+    avs_drawn: Option<(bool, u16, usize, u16, u16, u16, bool, u8)>,
     /// r189: QC-view identity at the last static redraw (state changes
     /// only — the fast numbers update in place, see draw_qc).
     qc_state: u8,
@@ -659,6 +739,12 @@ impl Ui {
             pps_mv: 5000,
             pps_ma: 1000,
             pps_drawn: (u16::MAX, 0, 0, 0, 0, 0, true),
+            trig_pick: false,
+            trig_sel: Protocol::PdFixed,
+            trig_drawn: None,
+            avs_focus: false,
+            avs_mv: 9000,
+            avs_drawn: None,
             qc_state: 0xFF,
             qc_outcome: 0xFF,
             qc_failure: 0xFF,
@@ -725,6 +811,62 @@ impl Ui {
     /// the voltage, OK selects it (re-request), BACK returns to screen
     /// navigation. Only glyphs from lcd.rs FONT_CHARS (no '<'/'>'!).
     pub fn on_press(&mut self, i: usize) -> Press {
+        // r261: the TRIGGER picker (the settings page's OK-gated row
+        // cursor): OK enters the cursor, LEFT/RIGHT move it, OK opens the
+        // highlighted protocol's page, BACK leaves the cursor. Unfocused
+        // LEFT/RIGHT/BACK navigate screens.
+        if self.screen == Screen::Trigger {
+            match i {
+                buttons::OK if self.trig_pick => {
+                    return Press::Switch(protocol_screen(self.trig_sel));
+                }
+                buttons::OK => {
+                    self.trig_pick = true;
+                    return Press::Hint;
+                }
+                buttons::LEFT | buttons::RIGHT if self.trig_pick => {
+                    self.trig_sel = self.trig_sel.step(if i == buttons::RIGHT { 1 } else { -1 });
+                    return Press::Hint;
+                }
+                buttons::BACK if self.trig_pick => {
+                    self.trig_pick = false;
+                    return Press::Hint;
+                }
+                _ => {}
+            }
+        }
+        // r261: the AVS page (the PPS page's shape with one editor - the
+        // current follows the APDO): OK focuses the voltage, OK requests,
+        // BACK unfocuses; unfocused BACK returns to the picker.
+        if self.screen == Screen::Avs {
+            match i {
+                buttons::OK if self.avs_focus => return Press::Commit,
+                buttons::OK => {
+                    self.avs_focus = true;
+                    return Press::Hint;
+                }
+                buttons::BACK if self.avs_focus => {
+                    self.avs_focus = false;
+                    return Press::Hint;
+                }
+                buttons::LEFT | buttons::RIGHT if self.avs_focus => {
+                    return Press::AvsVolts(if i == buttons::RIGHT { 1 } else { -1 });
+                }
+                _ => {}
+            }
+        }
+        // r261: BACK on an unfocused protocol page returns to the picker,
+        // its row highlighted and the cursor open (one OK re-opens it, LR
+        // walks to another protocol). Each page's own focused BACK is
+        // handled above/below first, so this only sees unfocused pages.
+        if i == buttons::BACK
+            && let Some(protocol) = protocol_of(self.screen)
+            && !self.page_focused()
+        {
+            self.trig_sel = protocol;
+            self.trig_pick = true;
+            return Press::Switch(Screen::Trigger);
+        }
         // r235: the PPS page's focus machine (kws-x1's PpsFocus): OK
         // walks None -> volts -> amps -> request, LEFT/RIGHT adjust the
         // focused value (clamped to the advertised range), BACK closes.
@@ -1045,6 +1187,25 @@ impl Ui {
         }
     }
 
+    /// r261: a protocol page has a focus open (its BACK closes the focus
+    /// instead of returning to the picker).
+    fn page_focused(&self) -> bool {
+        match self.screen {
+            Screen::Profiles => self.profiles_edit,
+            Screen::Pd => self.pps_focus.is_some(),
+            Screen::Avs => self.avs_focus,
+            Screen::Qc | Screen::Qc3 | Screen::Afc => self.selecting,
+            _ => false,
+        }
+    }
+
+    /// r261: step the AVS voltage editor by `delta_mv`, clamped to the
+    /// advertised AVS ranges on the 100 mV grid (trigger_core::avs::step).
+    pub fn avs_step(&mut self, delta_mv: i32) {
+        let (ranges, n) = avs_ranges();
+        self.avs_mv = trigger_core::avs::step(self.avs_mv, delta_mv, &ranges[..n]);
+    }
+
     /// r246: step the focused PPS editor (kws-x1's ±20 mV / ±50 mA per
     /// press, ±100 / ±250 held), clamped to the UNION of every advertised
     /// range (the lowest min / the highest max / the highest current) and
@@ -1114,6 +1275,9 @@ impl Ui {
         self.graph_drawn = (None, self.graph_trace, self.graph_window, self.graph_focus);
         // r235: the PPS page too.
         self.pps_drawn = (u16::MAX, 0, 0, 0, 0, 0, true);
+        // r261: the picker and the AVS page too.
+        self.trig_drawn = None;
+        self.avs_drawn = None;
         // r229/r233: the profiles and sniff bodies too (the notice and
         // the message list re-arm on a forced repaint).
         self.profiles_drawn = (true, usize::MAX, 0, 0);
@@ -1152,6 +1316,8 @@ impl Ui {
             Screen::Qc => (b"QC 2.0", ORANGE),
             Screen::Qc3 => (b"QC 3.0", ORANGE),
             Screen::Afc => (b"AFC", CYAN),
+            Screen::Trigger => (b"TRIGGER", YELLOW),
+            Screen::Avs => (b"AVS", CYAN),
             Screen::Ripple => (b"RIPPLE", MAGENTA),
             Screen::Settings => (b"SET", CYAN),
             Screen::Cal => (b"CAL", MAGENTA),
@@ -1227,6 +1393,28 @@ impl Ui {
                 self.pps_ma = max_ma.max(1000);
             }
         }
+        // r261: the picker's cursor stays open only on the way back from a
+        // protocol page (on_press opened it); anywhere else it closes.
+        if screen != Screen::Trigger && protocol_of(screen).is_none() {
+            self.trig_pick = false;
+        }
+        // r261: the AVS page opens unfocused at the established AVS
+        // voltage, else 9 V (the bottom of every SPR AVS range).
+        if screen == Screen::Avs {
+            self.avs_focus = false;
+            let (ranges, n) = avs_ranges();
+            let established = (crate::pd_task::CONTRACT_KIND
+                .load(core::sync::atomic::Ordering::Relaxed)
+                == 2)
+                .then(|| {
+                    crate::pd_task::VIEW
+                        .selected_mv
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                });
+            if let Some(mv) = trigger_core::avs::seed(&ranges[..n], established) {
+                self.avs_mv = mv;
+            }
+        }
         // r218: the settings screen starts at the APPLIED value.
         if screen == Screen::Settings {
             self.set_sel = crate::settings::sel_of(
@@ -1282,7 +1470,14 @@ impl Ui {
             // r229: the profiles selector's two states (kws-x1's
             // "< > choose OK request BACK cancel").
             Screen::Profiles if self.profiles_edit => b"LR:SEL OK:REQ BK:X",
-            Screen::Profiles => b"OK:SEL",
+            Screen::Profiles => b"OK:SEL BK:MENU",
+            // r261: the picker and the AVS page.
+            Screen::Trigger if self.trig_pick => b"LR:SEL OK:OPEN BK:X",
+            Screen::Trigger => b"OK:PICK",
+            Screen::Avs if self.avs_focus => b"LR:VOLT OK:REQ BK:X",
+            Screen::Avs => b"OK:AVS BK:MENU",
+            Screen::Qc | Screen::Qc3 | Screen::Afc if self.selecting => b"LR:TGT OK:REQ BK:X",
+            Screen::Qc | Screen::Qc3 | Screen::Afc => b"OK:TGT BK:MENU",
             // r238: the cable page's browse mode (kws-x1's long-OK ask
             // is the browse OK — fnb58 has no long-press, the r226
             // energy-reset precedent).
@@ -1328,7 +1523,7 @@ impl Ui {
                 Some(RippleFocus::Capture) => b"LR:RUNHOLD OK:TIME BK:X",
             },
             Screen::Pd => match self.pps_focus {
-                None => b"OK:PPS",
+                None => b"OK:PPS BK:MENU",
                 Some(PpsFocus::Volts) => b"LR:VOLT OK:AMPS BK:X",
                 Some(PpsFocus::Amps) => b"LR:AMPS OK:REQ BK:X",
             },
@@ -3087,6 +3282,187 @@ impl Ui {
     /// established contract vs the set level). OK walks
     /// None → volts → amps → request. Before any caps with a PPS APDO:
     /// the NO PPS notice (fixed profiles live on PD PROFILES).
+    /// r261: the TRIGGER picker - one row per protocol, its name and what
+    /// the charger is known to offer (OFFERED / NONE for the PD kinds once
+    /// caps are seen; D+/D- protocols can only be found by trying) and
+    /// ACTIVE on the protocol holding the output. The highlighted row is
+    /// framed in yellow while the cursor is open, the remembered row
+    /// marked in gray otherwise.
+    pub async fn draw_trigger(&mut self, lcd: &mut Lcd) {
+        let facts = trigger_facts();
+        let mut statuses = [0u8; 6];
+        for (slot, protocol) in statuses.iter_mut().zip(Protocol::ALL) {
+            *slot = trigger_core::menu::status(protocol, &facts) as u8;
+        }
+        let ident = Some((self.trig_pick, self.trig_sel, statuses));
+        if ident == self.trig_drawn {
+            return;
+        }
+        self.trig_drawn = ident;
+        lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        for (row, protocol) in Protocol::ALL.into_iter().enumerate() {
+            let y0 = 34 + row as u16 * 29;
+            let selected = protocol == self.trig_sel;
+            let status = trigger_core::menu::status(protocol, &facts);
+            let accent = if selected && self.trig_pick {
+                YELLOW
+            } else if status == Status::Active {
+                GREEN
+            } else {
+                RULE
+            };
+            lcd.rounded_outline(4, y0, 315, y0 + 25, 5, accent).await;
+            let name_color = if selected && self.trig_pick {
+                YELLOW
+            } else if selected {
+                WHITE
+            } else {
+                GRAY
+            };
+            let mut name = [0u8; 24];
+            let mut n = 0;
+            for &c in if selected { &b"> "[..] } else { &b"  "[..] } {
+                name[n] = c;
+                n += 1;
+            }
+            for &c in protocol.label() {
+                name[n] = c;
+                n += 1;
+            }
+            text(lcd, 10, y0 + 6, &name[..n], 2, name_color).await;
+            let label = status.label();
+            if !label.is_empty() {
+                let color = match status {
+                    Status::Active => GREEN,
+                    Status::Offered => CYAN,
+                    _ => GRAY,
+                };
+                text(lcd, 307 - label.len() as u16 * 12, y0 + 6, label, 2, color).await;
+            }
+        }
+        self.draw_hint(lcd).await;
+    }
+
+    /// r261: the AVS page (kws-x1's draw_avs in this firmware's PPS page
+    /// layout): the advertised SPR AVS ranges with their two currents, the
+    /// SET VOLTAGE editor with the current the request will ask for, and
+    /// the OUTPUT row (ACTIVE when an AVS contract holds the set voltage).
+    /// UNTESTED on hardware - the note says so on the page.
+    pub async fn draw_avs(&mut self, lcd: &mut Lcd, view: &View) {
+        use core::sync::atomic::Ordering;
+        let (ranges, n) = avs_ranges();
+        let ranges = &ranges[..n];
+        let sel_mv = view.selected_mv.load(Ordering::Relaxed);
+        let sel_ma = view.selected_ma.load(Ordering::Relaxed);
+        let contracted =
+            view.phase.load(Ordering::Relaxed) == 11 || view.contract.load(Ordering::Relaxed);
+        let kind = crate::pd_task::CONTRACT_KIND.load(Ordering::Relaxed);
+        let ident = Some((
+            self.avs_focus,
+            self.avs_mv,
+            n,
+            ranges.first().map_or(0, |r| r.max_mv ^ r.ma_15v ^ r.ma_20v),
+            sel_mv,
+            sel_ma,
+            contracted,
+            kind,
+        ));
+        if ident == self.avs_drawn {
+            return;
+        }
+        self.avs_drawn = ident;
+        lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        if n == 0 {
+            text(lcd, 124, 100, b"NO AVS", 2, CYAN).await;
+            text(lcd, 56, 130, b"CHARGER OFFERS NO AVS", 1, GRAY).await;
+            self.draw_hint(lcd).await;
+            return;
+        }
+        // The ranges card, one row per SPR AVS APDO:
+        // "9.0-20.0V 3.00A/2.25A" (the 9-15 V and 15-20 V currents).
+        card(lcd, 4, 34, 315, 34 + 20 + n as u16 * 14, b"AVS RANGE", CYAN).await;
+        for (k, range) in ranges.iter().enumerate() {
+            let mut b = [0u8; 24];
+            let mut m = fixed(&mut b, 0, u32::from(range.min_mv) / 100, 1);
+            b[m] = b'-';
+            m += 1;
+            m = fixed(&mut b, m, u32::from(range.max_mv) / 100, 1);
+            for &c in b"V " {
+                b[m] = c;
+                m += 1;
+            }
+            m = fixed(&mut b, m, u32::from(range.ma_15v) / 10, 2);
+            b[m] = b'A';
+            m += 1;
+            if range.ma_20v != 0 {
+                b[m] = b'/';
+                m += 1;
+                m = fixed(&mut b, m, u32::from(range.ma_20v) / 10, 2);
+                b[m] = b'A';
+                m += 1;
+            }
+            text(lcd, 305 - m as u16 * 6, 44 + k as u16 * 14, &b[..m], 1, CYAN).await;
+        }
+        let top = 74 + n as u16 * 14;
+        // The SET VOLTAGE editor (yellow while focused) with the current
+        // an AVS Request at that voltage asks for.
+        let color = if self.avs_focus { YELLOW } else { CYAN };
+        card(lcd, 4, top, 315, top + 66, b"SET VOLTAGE", color).await;
+        let mut v = Line12::new();
+        v.num_u32(u32::from(self.avs_mv), 3);
+        v.push(b"V");
+        lcd.draw_text(12, top + 14, v.bytes(), 2, color, BLACK).await;
+        if let Some(range) = trigger_core::avs::range_for(self.avs_mv, ranges) {
+            let mut b = [0u8; 24];
+            let mut m = 0;
+            for &c in b"REQ " {
+                b[m] = c;
+                m += 1;
+            }
+            m = fixed(&mut b, m, u32::from(range.request_ma(self.avs_mv)), 3);
+            b[m] = b'A';
+            m += 1;
+            text(lcd, 12, top + 44, &b[..m], 1, GRAY).await;
+        }
+        text(lcd, 313 - 8 * 6, top + 44, b"UNTESTED", 1, ORANGE).await;
+        // The OUTPUT row: the established contract, ACTIVE when it is an
+        // AVS contract at the set voltage.
+        let applied = contracted && kind == 2 && sel_mv == self.avs_mv;
+        // (A 24-byte line: Line12's 12 cells cut the unit off.)
+        let mut o = [0u8; 24];
+        let mut m = 0;
+        for &c in b"OUTPUT " {
+            o[m] = c;
+            m += 1;
+        }
+        m = fixed(&mut o, m, u32::from(sel_mv), 3);
+        for &c in b"V " {
+            o[m] = c;
+            m += 1;
+        }
+        m = fixed(&mut o, m, u32::from(sel_ma), 3);
+        o[m] = b'A';
+        m += 1;
+        text(lcd, 8, top + 78, &o[..m], 1, if applied { GREEN } else { GRAY }).await;
+        let state: &[u8] = if applied {
+            b"ACTIVE"
+        } else if contracted {
+            b"NOT APPLIED"
+        } else {
+            b"NO CONTRACT"
+        };
+        text(
+            lcd,
+            313 - state.len() as u16 * 6,
+            top + 78,
+            state,
+            1,
+            if applied { GREEN } else { ORANGE },
+        )
+        .await;
+        self.draw_hint(lcd).await;
+    }
+
     pub async fn draw_pd(&mut self, lcd: &mut Lcd, view: &View) {
         use core::sync::atomic::Ordering;
         let n = crate::pd_task::PPS_N.load(Ordering::Relaxed);

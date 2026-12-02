@@ -277,6 +277,11 @@ next boot) — see *I²C: the dropped START*.
 Trigger commits from the host (r257/r259): `A5`/`A9`/`A12` = set the
 AFC target and commit (`A5` stops), `Q5`/`Q9`/`Q12`/`Q20` = the same
 for QC2, `C<mV>` = a QC3 continuous-mode target (e.g. `C9000`).
+r261: `V<mV>` = an SPR AVS request (e.g. `V16400`; needs a PD session
+and an AVS-capable PD 3.x charger; untested on hardware). `T` = open
+the TRIGGER picker, `T0`..`T5` = open a protocol page by its picker row
+(PD PROFILES, PD PPS, PD AVS, QC 2.0, QC 3.0, AFC) — the screenshot
+workflow's way in, since `x` only walks the main cycle.
 `reboot` = soft reset into the app (the boot log, including
 `[accel] kxtj3 ok g0=…`, is replayed when a host connects).
 `c` = the applied calibration fields + the meter's raw registers
@@ -337,10 +342,34 @@ mailbox — the vendor `custom_hid` class as a template), `fnb58_usb.c`
 picks the class at boot (`fnb58_usb_init_hid`), and the Rust
 main loop samples the meter and builds the reports.
 
+## TRIGGER picker and PD AVS (r261)
+
+The trigger pages left the LEFT/RIGHT cycle: the second screen is now
+TRIGGER, one row per protocol (PD PROFILES, PD PPS, PD AVS, QC 2.0,
+QC 3.0, AFC) with OFFERED / NONE for the PD kinds the charger's caps
+carry and ACTIVE on the protocol holding the output. OK opens the row
+cursor, LEFT/RIGHT move it, OK opens that protocol's page; on an
+unfocused protocol page BACK returns to the picker (cursor on that
+row), LEFT/RIGHT leave to the neighbouring main screens. The pages
+themselves behave as before (AFC keeps its retry-until-VBUS-follows).
+
+PD AVS (SPR Adjustable Voltage Supply, USB PD 3.2 Tables 6.15/6.22):
+`FnbLimits` (moved to the host-tested `trigger-core` crate) sets
+`SPR_AVS`, so the vendored engine lists the charger's SPR AVS APDO,
+requests it, and advertises an AVS APDO + SKEDB bit 5. The AVS page
+shows the ranges (9 V to 15 or 20 V, the 9–15 V / 15–20 V currents);
+OK focuses the voltage, LEFT/RIGHT step 100 mV (500 mV held), OK
+requests it; the current follows the APDO for that voltage. EPR AVS is
+not requested: EPR stays off (the emulated e-marker reports a 20 V
+cable, so a Source would refuse EPR entry). `cargo test -p
+trigger-core` checks the RDO bits, the refusals, and that the fixed /
+PPS requests and the Sink PDP are unchanged. **No AVS charger has been
+on the bench: the on-device AVS request is untested.**
+
 ## QC2.0/QC3.0/AFC trigger (r189–r215, screens r230/r252)
 
-The QC screen (3rd in the LEFT/RIGHT cycle) triggers QC2 voltages
-5/9/12/20 V; the QC3 screen (4th) triggers continuous-mode targets in
+The QC screen (now opened from the TRIGGER picker, r261) triggers QC2
+voltages 5/9/12/20 V; the QC3 screen triggers continuous-mode targets in
 native 200 mV steps (3.6–20 V) — the charger steps one pulse at a time
 toward the target (its SET VOLTAGE card shows the selected target; the
 LINES pill reads STEPPING until the ramp reaches it, ACTIVE then — r252).

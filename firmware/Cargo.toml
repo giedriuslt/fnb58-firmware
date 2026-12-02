@@ -44,3 +44,5 @@ heapless = "0.9"
 ripple-core.workspace = true
 # r218: the settings-store record format (kws-x1 rotating records, ported).
 settings-core.workspace = true
+# r261: the trigger logic (sink limits, APDO decoding, AVS editor, picker).
+trigger-core.workspace = true

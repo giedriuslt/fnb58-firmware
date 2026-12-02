@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["firmware", "fusb302-pd", "bootloader", "ripple-core", "settings-core"]
+members = ["firmware", "fusb302-pd", "bootloader", "ripple-core", "settings-core", "trigger-core"]
 exclude = ["pd-protocol-debug"]
 
 [workspace.dependencies]
@@ -16,6 +16,8 @@ fusb302-pd = { path = "fusb302-pd" }
 ripple-core = { path = "ripple-core" }
 # r218: settings-store record format (kws-x1 rotating KWST records port)
 settings-core = { path = "settings-core" }
+# r261: the trigger logic (sink limits, APDO decoding, AVS editor, picker).
+trigger-core = { path = "trigger-core" }
 # r189: the QC2.0 trigger consumes the vendored pure-logic crate
 # (handshake/requests/follow — the same one kws-x1 drives).
 qc-protocol = { path = "pd-protocol-debug/qc-protocol" }

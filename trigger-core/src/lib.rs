@@ -1,0 +1,20 @@
+//! r261: the trigger logic that needs no hardware, split out of the
+//! firmware crate so it runs as host tests:
+//!
+//! - [`limits`]: the FNB58's sink policy for the PD engine (`FnbLimits`,
+//!   moved here from `firmware/src/pd_phy.rs`), now with SPR AVS on;
+//! - [`apdo`]: one Source_Capabilities object word decoded for display
+//!   (fixed, SPR PPS, SPR AVS, EPR AVS);
+//! - [`avs`]: the AVS page's ranges and its voltage editor;
+//! - [`menu`]: the TRIGGER picker's protocol list.
+//!
+//! AVS is implemented against the USB PD 3.2 tables (6.15, 6.16, 6.22)
+//! and the engine's own reviewed request path; no AVS charger has been
+//! on the bench yet, so the on-device AVS request is UNTESTED.
+
+#![cfg_attr(not(test), no_std)]
+
+pub mod apdo;
+pub mod avs;
+pub mod limits;
+pub mod menu;
