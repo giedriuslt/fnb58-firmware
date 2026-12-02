@@ -3,13 +3,22 @@
 Open firmware for the **FNIRSI FNB58** USB tester (Artery AT32F403A),
 built on [`embassy-at32`](../at32f403a-embassy-rs) and ported from
 [kws-x1-standalone-rs](https://github.com/kralonur/kws-x1-standalone-rs).
-Status: **r239g** — working USB CDC console, 320x240 UI with
-accelerometer-driven 180° screen flip and click feedback (buzzer),
-live V/A/W meter, an auto-contracting PD sink flow on the vendored
-`fusb302-pd` stack (the boot session completes the contract on its
-own), QC2/QC3 and AFC triggers, the ripple scope, the settings store
-with calibration, the energy journal and the offline recorder. The PD
-passthrough sniffer is **not working** (see its section below).
+Status: **r259 app on the bl10 bootloader** (2026-12-02) — working USB
+CDC console, 320x240 UI with an absolute accelerometer-driven 180°
+screen flip (r256) and click feedback (buzzer), live V/A/W meter, an
+auto-contracting PD sink flow on the vendored `fusb302-pd` stack (the
+boot session completes the contract on its own), QC2/QC3 and AFC
+triggers (AFC verified on a Samsung EP-TA200 since r258, all three
+drivable from the console since r259), the ripple scope, the settings
+store with calibration, the energy journal and the offline recorder.
+The PD passthrough sniffer is **not working** (see its section below).
+
+> **Flash layout changed (bl9/bl10).** The bootloader is 16 KiB and the
+> app is linked at **0x08004000**. Every app image built before bl9
+> (r255 and older, including the tracked `fnb58-app.bin` /
+> `fnb58-full.bin`, which are still r253) is linked at 0x08010000 and
+> will **not** boot on a bl10 device — the flasher refuses it. See
+> *Build and flash*.
 
 ## Architecture
 
@@ -38,7 +47,7 @@ passthrough sniffer is **not working** (see its section below).
 - **Everything else is Rust** on `embassy-at32`: clocks (192 MHz PLL
   from the 8 MHz HEXT crystal + USB DIV_4), GPIO, EXINT, the UI,
   buttons, console queue, the KXTJ3 accelerometer driver (`kxtj3.rs`,
-  screen-flip detection), and the buzzer (`buzzer.rs`, PA8).
+  screen orientation — see below), and the buzzer (`buzzer.rs`, PA8).
 - **Interrupts**: buttons and the FUSB302 INT_N run on EXINT (ISR
   latches a line bit and wakes the main loop via a signal); the main
   loop waits on the doorbell with a 10 ms fallback tick. PD RX reacts
@@ -47,12 +56,14 @@ passthrough sniffer is **not working** (see its section below).
 ## Hardware pin map (LQFP48, probed on the real board)
 
 Physical pin table — `Side` = where the pin sits on the board (probing
-reference). Functions marked ✓ are verified on hardware; "unclaimed"
-pins have no known connection.
+reference). Functions marked ✓ are verified on hardware; **(unverified)**
+marks a user observation or inference not yet confirmed; "unclaimed"
+pins have no known connection. Notes on the rows marked ¹–⁵ follow the
+table.
 
 | Pin | Name | Side | Function |
 |-----|------|------|----------|
-| 1 | VBAT | Left | battery-backup input (unconnected?) |
+| 1 | VBAT | Left | battery-backup input — user probe: shorted to the supply (reported as VBUS; most likely the 3.3 V rail — **unverified**, see ¹) |
 | 2 | PC13 | Left | ✓ FUSB302 INT_N (open-drain, EXINT13 falling) |
 | 3 | PC14 / LEXT_IN | Left | ✓ 32 kHz crystal (confirmed present, `lext=1`) |
 | 4 | PC15 / LEXT_OUT | Left | ✓ 32 kHz crystal |
@@ -68,10 +79,10 @@ pins have no known connection.
 | 14 | PA4 | Bottom | ✓ D− drive — DAC1_OUT via 100 Ω (QC levels + AFC single-wire) |
 | 15 | PA5 | Bottom | ✓ D+ drive — DAC2_OUT via 100 Ω (QC levels, AFC holds 0.6 V) |
 | 16 | PA6 | Bottom | ✓ ripple pickup — ADC1_IN6, diode/~1.8 V clamp + 100 k pull-up node (idles ≈1.79 V) |
-| 17 | PA7 | Bottom | shorted to PA6 (same clamp node); otherwise unclaimed |
+| 17 | PA7 | Bottom | ✓ shorted to PA6 (same clamp node; ADC12_IN7 reads the same level, 2026-12-02); purpose **unverified** — likely a second ADC input for interleaved sampling, see ² |
 | 18 | PB0 | Bottom | unclaimed |
 | 19 | PB1 | Bottom | unclaimed |
-| 20 | PB2 | Bottom | ✓ RS2228 USB-mux SELECT — DUT data lines: passthrough ↔ MCU measure path (polarity + landing pins unknown) |
+| 20 | PB2 | Bottom | ✓ RS2228 USB-mux SELECT — DUT data lines: default (undriven) = passthrough; the other position's purpose is **unknown** (possibly cable/e-marker simulation — a guess), see ³ |
 | 21 | PB10 | Bottom | unclaimed |
 | 22 | PB11 | Bottom | ✓ LCD DC |
 | 23 | VSS_1 | Bottom | ground |
@@ -81,14 +92,14 @@ pins have no known connection.
 | 27 | PB14 | Right | ✓ SPI2 MISO (W25Q128 flash) |
 | 28 | PB15 | Right | ✓ SPI2 MOSI (LCD + W25Q128 shared) |
 | 29 | PA8 | Right | ✓ buzzer (2 kHz square wave) |
-| 30 | PA9 | Right | unclaimed |
-| 31 | PA10 | Right | unclaimed |
+| 30 | PA9 | Right | USART1_TX (default AF) — likely the Bluetooth module link on BT units, **unverified** (this unit has no BT module), see ⁴ |
+| 31 | PA10 | Right | USART1_RX (default AF) — as pin 30 |
 | 32 | PA11 | Right | ✓ USB D− |
 | 33 | PA12 | Right | ✓ USB D+ |
 | 34 | PA13 | Right | ✓ W25Q128 flash CS (also SWDIO — see flashing note) |
 | 35 | VSS_2 | Right | ground |
 | 36 | VDD_2 | Right | digital supply |
-| 37 | PA14 | Top | SWCLK (debug only — keep free) |
+| 37 | PA14 | Top | SWCLK at reset; no board connection known — free GPIO once SWJ is disabled (it already is), see ⁵ |
 | 38 | PA15 | Top | ✓ LEFT button (to GND, internal pull-up) |
 | 39 | PB3 | Top | ✓ LCD backlight — **TMR2 CH2 PWM** (IOMUX TMR2 remap 01; idle-dimmed to 20% after 60 s, r216) |
 | 40 | PB4 | Top | ✓ OK button (to GND, internal pull-up) |
@@ -101,19 +112,95 @@ pins have no known connection.
 | 47 | VSS_3 | Top | ground |
 | 48 | VDD_3 | Top | digital supply |
 
-Unclaimed: PA0–PA7, PA9, PA10, PB0/PB1 (pins 10–20, 30, 31) —
-two more pins are now traced: **PB5 (pin 41), load-bank FET gate
+Still unclaimed: PA0, PA1, PB0, PB1, PB10 (pins 10, 11, 18, 19, 21)
+and PA14 once SWJ is off. **PB5 (pin 41), load-bank FET gate
 (SMD-marked 3400), active-high** — driving PB5 high (or enabling a
-pull-up) turns the whole 4×20Ω bank ON (~1 A at 5 V, ~5 W); and
-**PB2 (pin 20), RS2228 USB-mux SELECT** — it switches the DUT-side
-USB data lines between passthrough (the stock FNB58 behavior) and a
-measurement path into the MCU (measuring/trigger functions — NOT a
-USB-device connection; the MCU-side landing pins are unknown). The
-CDC console is permanently wired to its own connector (micro-B →
-PA11/PA12) and never goes through the mux. Select polarity is UNKNOWN
-yet — never drive PB2 blindly. **Never drive unclaimed pins blindly,
-and never pull PB5 up outside deliberate load-bank tests** (r24/25
-heated the board doing exactly that).
+pull-up) turns the whole 4×20Ω bank ON (~1 A at 5 V, ~5 W). The CDC
+console is permanently wired to its own connector (micro-B →
+PA11/PA12) and never goes through the RS2228 mux. **Never drive
+unclaimed pins blindly, and never pull PB5 up outside deliberate
+load-bank tests** (r24/25 heated the board doing exactly that).
+
+### Pin notes (2026-12-02 review)
+
+What was checked: the firmware and bootloader sources, the vendor
+AT32F403A_407 firmware library (`../AT32F403A_407_Firmware_Library`),
+Artery's AT32F403A product page, and the tester itself. The datasheet
+and reference manual PDFs could not be downloaded this round, so
+figures that only they would settle are marked **unverified**.
+
+1. **VBAT (pin 1)** — user probe: shorted to the supply, reported as
+   VBUS. VBAT is a 3.3 V-class input (the product page gives a 2.6–3.6 V
+   supply; the VBAT absolute maximum is in the datasheet, **unverified**),
+   so a direct short to a 5–20 V VBUS would not survive. Most likely the
+   short is to the 3.3 V regulator output (itself fed from VBUS). The
+   code-side evidence fits "tied to VDD, no backup cell": the battery-
+   domain `run-bootloader` cookie survives soft resets but not power
+   removal. **To confirm:** meter pin 1 to GND with the tester powered;
+   expect ≈3.3 V.
+2. **PA7 (pin 17) = PA6, interleaved sampling** — the short is
+   confirmed on the bench: console `a` read `c6=2238 c7=2242` counts
+   (VREFINT 1473 → VDDA ≈ 3.34 V, both ≈ 1.82 V, the clamp node's idle).
+   Feasibility of the stock "4 MHz" claim:
+   - **Verified from the vendor library**: ADC1 has a combine mode
+     (`adc_combine_mode_select`, CTRL1.MSSEL) that includes
+     `ADC_ORDINARY_SHORTSHIFT_ONLY_MODE` (fast interleave of ADC1 and
+     ADC2 ordinary conversions). In combine mode ADC1's data register
+     carries ADC2's result in bits 31:16 (`odt_bit.adc2odt`), and the
+     vendor example moves it with ADC1's DMA1 channel 1 as 32-bit words —
+     so ADC2 having no DMA request of its own (see *Ripple scope*) is not
+     an obstacle. The shortest sample time is 1.5 cycles
+     (`ADC_SAMPLETIME_1_5`), plus 12.5 cycles of conversion = 14 ADC
+     clocks per sample. PA6/PA7 are ADC12_IN6/IN7, so ADC1 and ADC2 can
+     each own a pin of the same node — a plausible reason the stock board
+     routes it to two pins.
+   - **Rate**: one ADC = fADC / 14. The product page's "0.5 µs" conversion
+     is 14 clocks at 28 MHz, i.e. 2 MSPS per ADC and **4 MSPS
+     interleaved — consistent with the stock claim**. The 28 MHz fADC
+     maximum and short-shift mode's exact constraints (on the STM32F1
+     analogue: a 7-clock shift and a sample time under 7 clocks) are
+     **unverified** against the datasheet/RM.
+   - **What this firmware's clocks allow**: ADCCLK = APB2 /
+     {2, 4, 6, 8, 12, 16} and USB = PLL / {1, 1.5, 2, 2.5, 3, 3.5, 4}
+     (vendor `CRM_ADC_DIV_*` / `CRM_USB_DIV_*`). At today's 192 MHz /
+     APB2 96 MHz, ADCDIV 4 gives 24 MHz → 1.71 MSPS per ADC, **≈3.4 MSPS
+     interleaved** (the ripple scope runs ADCDIV 8 = 12 MHz now). None of
+     the USB-compatible PLL frequencies yields an APB2 of 56 or 112 MHz,
+     so an exact 28 MHz ADC clock (the full 4 MSPS) with USB running
+     looks out of reach without running the ADC above spec — an inference
+     from the divider tables, not tested.
+   - **Analog caveat**: a 1.5-cycle window is ~60 ns; the node is a diode
+     clamp with a 100 k pull-up, so only the AC path that feeds it can
+     charge the sample capacitor that fast. Check the waveform fidelity
+     before trusting such captures.
+   - **Verdict**: feasible in principle (≈3.4 MSPS at the current clocks),
+     not implemented.
+3. **PB2 (pin 20), RS2228 USB-mux SELECT** — the firmware never drives
+   PB2 (it stays a floating input from reset), and the observed default
+   is passthrough (the stock FNB58 behavior). The other position routes
+   the DUT data lines to a measurement path into the MCU — NOT a USB
+   device connection; its landing pins and purpose are **unknown**
+   (cable/e-marker "dash" simulation is the user's guess). PB2 may also
+   be the part's BOOT1 strap as on STM32F1 (**unverified**); BOOT0 DFU
+   works, which is consistent with it reading low at reset. Never drive
+   PB2 blindly.
+4. **PA9/PA10 (pins 30/31)** — USART1 TX/RX by default alternate
+   function: the vendor AT-START board files use PA9 as USART1 TX
+   (`PRINT_UART`), and PA10 is its RX partner in the F1-compatible
+   pinout (not checked against the datasheet table). That they go to the
+   Bluetooth module on BT-equipped units is an inference — this unit has
+   no BT module, the pads are otherwise unused, and the protocol is
+   unknown, so this cannot be developed here.
+5. **PA14 (pin 37), SWCLK** — both the bootloader (`bootloader/src/pins.rs`)
+   and the app (`firmware/src/lcd.rs`) set IOMUX `SWJTAG_GMUX = 100`
+   (full SWJ disabled) early at boot; PA13 (SWDIO) already serves as the
+   W25Q128 CS on that basis. So PA14 is a plain GPIO after that, and
+   using it costs nothing: recovery is the mask-ROM BOOT0 DFU and the
+   CDC bootloader, never SWD. Caveats: from reset until the bootloader's
+   remap (milliseconds) the pin is SWCLK with its internal pull-down, so
+   anything attached sees it pulled low during boot; and no board
+   connection is known — do a continuity check before driving it as an
+   output.
 
 I2C1 bus device map (0x0E-verified r20): TPA626 power monitor @ 0x40
 (mfr 0x5549, die 0x2260), FUSB302B PD PHY @ 0x22 (INT_N = PC13),
@@ -139,13 +226,9 @@ SPI2 with the LCD via CS=PA13.
    ever auto-acked an incoming frame, x = transmit collision, f = raw
    hex of whatever still sits in the RX FIFO.
 
-r104-era known issue, resolved since: the Request used to come back
-`r=2` (the transmitter would not start for the second back-to-back
-message) and the contract did not hold. The flow now runs as the
-automatic boot session (r138): it completes contracts on its own —
-contracted receipts through r239g — with every contract clearing BUSY
-(r179). The FUSB302's CC2 line is the charger's active line on this
-unit.
+Since r138 this flow runs as the automatic boot session and completes
+contracts on its own, every contract clearing BUSY (r179). The
+FUSB302's CC2 line is the charger's active line on this unit.
 
 ## Console
 
@@ -172,6 +255,11 @@ row from the host (r253; the main loop runs the save and logs
 i2c-trace`): `z` / `z2` = the I²C driver's transfer table since boot,
 `y` / `y<n>` = read / set its start-delay knob (cycles; applies at the
 next boot) — see *I²C: the dropped START*.
+Trigger commits from the host (r257/r259): `A5`/`A9`/`A12` = set the
+AFC target and commit (`A5` stops), `Q5`/`Q9`/`Q12`/`Q20` = the same
+for QC2, `C<mV>` = a QC3 continuous-mode target (e.g. `C9000`).
+`reboot` = soft reset into the app (the boot log, including
+`[accel] kxtj3 ok g0=…`, is replayed when a host connects).
 `c` = the applied calibration fields + the meter's raw registers
 (r221: `[cal] z=… c=… v=… raw=<bus>/<cur> f=<fresh>`). `x` = advance
 one screen forward (r225 — the remote navigation the screenshot
@@ -187,15 +275,15 @@ selection modes or the calibration wizard).
 
 ## PC link (r134/r135) — OpenFNB58 protocol, hardware-verified
 
-**Hold OK while plugging in** and the device enumerates as the stock
+**Hold BACK while plugging in** (OK until r180 — the bootloader owns
+OK-at-boot now) and the device enumerates as the stock
 FNB58 measurement interface instead of the CDC console: VID `2E3C`,
 PID `5558`, one HID interface, interrupt endpoints `0x83`/`0x03`,
 64-byte un-numbered input/output reports. The console stays the
 default — no button, no change. In PC-link mode the buzzer beeps at
 700 Hz (console boots at 500 Hz), the LCD shows the live power screen
 plus an `r135 i1=… i2=… p=…` status line (host command tallies), no
-PD task runs (the OK press that selected the mode must not trigger a
-session), and the TPA626 is reconfigured for fresh samples at 100 Hz
+PD task runs (a PC link is a data stream, not a trigger), and the TPA626 is reconfigured for fresh samples at 100 Hz
 (AVG=1, 588 µs conversions) instead of the console's AVG=64.
 
 Wire protocol as implemented by [OpenFNB58](https://github.com/yeckel/OpenFNB58)
@@ -302,29 +390,24 @@ logic, host-tested); the board layer is `dac.rs`
   EP-TA200 one or two exchanges are answered and echoed but not applied;
   three or more raise VBUS to 8.96 V (Samsung's `afc_set_ta_vchr` loops
   exchange / 38 ms / VBUS check the same way).
-  **r257 root cause of the old FAIL SILENT:** `afc_phy`'s microsecond
-  wait (`DmWire::delay_us` and `spin_us`, since r198) tested
-  `cycles - target < 2^31`, i.e. "already past the target", so it
-  returned at once: the 2.56 ms master ping and every data bit lasted a
-  few µs and no adapter could answer. The r212-r215 "partner-side
-  verdict" (no answer at any width, level or entry path) and the r211
-  direct-entry retry were built on that broken wait; the verdict is
-  void and the automatic direct retry is removed (`ad` stays). Bench,
-  EP-TA200 (Samsung, USB-A, AFC 9 V): entry drops D- at 1.29 s, the
-  slave ping is about 2.4 ms at about 1.8 V, the adapter echoes the
-  request byte (`0x46` and `0x08` decoded from its reply), 9 V reached
-  and held, 5 V stop restores 5 V, 12 V ends in `FAIL REFUSED`. The
-  receive threshold is now about 0.75 V (raw 930, was 1750).
-  **Console probes**: `af` = full AFC commit (handshake path), `ad` =
-  direct entry (no handshake), `ap` = ping sweep after entry (r257: the
-  D- edge timeline after each ping, `edges: +t -t` in µs), `A5`/`A9`/
-  `A12` = set the AFC target and commit (r257; `A5` stops); `Q5`/`Q9`/
-  `Q12`/`Q20` = the same for QC2 and `C<mV>` for a QC3 target (r259).
-  Bench, multi-protocol charger (r259): QC2 9 V and 12 V followed, 20 V
-  ignored (12 V-class charger); QC3 7.0, 10.55, 11.94 and 3.58 V
-  reached; AFC 9 V followed, 12 V refused. Exchanges
-  log the wire envelope `[afc] wire ping= rx_lo= rx_hi= n=` (raw
-  counts).
+  **Why AFC never answered before r258:** `afc_phy`'s microsecond wait
+  (`DmWire::delay_us` / `spin_us`) tested "already past the target"
+  and returned at once, so the 2.56 ms ping and every data bit lasted
+  a few µs. The r211–r215 conclusions drawn from those failures (the
+  "partner-side verdict", the automatic direct-entry retry) are void
+  and the retry is removed. The receive threshold is about 0.75 V
+  (raw 930, r257).
+  **Bench results**: EP-TA200 (Samsung, USB-A, AFC 9 V only) — entry
+  drops D− at 1.29 s, the slave ping is about 2.4 ms at about 1.8 V,
+  the adapter echoes the request byte, 9 V reached and held, 5 V stop
+  restores 5 V, 12 V ends in `FAIL REFUSED`. A multi-protocol 12 V-class
+  charger (r259): QC2 9 V and 12 V followed, 20 V ignored; QC3 7.0,
+  10.55, 11.94 and 3.58 V reached; AFC 9 V followed, 12 V refused.
+  **Console**: `af` = full AFC commit (handshake path), `ad` = direct
+  entry (no handshake), `ap` = ping sweep after entry (the D− edge
+  timeline after each ping, `edges: +t -t` in µs), plus the
+  `A…`/`Q…`/`C<mV>` commits listed under *Console*. Exchanges log the
+  wire envelope `[afc] wire ping= rx_lo= rx_hi= n=` (raw counts).
 - **The 12 V request (r252) is an fnb58 extension, not a reference
   value.** The reference driver, kws-x1 and the `single-wire-protocols`
   revision kws-x1 pins (`cdd1101`) carry only 5 V (`0x08`) and 9 V
@@ -370,14 +453,6 @@ logic, host-tested); the board layer is `dac.rs`
   the published TPA626 bus voltage (`vb=`) — `FOLLOWED`/`IGNORED`
   verdicts per fixed request.
 
-The `run-bootloader` console command (r184–r188, BPR battery-domain
-cookie + the BPR *peripheral clock* fix) reboots into the update
-bootloader without the OK button; `tools/fnb58-flash.py` installs a
-new app over the bootloader's CDC link — and (r198) when it finds the
-tester in log mode it sends `run-bootloader` itself, waits for the
-re-enumeration (rescanning if Windows renumbers the COM port) and
-flashes: one command from any state.
-
 ## Ripple scope (r199–r209)
 
 The 6th screen is a port of kws-x1's ripple tab. Analysis is a 1:1
@@ -386,10 +461,12 @@ kws-x1's `firmware-core` ripple/spectrum modules; the acquisition task
 (`ripple.rs`) follows their dedicated-ADC arrangement as far as the
 chip allows:
 
-- **Hardware** (user trace): **PA6 / ADC12_IN6 / LQFP48 pin 16** — a
-  diode to GND with a 100 k pull-up biases the node to ~0.6 V, so a
-  raw reading near ~745 counts is the *expected* idle, and the
-  analysis is mean-centered (exact DC removal) so the bias drops out.
+- **Hardware** (user trace): **PA6 / ADC12_IN6 / LQFP48 pin 16**
+  (shorted to PA7 / pin 17) — a diode clamp with a 100 k pull-up; the
+  node idles at ≈1.8 V (≈2240 raw counts on the 2026-12-02 bench; the
+  early "~0.6 V / ~745 counts" estimate in `ripple.rs`'s module doc is
+  wrong). The analysis is mean-centered (exact DC removal), so the bias
+  drops out.
 - **Why ADC1 + DMA1 ch1, shared with the internal channels — not a
   dedicated ADC (r200/r201, RM receipts)**: the first hardware round
   (r199, ADC2 + DMA1 ch3) failed every capture, and the RM explains
@@ -434,7 +511,7 @@ chip allows:
   is no long-press, so kws-x1's long-OK reset-to-defaults is absent.
 - Console evidence: `[ripple] adc1+dma1c1 up` at boot, a
   `[ripple] tb= pp= rms= mn= mx= tr=` line on the 2 s heartbeat while
-  the screen is shown (`mn`/`mx` are raw counts — the ~745 diode idle
+  the screen is shown (`mn`/`mx` are raw counts — the ≈2240 idle
   proves the front end), and every failure path logs with a register
   dump: `[ripple] fail <cause> c2= sts= ch= cnt=` + `sel= s0= s1023=`
   (first failure and every 20th after), `ok fails=N` on recovery, and
@@ -452,6 +529,19 @@ a button press** the backlight dims to **20%**; any press restores 100%
 (`[bl] dim 20%` / `[bl] wake` on the console). Console `b` toggles the
 dim immediately (hardware check without waiting the minute). PC-link
 mode keeps full brightness.
+
+## Screen orientation (r256)
+
+The KXTJ3 (I²C 0x0E) decides between the normal and the 180°-rotated
+panel orientation from the **sign of its X axis**, absolutely — not
+relative to the boot pose as before r256 (a tester booted flat never
+flipped in its own plane, flipped when laid face down, and an
+upside-down boot stayed upside down). Bench calibration (2026-12-02):
+upright and readable x ≈ −1 g, upside down x ≈ +1 g, flat screen-up
+z ≈ −1 g; Y is the other in-plane axis. Flat, short-end and mid-tilt
+readings keep the current orientation, and the boot orientation is
+applied before the first frame. The boot log prints `[accel] kxtj3 ok
+g0=` with the raw x/y/z in hex.
 
 ## I²C: the dropped START (r254)
 
@@ -579,15 +669,6 @@ mismatch logs `[set] flash JEDEC FAIL` and leaves defaults. Console
 `bt` flips the click and saves it from the host (the same save as the
 row's OK).
 
-**The r253 image on the bench board (2026-11-25/26).** As first
-committed, this change's image booted badly on the bench board — 4
-boots of 4 failed their first I²C transactions (the PD diagnostic's
-snapshot read, then the meter identification read and the accelerometer
-init; PD parked with `err=257`) where r252 booted clean. The cause was
-not in this change but in the I²C driver's START timing, which the
-section *I²C: the dropped START* covers. With the driver fixed, this
-same source boots clean (r255, 15 boots of 15).
-
 ## Calibration (r221/r221b/r226)
 
 Screen 11/11 (CAL, r226 landing) — the screen first shows the APPLIED
@@ -710,124 +791,95 @@ host navigate and capture every screen without touching the buttons:
 ## Build and flash
 
 ```sh
-./make-bin.sh    # cargo build --release + rust-objcopy
-                 # -> fnb58-bl-rNNN.bin (bootloader, <= 16 KiB guard)
-                 # -> fnb58-app-rNNN.bin (firmware, linked at 0x08004000)
-                 # -> fnb58-full-rNNN.bin (bl padded to 16 KiB + app) + md5s
+./make-bin.sh rNNN          # cargo build --release + rust-objcopy (Git Bash)
+                            # -> fnb58-bl-rNNN.bin   (bootloader, <= 16 KiB guard, padded)
+                            # -> fnb58-app-rNNN.bin  (firmware, linked at 0x08004000)
+                            # -> fnb58-full-rNNN.bin (1 MiB install image, trailer embedded) + md5s
+                            # and copies them to the tracked fnb58-{bl,app,full}.bin
+python tools/make-bin-dev.py  # Windows-native twin for test builds: writes
+                              # fnb58-{bl,app,full}-dev.bin, never the tracked names
 ```
 
-### r180: flash layout under the custom bootloader
+**The tracked `fnb58-app.bin` / `fnb58-bl.bin` / `fnb58-full.bin` are
+still the r253 build (64 KiB bootloader layout, app at 0x08010000)** —
+they predate bl9 and do not run on a bl10 device. Build a current image
+before flashing.
+
+### Everyday update (app only, over USB CDC)
+
+```sh
+python tools/fnb58-flash.py COM6 fnb58-app-dev.bin   # pip install pyserial
+```
+
+Works from any state: if the tester is running the app, the flasher
+sends `run-bootloader` itself (the app sets a battery-domain cookie,
+BPR DT2 = 0xB007, and soft-resets; the bootloader consumes it), waits
+for the re-enumeration (rescanning if Windows renumbers the COM port)
+and flashes. Holding OK at reset enters the bootloader by hand. The
+flasher writes nothing until the device answers `INFO` with a `[bl]`
+line, reads the bootloader's base from it (`base=08004000`; absent = a
+bl8-or-older device at 0x08010000), and refuses an image whose reset
+vector is not within 4 KiB past that base — an app linked for the
+other layout would pass every CRC and never boot. `--adopt
+fnb58-app-rNNN.bin` writes a trailer for an app installed by other
+means (the device CRCs its own flash against the local image first).
+
+### Flash layout (bl10)
 
 | Region | Range | Contents |
 |---|---|---|
-| Bootloader | 0x08000000..0x08004000 | `bootloader/` — CDC update port (16 KiB since bl9; 64 KiB through bl8) |
+| Bootloader | 0x08000000..0x08004000 | `bootloader/` — CDC update port, about 12 KB used (64 KiB slot through bl8) |
 | App | 0x08004000..0x080FF800 | this firmware (main + pdmin bins share `firmware/memory.x`) |
 | Trailer | 0x080FF800..0x08100000 | image-valid metadata: magic `FNB5`, size, CRC-32, ~CRC |
 
-The trailer is the boot gate: the bootloader jumps only when the
-trailer's CRC matches the app bytes actually in flash. Because of that,
-`fnb58-full-rNNN.bin` is a **1 MiB install image that embeds the
-trailer** (`tools/mkfull.py` computes it from the app binary) — a bare
-bl+app concatenation would leave the trailer erased and the device
-would wait in update mode forever, even right after a DFU install. Any
-CDC upload without a fresh `COMMIT` makes the trailer disagree with
-flash again → back to update mode.
+The bootloader jumps to the app only when the trailer's CRC matches the
+app bytes in flash **and** the vector table looks like this layout's
+(SP in SRAM, Thumb reset vector within 4 KiB past 0x08004000, where
+cortex-m-rt puts `Reset`); otherwise it stays in update mode — a
+foreign image can no longer hang it (bl10; bl9 jumped into an r255 app
+and stalled). The app sets `VTOR = board::APP_BASE` as its first act.
+The bootloader's own sectors are hard-refused by its flash driver, and
+the trailer is written only when the device's CRC of the written region
+matches the host's, so an interrupted upload always leaves update mode
+reachable.
 
-**bl9 (16 KiB layout):** the bootloader was slimmed from 21.9 KB (in a
-64 KiB slot) to about 12 KB, and the boundary moved from 0x08010000 to
-0x08004000 — the app gains 48 KiB, all inside the zero-wait-state flash.
-Same protocol, same banner, beep, OK-held and `run-bootloader` entry:
-the async executor and time driver are gone (a plain loop with
-cycle-counted delays), GPIO is direct register writes, and the CRC uses
-a 16-entry table. `INFO` now ends in `base=08004000`; the flasher reads
-it (absent = a bl8-or-older device, base 0x08010000) and refuses an
-image whose reset vector is not inside its own image at that base — an
-app built for the other layout would pass every CRC and then never boot.
-Moving the boundary rewrites the bootloader sector, which only the
-BOOT0 DFU (or another full-image install) can do: install
-`fnb58-full-rNNN.bin` once with `python tools/fnb58-dfu.py
-fnb58-full-rNNN.bin` (erase, program, full read-back verify; release
-BOOT0 and power-cycle afterwards), after that the CDC flow below works
-as before. `../fnb58-research/at32dfu.py` does NOT work: it writes to
-DFU alt 1, the option bytes; the flash is alt 0 (DfuSe commands).
+The bootloader runs the vendor C CDC stack (2E3C:5740, same VID/PID as
+the app console), shows an LCD banner + one beep, and serves a text
+protocol: `INFO` / `BEGIN <size>` / a back-to-back stream of 2056-byte
+CRC-checked blocks, one per 2 KiB sector / `COMMIT <size> <crc8>` /
+`RESET`; every failure is a loud `[bl] ERR` / `[bl] NAK` line.
 
-**bl10:** the reset-vector range check alone let a 0x08010000-linked
-app through on the first bench round (its reset vector, 0x0801_01xx,
-also lies inside a ~300 KiB image at 0x08004000) and bl9 jumped into it
-and hung. bl10 requires the reset vector within 4 KiB past the base
-(cortex-m-rt puts Reset first in .text) and drops into update mode on a
-foreign vector table instead of stalling; the flasher and mkfull.py
-apply the same rule. Bench-verified 2026-12-02: app boots, CDC
-reflash via `run-bootloader`, an old-layout image refused by the
-flasher, and one forced past it lands in update mode.
+### Full install and recovery (mask-ROM DFU)
 
-The bootloader starts when OK (PB4) is held at
-reset — or automatically when the trailer says the app is
-empty/invalid. It runs the vendor C CDC stack (2E3C:5740, same VID/PID
-as the app console), shows an LCD banner + one beep, and serves a text
-protocol (`INFO` / `BEGIN <size>` / a back-to-back stream of
-2056-byte CRC-checked blocks, one per 2 KiB sector / `COMMIT <size>
-<crc8>` / `RESET`) — every failure is a loud `[bl] ERR`/`[bl] NAK`
-line. bl4 stays in the Block phase until the announced block count is
-consumed (countdown on ACK, NAK'd blocks retried in place) or 3 s of
-silence, its writable-window guard covers the whole trailer sector, and
-its LCD constructor claims the PB3 backlight gate high (bl1 left the
-phase after every block; bl2 half-wrote the trailer via the narrow
-guard; bl3 left the backlight floating — screen dark — all found in
-the first hardware rounds). The trailer is
-written only when the device's own CRC of the written region matches
-the host's, so an interrupted or bad upload always leaves update mode
-reachable. The bootloader's own sectors are hard-refused by its flash
-driver's address guard.
-
-Update flow after the one-time install:
+Only needed for a bootloader change or a bricked app. **BOOT0 (pin 44)
+high at power-on** → the AT32 mask ROM enumerates as a DfuSe device
+(2E3C:DF11, needs the WinUSB driver); it never touches PA13/PA14 and
+cannot be erased, so this path always works.
 
 ```sh
-# one-time install of both images via the BOOT0 DFU (trailer embedded —
-# the device boots the app on the FIRST power-up):
-python ../fnb58-research/at32dfu.py fnb58-full-r188.bin   # at 0x08000000
-# later app-only updates (hold OK while pressing reset):
-python tools/fnb58-flash.py COM7 fnb58-app-rNNN.bin       # pip install pyserial
-# adopt an app installed by other means (no upload; device CRCs its own
-# flash against the local image before writing the trailer):
-python tools/fnb58-flash.py COM7 --adopt fnb58-app-rNNN.bin
+python tools/fnb58-dfu.py fnb58-full-rNNN.bin   # pip install libusb1
 ```
 
-The app console also accepts `run-bootloader` + Enter (r184): it sets
-the battery-domain request cookie (BPR DT2 = 0xB007) and soft-resets;
-the bootloader consumes the cookie and enters update mode — no
-OK-held + reset dance needed. The cookie is cleared when consumed and
-does not survive power removal (a power cycle just boots normally).
-r188 note: the BPR peripheral needs BOTH APB1 clocks (PWC bit 28 and
-BPR bit 27) enabled before its DT registers respond — the missing BPR
-clock gate was why every battery-domain cookie read 0 since the r16x
-crash-diagnosis rounds; the boot counter (`boots=`) now actually
-increments across soft resets.
-`tools/fnb58-flash.py` refuses to write anything until the device
-answers `INFO` with a `[bl]` line — talking to the app console by
-mistake fails loudly, never silently. PC-link (OpenFNB58 HID) moved
-from OK-held to **BACK-held (PB9) at boot** in r180, because the
-bootloader owns OK-at-boot. The app bins set `VTOR = board::APP_BASE` (0x08004000) as
-their first act (cortex-m-rt's `set-vtor` is off; kws-x1 does the same
-write).
+It erases every 2 KiB sector the image covers, programs the non-blank
+ones on DFU alt 0 (internal flash), reads the whole range back and
+compares; release BOOT0 and power-cycle afterwards. The first erase
+after power-on can report `errFIRMWARE` once — the tool retries. The
+full image embeds the trailer (`tools/mkfull.py`), so the first boot
+runs the app directly. `../fnb58-research/at32dfu.py` does **not**
+work: it targets alt 1, the option bytes.
 
-Flashing: **BOOT0 (pin 44) strapped high at power-on → the AT32 mask-ROM
-boot ROM enumerates as a USB DFU device (2E3C:DF11) → flash
-`fnb58-firmware.bin` with Artery ICP (DFU mode) or `at32dfu.py`**
-(`../fnb58-research/`). The mask ROM is indestructible, so this path
-always works — it never touches PA13/PA14. Each round ships a uniquely
-named copy (`fnb58-rNNN-tag.bin`) plus the build tag in every heartbeat
-— three flashes silently failed to take before that protocol existed.
+**Rollback to the old layout:** `fnb58-full-predump-bl8.bin`
+(untracked, in this folder) is the exact flash dump taken before the
+bl9 migration (bl8 + its app); installing it with `fnb58-dfu.py`
+restores the 64 KiB layout, after which only 0x08010000-linked apps
+boot.
 
-**⚠ One-way door (for the STOCK firmware only):** the first full flash
-erase destroyed the stock FNIRSI firmware *and* its proprietary USB
-bootloader — there is no way back to stock (`Fnb58V0.68.ufn` in
-`../fnb58-research/` is useless without that bootloader). Re-flashing
-*this* firmware, however, is always possible via the BOOT0-high DFU.
-Consequence: the SWD pins (PA13/PA14, pins 34/37) are NOT needed for
-flashing — the firmware may repurpose them as GPIO by setting the
-SWJTAG remap to `100` (full SWJ disabled); the cost is only runtime
-SWD debugging, which this project never uses.
+**⚠ No way back to stock:** the first full erase destroyed the FNIRSI
+firmware and its proprietary USB bootloader; `Fnb58V0.68.ufn` in
+`../fnb58-research/` is useless without it. Re-flashing *this*
+firmware is always possible via the BOOT0 DFU — which is also why the
+SWD pins (PA13/PA14) are not needed and both images disable SWJ
+(`SWJTAG_GMUX = 100`).
 
 ## Roadmap
 
@@ -842,6 +894,12 @@ SWD debugging, which this project never uses.
 4. KXTJ3 tap/wake features. ~~W25Q128 logging~~ (the offline
    recorder, r239). ~~ADC (ripple/VBUS taps)~~ (the ripple scope,
    r199–r209).
-5. PC-link sentinels: trace the D+/D− ADC taps (likely among the
-   unclaimed PA0–PA7) to replace the last 0 sentinels in the
-   OpenFNB58 stream (temperature is live since r136).
+5. PC-link sentinels: the D+/D− taps are traced now (PA3/PA2 on ADC3,
+   r201) but the OpenFNB58 stream still sends 0 for them — wire
+   `adc::read_line_mv` into the report (temperature is live since r136).
+6. Ripple at the stock rate: ADC1+ADC2 short-shift interleave on
+   PA6/PA7 (≈3.4 MSPS at the current clocks — see pin note 2).
+7. Pin follow-ups: meter VBAT (pin 1); find the RS2228 measure-path
+   landing pins and PB2's non-default use; a continuity check on PA14
+   before reusing it. The USART1 (PA9/PA10) Bluetooth link needs a
+   BT-equipped unit.

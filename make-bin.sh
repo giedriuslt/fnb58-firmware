@@ -8,7 +8,7 @@
 #                          bootloader (padded to 16 KiB), the app, and
 #                          the trailer sector at 0x080FF800 — flash via
 #                          the BOOT0 DFU at 0x08000000
-#                          (fnb58-research/at32dfu.py). The embedded
+#                          (tools/fnb58-dfu.py). The embedded
 #                          trailer makes the first boot run the app
 #                          directly instead of waiting in update mode.
 #                          After that, app updates go through the
