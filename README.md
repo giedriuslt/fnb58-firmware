@@ -15,9 +15,9 @@ The PD passthrough sniffer is **not working** (see its section below).
 
 > **Flash layout changed (bl9/bl10).** The bootloader is 16 KiB and the
 > app is linked at **0x08004000**. Every app image built before bl9
-> (r255 and older, including the tracked `fnb58-app.bin` /
-> `fnb58-full.bin`, which are still r253) is linked at 0x08010000 and
-> will **not** boot on a bl10 device — the flasher refuses it. See
+> (r255 and older, i.e. every untracked `fnb58-app-r1xx/r2xx.bin` up to
+> r255) is linked at 0x08010000 and will **not** boot on a bl10 device —
+> the flasher refuses it. The tracked binaries are r259 on bl10. See
 > *Build and flash*.
 
 ## Architecture
@@ -800,10 +800,10 @@ python tools/make-bin-dev.py  # Windows-native twin for test builds: writes
                               # fnb58-{bl,app,full}-dev.bin, never the tracked names
 ```
 
-**The tracked `fnb58-app.bin` / `fnb58-bl.bin` / `fnb58-full.bin` are
-still the r253 build (64 KiB bootloader layout, app at 0x08010000)** —
-they predate bl9 and do not run on a bl10 device. Build a current image
-before flashing.
+The tracked `fnb58-app.bin` / `fnb58-bl.bin` / `fnb58-full.bin` are
+**r259 on bl10** (app at 0x08004000; byte-identical to the dev build
+running on the bench tester, 2026-12-02). Round-tagged images from r255
+and older are the 64 KiB layout and do not run on a bl10 device.
 
 ### Everyday update (app only, over USB CDC)
 
