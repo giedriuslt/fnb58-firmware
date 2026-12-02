@@ -680,6 +680,12 @@ async fn main(spawner: Spawner) {
     let mut btns = buttons::Buttons::new();
     let mut sender = Sender::new();
     let mut ui = Ui::new();
+    // r256: show the right way up from the first frame — the orientation
+    // is absolute now, so a tester powered up upside down starts flipped.
+    let boot_flipped = accel_ok && gravity0.upside_down() == Some(true);
+    if boot_flipped {
+        lcd.set_inverted(true).await;
+    }
     ui.enter(&mut lcd, Screen::Power).await;
 
     // r102: EXINT lines. Buttons keep their pull-ups (Buttons::new) and
@@ -868,8 +874,8 @@ async fn main(spawner: Spawner) {
     // Screen orientation (r122): the APPLIED state and the detector's
     // settled state (r125: the hold tracks the detected state, so the
     // un-flip can fire too — r124 only ever flipped once).
-    let mut flipped = false;
-    let mut last_seen = false;
+    let mut flipped = boot_flipped;
+    let mut last_seen = boot_flipped;
     let mut flip_hold: u32 = 0;
     // Held-button bitmask for the PD session's stop gate (persists across
     // loop iterations; r114 reset it every pass, breaking BACK-stop).
@@ -1869,27 +1875,18 @@ async fn main(spawner: Spawner) {
             let mut guard = pd_task::BUS.lock().await;
             if let Some(bus) = guard.0.as_mut() {
                 if let Ok(g) = kxtj3::read(bus).await {
-                    // r124: "flipped" = the current gravity points mostly
-                    // OPPOSITE the boot calibration (dot product strongly
-                    // negative): the device was turned over ~180 degrees,
-                    // independent of which axis the board mounts the
-                    // sensor along. Settled = the current vector is as
-                    // large as the calibration (not mid-tilt).
-                    let dot = i32::from(g.x) * i32::from(gravity0.x)
-                        + i32::from(g.y) * i32::from(gravity0.y)
-                        + i32::from(g.z) * i32::from(gravity0.z);
-                    let norm0 = i32::from(gravity0.x) * i32::from(gravity0.x)
-                        + i32::from(gravity0.y) * i32::from(gravity0.y)
-                        + i32::from(gravity0.z) * i32::from(gravity0.z);
-                    let norm = i32::from(g.x) * i32::from(g.x)
-                        + i32::from(g.y) * i32::from(g.y)
-                        + i32::from(g.z) * i32::from(g.z);
-                    let now_flipped = 4 * dot < -norm0 && norm * 4 >= norm0;
+                    // r256: absolute orientation from the screen's vertical
+                    // axis (kxtj3::Gravity::upside_down). No confident
+                    // reading (flat on the desk, on a short end, mid-tilt)
+                    // = no evidence: the hold restarts and the screen
+                    // keeps its current orientation.
+                    let detected = g.upside_down();
                     // The hold counts consecutive polls agreeing with the
                     // detected state; when it has settled for ~1 s and the
                     // settled state differs from the APPLIED one, apply it
                     // (works for the flip AND the un-flip).
-                    if now_flipped == last_seen {
+                    let now_flipped = detected.unwrap_or(last_seen);
+                    if detected.is_some() && now_flipped == last_seen {
                         flip_hold += 1;
                     } else {
                         flip_hold = 0;

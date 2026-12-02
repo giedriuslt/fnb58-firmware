@@ -3,9 +3,11 @@
 //!
 //! The KWS-X1 used an LIS3DH with hardware 6D position interrupts; the
 //! KXTJ3 has no such engine, so orientation is decided in software from
-//! the gravity vector: the tester is calibrated lying however it rests at
-//! boot, and "flipped" means the device was turned over — the gravity
-//! axis sign reversed while the horizontal axes read near zero.
+//! the sign of the sensor's X axis (the screen's vertical axis) — see
+//! [`Gravity::upside_down`]. Before r256 the boot pose was taken as
+//! "normal" and a flip meant gravity reversing against it, which never
+//! fired for a tester booted flat and rotated in its own plane, fired for
+//! one laid face down, and locked in an upside-down boot.
 
 use embassy_at32::i2c::I2c;
 use embedded_hal_async::i2c::{I2c as _, Operation};
@@ -31,7 +33,29 @@ pub struct Gravity {
     pub z: i16,
 }
 
+/// Minimum |x| for a confident orientation reading: ~0.45 g, i.e. the
+/// tester tilted at least ~27 degrees up from lying flat.
+const ORIENT_MIN: i16 = 450;
+
 impl Gravity {
+    /// Absolute screen orientation from the fixed mounting axes, calibrated
+    /// on the bench (r256): upright and readable reads x ≈ -1 g, upside
+    /// down (rotated 180 degrees in the screen plane) reads x ≈ +1 g, flat
+    /// on its back reads z ≈ -1 g. Y is the other in-plane axis (standing
+    /// on a short end), Z points through the glass.
+    ///
+    /// `Some(true)` = upside down, `Some(false)` = upright, `None` = no
+    /// confident answer (flat, standing on a short end, mid-tilt) — the
+    /// caller keeps whatever orientation it already shows. The dead band
+    /// between the two signs is the hysteresis.
+    pub fn upside_down(&self) -> Option<bool> {
+        let ax = self.x.unsigned_abs();
+        if ax < ORIENT_MIN as u16 || ax <= self.y.unsigned_abs() {
+            return None;
+        }
+        Some(self.x > 0)
+    }
+
     /// True when the vector is dominated by one axis (a settled, flat or
     /// upright device — not mid-tilt).
     pub fn settled(&self) -> bool {
