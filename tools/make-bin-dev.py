@@ -8,9 +8,9 @@ the artifacts carry a -dev suffix and the tracked shipping names
 a dev build cannot clobber the last verified shipping binaries.
 
 Outputs (repo root):
-  fnb58-bl-dev.bin     bootloader raw binary (guard: <= 64 KiB)
-  fnb58-app-dev.bin    application raw binary (linked at 0x08010000;
-                       guard: <= 958 KiB)
+  fnb58-bl-dev.bin     bootloader raw binary (guard: <= 16 KiB, padded)
+  fnb58-app-dev.bin    application raw binary (linked at 0x08004000;
+                       guard: <= 1006 KiB)
   fnb58-full-dev.bin   one-time install image (exactly 1 MiB, trailer
                        embedded — flash via the BOOT0 DFU at 0x08000000)
 
@@ -28,8 +28,8 @@ ROUND = "dev"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGET = "thumbv7em-none-eabihf"
 ELF_DIR = os.path.join("target", TARGET, "release")
-BL_LIMIT = 65536
-APP_LIMIT = 0xEF800
+BL_LIMIT = 0x4000    # bl9: 16 KiB (bl8 and older: 64 KiB)
+APP_LIMIT = 0xFB800  # 0x08004000..0x080FF800 (1006 KiB)
 
 # cargo may not be on PATH in some shells; the default rustup location
 # is tried second. Same for rust-objcopy (rustup ships it per
@@ -90,8 +90,8 @@ def main():
     if app_size > APP_LIMIT:
         sys.exit(f"FATAL: app is {app_size} bytes, limit is {APP_LIMIT}")
 
-    # Pad the bootloader to exactly 64 KiB with 0xFF (the erased-flash
-    # state) so the app starts at 0x08010000 in the concatenated image.
+    # Pad the bootloader to exactly 16 KiB with 0xFF (the erased-flash
+    # state) so the app starts at 0x08004000 in the concatenated image.
     pad = BL_LIMIT - bl_size
     if pad > 0:
         with open(bl, "ab") as f:

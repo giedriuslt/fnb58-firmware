@@ -43,37 +43,32 @@ pub fn recv(buf: &mut [u8]) -> usize {
 /// loop tick continues). Overflow drops the OLDEST bytes — recent
 /// evidence wins, same rule as the app's boot-log ring.
 pub struct TxRing {
-    buf: [u8; 1024],
+    buf: [u8; RING],
     head: usize,
     len: usize,
-    dropped: u32,
 }
+
+/// Ring size (a power of two: indices wrap with a mask).
+const RING: usize = 1024;
 
 impl TxRing {
     pub const fn new() -> Self {
         Self {
-            buf: [0; 1024],
+            buf: [0; RING],
             head: 0,
             len: 0,
-            dropped: 0,
         }
     }
 
-    /// Queue bytes for the host.
+    /// Queue bytes for the host; a full ring drops its oldest byte per
+    /// new one.
     pub fn push(&mut self, data: &[u8]) {
-        let mut data = data;
-        if data.len() > self.buf.len() {
-            self.dropped += (data.len() - self.buf.len()) as u32;
-            data = &data[data.len() - self.buf.len()..];
-        }
-        if self.len + data.len() > self.buf.len() {
-            let drop_n = self.len + data.len() - self.buf.len();
-            self.head = (self.head + drop_n) % self.buf.len();
-            self.len -= drop_n;
-            self.dropped += drop_n as u32;
-        }
         for &b in data {
-            self.buf[(self.head + self.len) % self.buf.len()] = b;
+            if self.len == RING {
+                self.head = (self.head + 1) % RING;
+                self.len -= 1;
+            }
+            self.buf[(self.head + self.len) % RING] = b;
             self.len += 1;
         }
     }
@@ -84,12 +79,10 @@ impl TxRing {
     }
 
     /// Drain step: up to four packets, stopping on a busy endpoint.
-    /// Returns bytes actually handed to the USB stack.
-    pub fn flush_step(&mut self) -> usize {
+    pub fn flush_step(&mut self) {
         if !configured() {
-            return 0;
+            return;
         }
-        let mut sent = 0;
         for _ in 0..4 {
             if self.len == 0 {
                 break;
@@ -97,16 +90,14 @@ impl TxRing {
             let n = self.len.min(64);
             let mut chunk = [0u8; 64];
             for (i, item) in chunk.iter_mut().enumerate().take(n) {
-                *item = self.buf[(self.head + i) % self.buf.len()];
+                *item = self.buf[(self.head + i) % RING];
             }
             // 0 = accepted, nonzero = endpoint busy (retry next tick).
             if unsafe { bl_usb_send(chunk.as_ptr(), n as u16) } != 0 {
                 break;
             }
-            self.head = (self.head + n) % self.buf.len();
+            self.head = (self.head + n) % RING;
             self.len -= n;
-            sent += n;
         }
-        sent
     }
 }

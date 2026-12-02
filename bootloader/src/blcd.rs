@@ -1,285 +1,192 @@
 //! Minimal ST7789 banner for the bootloader — a trimmed copy of the
 //! proven `firmware/src/lcd.rs` (same pins, same init sequence, same 5x7
-//! font, same 12 MHz SPI2 rate). Purpose: update mode must be visible
-//! from across the room; a black screen in update mode looks like a
-//! brick. Only what a two-line banner needs survives the trim.
+//! font glyphs, same 12 MHz SPI2 rate). Purpose: update mode must be
+//! visible from across the room; a black screen in update mode looks
+//! like a brick. Only what a three-line banner needs survives the trim:
+//! blocking SPI writes (no async), a table-driven init, and only the
+//! glyphs the banner strings use.
 
-use embassy_at32::gpio::{AlternatePin, Drive, OutputPin, Port};
-use embassy_at32::spi::Spi;
-use embassy_time::Timer;
+use crate::pins::{self, B};
+use embassy_at32::spi::{Divider, Mode, Spi};
 
 /// Screen geometry: landscape 320x240.
 const W: u16 = 320;
 const H: u16 = 240;
 
-/// Banner colors: white on the panel's black.
-const FG: u16 = 0xFFFF;
-const BG: u16 = 0x0000;
+/// Control pins on port B: CS (active low), DC, RST, backlight gate PB3
+/// (verified; bl3 forgot it and update mode looked like a brick).
+const CS: u32 = 12;
+const DC: u32 = 11;
+const RST: u32 = 10;
+const BACKLIGHT: u32 = 3;
 
-pub struct Lcd {
-    spi: Spi,
-    dc: OutputPin,
-    cs: OutputPin,
-    rst: OutputPin,
-    /// Backlight gate PB3 (verified). Claimed high and then simply held —
-    /// same as the app's driver. bl3 forgot this pin: the panel ran its
-    /// whole init in the dark and update mode looked like a brick.
-    #[allow(dead_code)]
-    backlight: OutputPin,
+fn spi() -> Spi {
+    // SAFETY: SPI2 belongs to this module alone; `new_spi2` only
+    // (re)programs the same mode/divider, so calling it once in `init`
+    // and stealing the handle later is the same peripheral state.
+    unsafe { Spi::new_spi2(Mode::Mode0, Divider::Div4) }
 }
 
-impl Lcd {
-    /// Claim the pins and SPI2, and release PA15/PB3/PB4 from JTAG (the
-    /// SWJTAG remap — without it PB3 stays JTDO and the button pins are
-    /// inaccessible).
-    ///
-    /// # Safety
-    ///
-    /// Exclusive-startup contract: claims SPI2, PB3/PB10-PB12/PB13/PB15
-    /// and the IOMUX remap register; call once, before anything touches
-    /// those pins.
-    pub unsafe fn new(spi: Spi) -> Self {
-        // SWJTAG remap = vendor gpio_pin_remap_config(SWJTAG_GMUX_010):
-        // IOMUX_REMAP7.SWJTAG_GMUX = 010 (JTAG-DP disabled, SW-DP enabled);
-        // value 100 (0x04) = full SWJ disabled, as the app's driver does.
-        let crm = unsafe { embassy_at32::pac::at32f403a::CRM::steal() };
-        crm.apb2en().modify(|_, w| w.iomux().bit(true));
-        let iomux = unsafe { embassy_at32::pac::at32f403a::IOMUX::steal() };
-        iomux.remap7().modify(|_, w| unsafe { w.swjtag_gmux().bits(0x04) });
+/// One command byte (D/C low) and its data bytes (D/C high), CS framed.
+/// `write_busy` drains the shifter before returning, so D/C and CS never
+/// change under a byte in flight.
+fn cmd_data(spi: &Spi, cmd: u8, data: &[u8]) {
+    pins::set(B, DC, false);
+    pins::set(B, CS, false);
+    let _ = spi.write_busy(&[cmd]);
+    pins::set(B, DC, true);
+    let _ = spi.write_busy(data);
+    pins::set(B, CS, true);
+}
 
-        // Control pins: CS/DC/RST push-pull, idle high; backlight gate
-        // PB3 claimed HIGH (the app driver's exact behavior — without it
-        // the gate floats and the screen stays dark).
-        let cs = unsafe { OutputPin::new_push_pull(Port::B, 12, true, Drive::Moderate) }
-            .expect("PB12 claim");
-        let dc = unsafe { OutputPin::new_push_pull(Port::B, 11, true, Drive::Moderate) }
-            .expect("PB11 claim");
-        let rst = unsafe { OutputPin::new_push_pull(Port::B, 10, true, Drive::Moderate) }
-            .expect("PB10 claim");
-        let backlight = unsafe { OutputPin::new_push_pull(Port::B, 3, true, Drive::Moderate) }
-            .expect("PB3 claim");
-        let _sck =
-            unsafe { AlternatePin::new_push_pull(Port::B, 13, Drive::Moderate) }.expect("PB13");
-        let _mosi =
-            unsafe { AlternatePin::new_push_pull(Port::B, 15, Drive::Moderate) }.expect("PB15");
+/// Pixel data (D/C high) inside one CS frame.
+fn pixels(spi: &Spi, data: &[u8]) {
+    pins::set(B, CS, false);
+    let _ = spi.write_busy(data);
+    pins::set(B, CS, true);
+}
 
-        Self {
-            spi,
-            dc,
-            cs,
-            rst,
-            backlight,
-        }
+/// The app driver's init sequence verbatim (proven on this panel), as
+/// `[cmd, delay_ms, len, data...]` records.
+#[rustfmt::skip]
+const INIT: &[u8] = &[
+    0x01, 150, 0,                               // SWRESET
+    0x11, 120, 0,                               // SLPOUT
+    0xB2, 0, 5, 0x0C, 0x0C, 0x00, 0x33, 0x33,   // porch
+    0xB7, 0, 1, 0x35,                           // gate ctrl
+    0xBB, 0, 1, 0x19,                           // VCOMS
+    0xC0, 0, 1, 0x2C,                           // LCMCTRL
+    0xC2, 0, 1, 0x01,                           // VDV/VRH enable
+    0xC3, 0, 1, 0x12,                           // VRHS
+    0xC4, 0, 1, 0x20,                           // VDVS
+    0xC6, 0, 1, 0x0F,                           // FRCTRL2 60 Hz
+    0xD0, 0, 2, 0xA4, 0xA1,                     // power ctrl 1
+    0xE0, 0, 14, 0xD0, 0x04, 0x0D, 0x11, 0x13, 0x2B, 0x3F, 0x54, 0x4C, 0x18, 0x0D, 0x0B, 0x1F, 0x23, // +gamma
+    0xE1, 0, 14, 0xD0, 0x04, 0x0E, 0x11, 0x12, 0x2A, 0x3D, 0x51, 0x4F, 0x1B, 0x0E, 0x0B, 0x1F, 0x23, // -gamma
+    0x3A, 0, 1, 0x55,                           // RGB565
+    0x36, 0, 1, 0x60,                           // MADCTL: landscape
+    0x21, 0, 0,                                 // INVON: IPS panels need inversion
+];
+
+/// Claim the pins and SPI2, then bring the controller up (hardware
+/// reset, wake, registers, black fill, display on) — the app
+/// `Lcd::init` sequence verbatim. Needs `pins::enable_clocks` first.
+pub fn init() {
+    // CS/DC/RST push-pull idle high; backlight gate PB3 claimed HIGH (the
+    // app driver's exact behavior — without it the screen stays dark).
+    pins::output(B, CS, true);
+    pins::output(B, DC, true);
+    pins::output(B, RST, true);
+    pins::output(B, BACKLIGHT, true);
+    pins::alternate(B, 13); // SCK
+    pins::alternate(B, 15); // MOSI
+    let spi = spi();
+
+    crate::delay_ms(50);
+    pins::set(B, RST, false);
+    crate::delay_ms(20);
+    pins::set(B, RST, true);
+    crate::delay_ms(150);
+
+    let mut rest = INIT;
+    while let [cmd, delay, len, tail @ ..] = rest {
+        let (data, next) = tail.split_at(usize::from(*len));
+        cmd_data(&spi, *cmd, data);
+        crate::delay_ms(u32::from(*delay));
+        rest = next;
     }
 
-    /// One command byte (D/C low), CS toggled around it.
-    async fn cmd(&mut self, cmd: u8) {
-        let _ = self.spi.flush().await;
-        self.dc.set_low();
-        self.cs.set_low();
-        let _ = self.spi.write(&[cmd]).await;
-        self.cs.set_high();
-        self.dc.set_high();
+    fill(&spi);
+    cmd_data(&spi, 0x29, &[]); // DISPON
+    crate::delay_ms(100);
+}
+
+/// Address window (landscape); RAMWR follows.
+fn set_window(spi: &Spi, x0: u16, y0: u16, x1: u16, y1: u16) {
+    let [a, b] = x0.to_be_bytes();
+    let [c, d] = x1.to_be_bytes();
+    cmd_data(spi, 0x2A, &[a, b, c, d]); // CASET
+    let [a, b] = y0.to_be_bytes();
+    let [c, d] = y1.to_be_bytes();
+    cmd_data(spi, 0x2B, &[a, b, c, d]); // RASET
+    cmd_data(spi, 0x2C, &[]); // RAMWR (pixel data follows)
+}
+
+/// Full-screen black fill.
+fn fill(spi: &Spi) {
+    set_window(spi, 0, 0, W - 1, H - 1);
+    let chunk = [0u8; 640];
+    pins::set(B, CS, false);
+    for _ in 0..(u32::from(W) * u32::from(H) * 2 / 640) {
+        let _ = spi.write_busy(&chunk);
     }
+    pins::set(B, CS, true);
+}
 
-    /// Command plus its data bytes (D/C high for the data).
-    async fn cmd_data(&mut self, cmd: u8, data: &[u8]) {
-        self.cmd(cmd).await;
-        self.cs.set_low();
-        self.dc.set_high();
-        let _ = self.spi.write(data).await;
-        self.cs.set_high();
-    }
+/// The glyphs the banner strings use (unsupported characters render as
+/// blanks — never put a character in a banner string without adding it
+/// here). Columns verbatim from the app driver's 5x7 font.
+const FONT_CHARS: &[u8] = b"0123456789 -ABCDEFLMNOPSTU";
+#[rustfmt::skip]
+const FONT_5X7: [[u8; 5]; 26] = [
+    [0x3E, 0x51, 0x49, 0x45, 0x3E], // 0
+    [0x00, 0x42, 0x7F, 0x40, 0x00], // 1
+    [0x62, 0x51, 0x49, 0x49, 0x46], // 2
+    [0x41, 0x49, 0x49, 0x49, 0x36], // 3
+    [0x18, 0x14, 0x12, 0x7F, 0x10], // 4
+    [0x27, 0x45, 0x45, 0x45, 0x39], // 5
+    [0x3C, 0x4A, 0x49, 0x49, 0x30], // 6
+    [0x01, 0x71, 0x09, 0x05, 0x03], // 7
+    [0x36, 0x49, 0x49, 0x49, 0x36], // 8
+    [0x06, 0x49, 0x49, 0x29, 0x1E], // 9
+    [0x00, 0x00, 0x00, 0x00, 0x00], // space
+    [0x08, 0x08, 0x08, 0x08, 0x08], // -
+    [0x7E, 0x09, 0x09, 0x09, 0x7E], // A
+    [0x7F, 0x49, 0x49, 0x49, 0x36], // B
+    [0x3E, 0x41, 0x41, 0x41, 0x22], // C
+    [0x7F, 0x41, 0x41, 0x41, 0x3E], // D
+    [0x7F, 0x49, 0x49, 0x49, 0x41], // E
+    [0x7F, 0x09, 0x09, 0x09, 0x01], // F
+    [0x7F, 0x40, 0x40, 0x40, 0x40], // L
+    [0x7F, 0x02, 0x0C, 0x02, 0x7F], // M
+    [0x7F, 0x04, 0x08, 0x10, 0x7F], // N
+    [0x3E, 0x41, 0x41, 0x41, 0x3E], // O
+    [0x7F, 0x09, 0x09, 0x09, 0x06], // P
+    [0x46, 0x49, 0x49, 0x49, 0x31], // S
+    [0x01, 0x01, 0x7F, 0x01, 0x01], // T
+    [0x3F, 0x40, 0x40, 0x40, 0x3F], // U
+];
 
-    /// ST7789V power/gamma init — the app driver's register block
-    /// verbatim (proven on this panel).
-    async fn init_regs(&mut self) {
-        self.cmd_data(0xB2, &[0x0C, 0x0C, 0x00, 0x33, 0x33]).await; // porch
-        self.cmd_data(0xB7, &[0x35]).await; // gate ctrl
-        self.cmd_data(0xBB, &[0x19]).await; // VCOMS
-        self.cmd_data(0xC0, &[0x2C]).await; // LCMCTRL
-        self.cmd_data(0xC2, &[0x01]).await; // VDV/VRH enable
-        self.cmd_data(0xC3, &[0x12]).await; // VRHS
-        self.cmd_data(0xC4, &[0x20]).await; // VDVS
-        self.cmd_data(0xC6, &[0x0F]).await; // FRCTRL2 60 Hz
-        self.cmd_data(0xD0, &[0xA4, 0xA1]).await; // power ctrl 1
-        self.cmd_data(
-            0xE0,
-            &[
-                0xD0, 0x04, 0x0D, 0x11, 0x13, 0x2B, 0x3F, 0x54, 0x4C, 0x18, 0x0D, 0x0B, 0x1F,
-                0x23,
-            ],
-        )
-        .await; // positive gamma
-        self.cmd_data(
-            0xE1,
-            &[
-                0xD0, 0x04, 0x0E, 0x11, 0x12, 0x2A, 0x3D, 0x51, 0x4F, 0x1B, 0x0E, 0x0B, 0x1F,
-                0x23,
-            ],
-        )
-        .await; // negative gamma
-    }
-
-    /// Bring the controller up (hardware reset, wake, registers, display
-    /// on) — the app `Lcd::init` sequence verbatim.
-    pub async fn init(&mut self) {
-        self.rst.set_high();
-        Timer::after_millis(50).await;
-        self.rst.set_low();
-        Timer::after_millis(20).await;
-        self.rst.set_high();
-        Timer::after_millis(150).await;
-
-        self.cmd(0x01).await; // SWRESET
-        Timer::after_millis(150).await;
-        self.cmd(0x11).await; // SLPOUT
-        Timer::after_millis(120).await;
-
-        self.init_regs().await;
-
-        self.cmd_data(0x3A, &[0x55]).await; // RGB565
-        self.cmd_data(0x36, &[0x60]).await; // MADCTL: landscape
-        self.cmd(0x21).await; // INVON: IPS panels need inversion
-
-        self.fill(BG).await;
-        self.cmd(0x29).await; // DISPON
-        Timer::after_millis(100).await;
-    }
-
-    /// Address window (landscape); RAMWR follows.
-    async fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
-        let ca = [(x0 >> 8) as u8, x0 as u8, (x1 >> 8) as u8, x1 as u8];
-        let ra = [(y0 >> 8) as u8, y0 as u8, (y1 >> 8) as u8, y1 as u8];
-        self.cmd_data(0x2A, &ca).await; // CASET
-        self.cmd_data(0x2B, &ra).await; // RASET
-        self.cmd(0x2C).await; // RAMWR (pixel data follows)
-    }
-
-    /// Full-screen fill.
-    pub async fn fill(&mut self, color: u16) {
-        self.set_window(0, 0, W - 1, H - 1).await;
-        let n = u32::from(W) * u32::from(H);
-        let hi = (color >> 8) as u8;
-        let lo = color as u8;
-        let mut chunk = [0u8; 512];
-        for pair in chunk.chunks_mut(2) {
-            pair[0] = hi;
-            pair[1] = lo;
-        }
-        self.cs.set_low();
-        self.dc.set_high();
-        let mut left = n as usize * 2;
-        while left > 0 {
-            let take = left.min(chunk.len());
-            let _ = self.spi.write_busy(&chunk[..take]);
-            left -= take;
-        }
-        self.cs.set_high();
-    }
-
-    /// Draw one character at (x, y), `scale` pixels per font pixel, fg on
-    /// bg. Returns the character width (5*scale). The glyph pixels are
-    /// composed into a line buffer (max scale 3: 15x21x2 = 630 B) and
-    /// streamed with one busy write. (Font verbatim from the app driver.)
-    async fn draw_char(&mut self, x: u16, y: u16, ch: u8, scale: u8, fg: u16, bg: u16) -> u16 {
-        const FONT_CHARS: &[u8] = b"0123456789. VAWmu-PSCDBEFGHIKLMNORTUY:/";
-        static FONT_5X7: [[u8; 5]; 39] = [
-            [0x3E, 0x51, 0x49, 0x45, 0x3E], // 0
-            [0x00, 0x42, 0x7F, 0x40, 0x00], // 1
-            [0x62, 0x51, 0x49, 0x49, 0x46], // 2
-            [0x41, 0x49, 0x49, 0x49, 0x36], // 3
-            [0x18, 0x14, 0x12, 0x7F, 0x10], // 4
-            [0x27, 0x45, 0x45, 0x45, 0x39], // 5
-            [0x3C, 0x4A, 0x49, 0x49, 0x30], // 6
-            [0x01, 0x71, 0x09, 0x05, 0x03], // 7
-            [0x36, 0x49, 0x49, 0x49, 0x36], // 8
-            [0x06, 0x49, 0x49, 0x29, 0x1E], // 9
-            [0x00, 0x60, 0x60, 0x00, 0x00], // .
-            [0x00, 0x00, 0x00, 0x00, 0x00], // space
-            [0x1F, 0x20, 0x40, 0x20, 0x1F], // V
-            [0x7E, 0x09, 0x09, 0x09, 0x7E], // A
-            [0x3F, 0x40, 0x38, 0x40, 0x3F], // W
-            [0x7C, 0x08, 0x10, 0x08, 0x7C], // m
-            [0x3C, 0x40, 0x40, 0x20, 0x7C], // u
-            [0x08, 0x08, 0x08, 0x08, 0x08], // -
-            [0x7F, 0x09, 0x09, 0x09, 0x06], // P
-            [0x46, 0x49, 0x49, 0x49, 0x31], // S
-            [0x3E, 0x41, 0x41, 0x41, 0x22], // C
-            [0x7F, 0x41, 0x41, 0x41, 0x3E], // D
-            [0x7F, 0x49, 0x49, 0x49, 0x36], // B
-            [0x7F, 0x49, 0x49, 0x49, 0x41], // E
-            [0x7F, 0x09, 0x09, 0x09, 0x01], // F
-            [0x3E, 0x41, 0x41, 0x51, 0x32], // G
-            [0x7F, 0x08, 0x08, 0x08, 0x7F], // H
-            [0x00, 0x41, 0x7F, 0x41, 0x00], // I
-            [0x7F, 0x08, 0x14, 0x22, 0x41], // K
-            [0x7F, 0x40, 0x40, 0x40, 0x40], // L
-            [0x7F, 0x02, 0x0C, 0x02, 0x7F], // M
-            [0x7F, 0x04, 0x08, 0x10, 0x7F], // N
-            [0x3E, 0x41, 0x41, 0x41, 0x3E], // O
-            [0x7F, 0x09, 0x19, 0x29, 0x46], // R
-            [0x01, 0x01, 0x7F, 0x01, 0x01], // T
-            [0x3F, 0x40, 0x40, 0x40, 0x3F], // U
-            [0x03, 0x04, 0x78, 0x04, 0x03], // Y
-            [0x00, 0x36, 0x36, 0x00, 0x00], // :
-            [0x00, 0x60, 0x18, 0x06, 0x01], // /
-        ];
-        let idx = FONT_CHARS
-            .iter()
-            .position(|&c| c == ch)
-            .unwrap_or(11); // default: blank
+/// Draw a string, white on black, `scale` (1..=3) pixels per font pixel
+/// and one scaled pixel of letter spacing. Each glyph is composed into a
+/// buffer (scale 3: 15x21x2 = 630 B) and streamed with one busy write.
+fn draw_text(spi: &Spi, mut x: u16, y: u16, s: &[u8], scale: u16) {
+    let (w, h) = (5 * scale, 7 * scale);
+    for &ch in s {
+        let idx = FONT_CHARS.iter().position(|&c| c == ch).unwrap_or(10);
         let glyph = &FONT_5X7[idx];
-
-        let w = 5 * u16::from(scale);
-        let h = 7 * u16::from(scale);
-        debug_assert!(scale >= 1 && scale <= 3, "glyph buffer is sized for scale 3");
-        self.set_window(x, y, x + w - 1, y + h - 1).await;
-
+        set_window(spi, x, y, x + w - 1, y + h - 1);
         let mut buf = [0u8; 640];
         let mut i = 0;
         for r in 0..h {
             for c in 0..w {
-                let col = glyph[(c / u16::from(scale)) as usize];
-                let color = if col & (1 << (r / u16::from(scale))) != 0 {
-                    fg
-                } else {
-                    bg
-                };
-                buf[i] = (color >> 8) as u8;
-                buf[i + 1] = color as u8;
+                if glyph[usize::from(c / scale)] & (1 << (r / scale)) != 0 {
+                    buf[i] = 0xFF;
+                    buf[i + 1] = 0xFF;
+                }
                 i += 2;
             }
         }
-
-        self.cs.set_low();
-        self.dc.set_high();
-        let _ = self.spi.write_busy(&buf[..i]);
-        self.cs.set_high();
-        w
+        pixels(spi, &buf[..i]);
+        x += w + scale;
     }
+}
 
-    /// Draw a string; 1px letter spacing (scale pixels), unsupported
-    /// characters render as blanks. Returns the final x.
-    async fn draw_text(&mut self, x: u16, y: u16, s: &[u8], scale: u8) -> u16 {
-        let mut x = x;
-        for &ch in s {
-            if ch == 0 {
-                break;
-            }
-            x += self.draw_char(x, y, ch, scale, FG, BG).await + u16::from(scale);
-        }
-        x
-    }
-
-    /// The update-mode banner: black screen, one big line, two small
-    /// lines. Every string must only use glyphs from the font table
-    /// (unsupported characters render as blanks — never add a glyph here
-    /// without adding it to FONT_5X7).
-    pub async fn banner(&mut self, big: &[u8], l2: &[u8], l3: &[u8]) {
-        self.fill(BG).await;
-        self.draw_text(16, 48, big, 3).await;
-        self.draw_text(16, 120, l2, 2).await;
-        self.draw_text(16, 170, l3, 2).await;
-    }
+/// The update-mode banner: one big line, two small lines (the screen is
+/// already black from `init`).
+pub fn banner(big: &[u8], l2: &[u8], l3: &[u8]) {
+    let spi = spi();
+    draw_text(&spi, 16, 48, big, 3);
+    draw_text(&spi, 16, 120, l2, 2);
+    draw_text(&spi, 16, 170, l3, 2);
 }

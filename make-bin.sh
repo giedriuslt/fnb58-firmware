@@ -1,11 +1,11 @@
 #!/bin/sh
 # Build the bootloader + firmware and emit round-tagged binaries:
 #
-#   fnb58-bl-$ROUND.bin    bootloader raw binary (guards: <= 64 KiB)
-#   fnb58-app-$ROUND.bin   application raw binary (linked at 0x08010000;
-#                          guards: <= 958 KiB)
+#   fnb58-bl-$ROUND.bin    bootloader raw binary (guards: <= 16 KiB)
+#   fnb58-app-$ROUND.bin   application raw binary (linked at 0x08004000;
+#                          guards: <= 1006 KiB)
 #   fnb58-full-$ROUND.bin  ONE-TIME install image (exactly 1 MiB): the
-#                          bootloader (padded to 64 KiB), the app, and
+#                          bootloader (padded to 16 KiB), the app, and
 #                          the trailer sector at 0x080FF800 — flash via
 #                          the BOOT0 DFU at 0x08000000
 #                          (fnb58-research/at32dfu.py). The embedded
@@ -27,8 +27,8 @@ OBJCOPY="$HOME/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_6
 "$OBJCOPY" -O binary target/thumbv7em-none-eabihf/release/fnb58-bootloader "fnb58-bl-$ROUND.bin"
 "$OBJCOPY" -O binary target/thumbv7em-none-eabihf/release/fnb58-firmware "fnb58-app-$ROUND.bin"
 
-BL_LIMIT=65536
-APP_LIMIT=$((0xEF800))   # 0x08010000..0x080FF800 (958 KiB)
+BL_LIMIT=16384            # bl9 (bl8 and older: 64 KiB)
+APP_LIMIT=$((0xFB800))   # 0x08004000..0x080FF800 (1006 KiB)
 BL_SIZE=$(stat -c %s "fnb58-bl-$ROUND.bin")
 APP_SIZE=$(stat -c %s "fnb58-app-$ROUND.bin")
 
@@ -41,8 +41,8 @@ if [ "$APP_SIZE" -gt "$APP_LIMIT" ]; then
   exit 1
 fi
 
-# Pad the bootloader to exactly 64 KiB with 0xFF (the erased-flash state)
-# so the app starts at 0x08010000 in the concatenated image.
+# Pad the bootloader to exactly 16 KiB with 0xFF (the erased-flash state)
+# so the app starts at 0x08004000 in the concatenated image.
 PAD=$((BL_LIMIT - BL_SIZE))
 if [ "$PAD" -gt 0 ]; then
   head -c "$PAD" /dev/zero | tr '\000' '\377' >> "fnb58-bl-$ROUND.bin"
@@ -51,7 +51,7 @@ fi
 # The full image INCLUDES the trailer sector (tools/mkfull.py): a bare
 # bl+app concatenation leaves the trailer erased, and the bootloader
 # refuses to jump on an empty trailer — the DFU-installed device would
-# sit in update mode forever with a perfectly good app at 0x08010000.
+# sit in update mode forever with a perfectly good app at 0x08004000.
 python -I tools/mkfull.py "$ROUND"
 
 echo "bootloader: $BL_SIZE bytes (limit $BL_LIMIT)"

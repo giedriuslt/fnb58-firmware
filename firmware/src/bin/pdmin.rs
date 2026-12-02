@@ -76,8 +76,8 @@ impl fusb302_pd::phy::Clock for MinClock {
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    // r180: this image is linked at 0x08010000 under the bootloader
-    // (first 64 KiB of the bank). Point VTOR at the vector table before
+    // r180: this image is linked at board::APP_BASE under the bootloader
+    // (first 16 KiB of the bank since bl9). Point VTOR at the vector table before
     // anything can raise an exception — cortex-m-rt does not do it for
     // us (set-vtor feature off); the kws-x1 app performs the same write
     // first thing in main.

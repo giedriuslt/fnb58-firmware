@@ -12,7 +12,8 @@ the app console (device booted normally), the flasher stops with a loud
 error instead of writing bytes into a console parser.
 
 Protocol (per bootloader/src/main.rs):
-  INFO                  -> [bl] INFO tag=bl1 state=... size=... crc=...
+  INFO                  -> [bl] INFO tag=bl9 state=... size=... crc=... base=08004000
+                           (bl8 and older omit base=; their app base is 0x08010000)
   BEGIN <size>          -> [bl] OK begin size=<n> blocks=<n>
   2056-byte blocks      -> [bl] ACK <seq> | [bl] NAK <seq> <reason>
      ([u32 seq LE][u32 crc32 LE][2048 bytes], one per 2 KiB sector)
@@ -114,7 +115,8 @@ def wait_for_port(port, timeout_s):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("port", help="COM port of the device (bootloader or console)")
-    ap.add_argument("image", nargs="?", help="application raw binary (linked at 0x08010000)")
+    ap.add_argument("image", nargs="?", help="application raw binary (linked at the bootloader's base: "
+                         "0x08004000 for bl9+, 0x08010000 for bl8 and older)")
     ap.add_argument("--adopt", action="store_true",
                     help="no upload: COMMIT the app already in flash (size/CRC taken "
                          "from the local image) and reset")
@@ -174,8 +176,22 @@ def main():
         # The final partial word is programmed 0xFF-padded by both sides;
         # pad the host copy so block CRCs match the wire.
         data += b"\xff" * (4 - size % 4)
-    if size > 0xEF800:
-        sys.exit(f"FATAL: image {size} bytes exceeds the 958 KiB app region")
+    # bl9+ report their app base in INFO; older bootloaders (64 KiB
+    # layout) do not and use 0x08010000. An image linked for the other
+    # layout would pass every CRC and then never boot (the bootloader
+    # refuses its reset vector) — refuse it here, before writing.
+    base = 0x08010000
+    for field in info.split():
+        if field.startswith(b"base="):
+            base = int(field[5:], 16)
+    limit = 0x080FF800 - base
+    if size > limit:
+        sys.exit(f"FATAL: image {size} bytes exceeds the {limit // 1024} KiB app region")
+    if len(data) >= 8:
+        pc = struct.unpack_from("<I", data, 4)[0] & ~1
+        if not base <= pc < base + size:
+            sys.exit(f"FATAL: image reset vector {pc:#010x} is not inside the image at "
+                     f"{base:#010x} - it is linked for another bootloader layout")
 
     crc = zlib.crc32(data[:size]) & 0xFFFFFFFF
     blocks = (size + BLOCK - 1) // BLOCK

@@ -1,11 +1,13 @@
 //! Flash layout and the image-validity trailer.
 //!
-//! Layout of the 1 MiB bank (AT32F403ACGT7, 2 KiB sectors everywhere):
+//! Layout of the 1 MiB bank (AT32F403ACGT7, 2 KiB sectors everywhere).
+//! bl9 moved the boundary from 64 KiB to 16 KiB: the app gains 48 KiB,
+//! all of it inside the zero-wait-state flash region.
 //!
 //! | Region    | Range                    | Size  |
 //! |-----------|--------------------------|-------|
-//! | Bootloader| 0x08000000..0x08010000   | 64 K  |
-//! | App       | 0x08010000..0x080FF800   | 958 K |
+//! | Bootloader| 0x08000000..0x08004000   | 16 K  |
+//! | App       | 0x08004000..0x080FF800   | 1006 K|
 //! | Trailer   | 0x080FF800..0x08100000   | 2 K   |
 //!
 //! The trailer sector (the bank's last one, in bank2) holds four words:
@@ -18,14 +20,14 @@
 use crate::crc32;
 
 /// Where the application image is linked (firmware/memory.x must agree).
-pub const APP_BASE: u32 = 0x0801_0000;
+pub const APP_BASE: u32 = 0x0800_4000;
 /// Exclusive end of the application region = start of the trailer sector.
 pub const APP_END: u32 = 0x080F_F800;
 /// The trailer sector base (bank2, the last 2 KiB of the bank).
 pub const META_BASE: u32 = 0x080F_F800;
 /// Internal-flash erase unit on this device (bank1 and bank2 alike).
 pub const SECTOR: u32 = 0x800;
-/// Region capacity in bytes (958 KiB).
+/// Region capacity in bytes (1006 KiB).
 pub const APP_CAPACITY: u32 = APP_END - APP_BASE;
 /// The `"FNB5"` magic (little-endian word).
 pub const MAGIC: u32 = u32::from_le_bytes(*b"FNB5");

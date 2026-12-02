@@ -81,7 +81,7 @@ fn main() {
             "-mthumb",
             "-mfloat-abi=hard",
             "-mfpu=fpv4-sp-d16",
-            "-O2",
+            "-Os",
             "-ffunction-sections",
             "-fdata-sections",
             "-ffreestanding",

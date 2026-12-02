@@ -1,23 +1,25 @@
-//! fnb58-bootloader — occupies the first 64 KiB of the flash bank.
+//! fnb58-bootloader — occupies the first 16 KiB of the flash bank.
 //!
 //! Boot flow:
 //! 1. `clocks::configure_usb(8 MHz)` — the round-15 crystal recipe (192 MHz
 //!    PLL, USB /4; falls back to HICK48 without a crystal). A hard clock
-//!    failure leaves no USB/LCD/timers: the only useful act is a direct
-//!    trailer check + jump, else stall (`clockless_path`).
+//!    failure leaves no USB/LCD: the only useful act is a direct trailer
+//!    check + jump, else stall (`clockless_path`).
 //! 2. OK (PB4, active-low, internal pull-up) sampled exactly like the app
 //!    samples its boot-mode button — 8 rounds with pull-up settle.
 //! 3. OK not held + valid image (trailer magic/size/CRC all agree) → jump:
 //!    IRQs off, SysTick off, NVIC fully cleared, MSP/PC loaded from
-//!    0x08010000. The app sets its own VTOR (kws-x1 pattern).
-//! 4. Otherwise (OK held, or the app is empty/invalid): update mode — LCD
-//!    banner + one beep, the vendor C CDC stack (the only USB stack ever
-//!    proven on this board), and the upload protocol.
+//!    [`APP_BASE`]. The app sets its own VTOR (kws-x1 pattern).
+//! 4. Otherwise (OK held, the BPR request, or the app is empty/invalid):
+//!    update mode — LCD banner + one beep, the vendor C CDC stack (the
+//!    only USB stack ever proven on this board), and the upload protocol.
 //!
 //! Update protocol over CDC (2E3C:5740, the same VID/PID as the app
 //! console — the host flasher MUST confirm a `[bl]` reply to INFO before
 //! writing anything):
-//! - `INFO` → `[bl] INFO tag=bl2 state=<empty|valid|invalid> size=<n> crc=<hex8>`
+//! - `INFO` → `[bl] INFO tag=bl9 state=<empty|valid|invalid> size=<n> crc=<hex8> base=<hex8>`
+//!   (`base` = the app link address; bl8 and older omit it and mean
+//!   0x08010000 — the flasher refuses an image linked elsewhere)
 //! - `BEGIN <size>` → `[bl] OK begin size=<n> blocks=<n>`
 //!   then the raw block stream: 2056 bytes per block,
 //!   `[u32 seq LE][u32 crc32 LE][2048 bytes]`, one per 2 KiB flash
@@ -33,38 +35,37 @@
 //!   the app stays invalid, recovery intact).
 //! - `RESET` → `[bl] OK reset`, then a system reset into the app.
 //! - Anything else → `[bl] ERR ...`. No silent failure branches.
+//!
+//! bl9 (16 KiB slim): no async executor and no time driver (a plain
+//! `#[entry]` loop with cycle-counted delays), GPIO through direct
+//! register writes, responses streamed straight into the TX ring, a
+//! nibble-table CRC — the same protocol and the same behavior in a
+//! quarter of the flash.
 
 #![no_std]
 #![no_main]
 
 mod blcd;
-mod buzzer;
 mod fmc;
+mod pins;
 mod usb;
 
 use embassy_at32::pac::at32f403a::interrupt;
-use embassy_executor::Spawner;
-use embassy_time::Timer;
-use fnb58_bootloader::crc32;
 use fnb58_bootloader::meta::{self, State, APP_BASE, APP_CAPACITY};
-use embassy_at32::gpio::{InputPin, Port};
-use embassy_at32::spi::{Divider, Mode};
 
 /// The board crystal (same value as the app's board.rs; the bootloader
 /// must not depend on the app crate).
 const HEXT_HZ: u32 = 8_000_000;
 
 /// Build tag, carried in the LCD banner, the ready line and every INFO —
-/// a paste can never be mistaken for another build. bl6: the BPR access
-/// path drains its posted APB enable writes (read-backs in bpr_access) —
-/// without them the run-bootloader cookie never survived the reset to
-/// this side. bl5: consume the app's battery-domain boot-to-bootloader
-/// request (BPR DT2 = 0xB007, set by the app's `run-bootloader` console
-/// command) and enter update mode without the OK button. bl4: claim the
-/// PB3 backlight gate high in the LCD constructor. bl3: the trailer
-/// sector guard covers the whole 2 KiB. bl2: blocks stay in the Block
-/// phase (countdown on ACK) + 3 s idle timeout.
-const TAG: &[u8] = b"bl8";
+/// a paste can never be mistaken for another build. bl9: 16 KiB layout,
+/// app at 0x08004000 (INFO reports it as `base=`). bl6: the BPR access
+/// path drains its posted APB enable writes. bl5: consume the app's
+/// battery-domain boot-to-bootloader request (BPR DT2 = 0xB007). bl4:
+/// claim the PB3 backlight gate high. bl3: the trailer sector guard
+/// covers the whole 2 KiB. bl2: blocks stay in the Block phase
+/// (countdown on ACK) + 3 s idle timeout.
+const TAG: &[u8] = b"bl9";
 
 /// Block payload size = one internal-flash sector.
 const BLOCK_DATA: usize = 2048;
@@ -73,12 +74,7 @@ const BLOCK_WIRE: usize = 8 + BLOCK_DATA;
 /// A Block session abandoned mid-stream (host crash, desync) returns to
 /// Text after this much silence — otherwise it would swallow the next
 /// session's commands as block data.
-const BLOCK_IDLE_MS: u64 = 3000;
-
-#[cortex_m_rt::exception]
-fn SysTick() {
-    embassy_at32::time_driver::systick_tick();
-}
+const BLOCK_IDLE_MS: u32 = 3000;
 
 /// No console worth trusting during a bootloader panic; stall. Recovery:
 /// reset with OK held → update mode.
@@ -86,6 +82,22 @@ fn SysTick() {
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {
         cortex_m::asm::nop();
+    }
+}
+
+// --- timing: no SysTick, no time driver — cycle-counted busy waits ---
+
+/// Core cycles per millisecond, set from the configured HCLK (192 MHz on
+/// the crystal path, 48 MHz on the HICK fallback).
+static mut CYC_PER_MS: u32 = 192_000;
+
+fn cyc_per_ms() -> u32 {
+    unsafe { core::ptr::addr_of!(CYC_PER_MS).read() }
+}
+
+pub fn delay_ms(ms: u32) {
+    for _ in 0..ms {
+        cortex_m::asm::delay(cyc_per_ms());
     }
 }
 
@@ -101,125 +113,92 @@ fn say(msg: &[u8]) {
     tx_ring().push(msg);
 }
 
-// --- number formatting (console.rs push_dec/push_hex8 equivalents) ---
-
-fn put(buf: &mut [u8], data: &[u8]) -> usize {
-    let n = data.len().min(buf.len());
-    buf[..n].copy_from_slice(&data[..n]);
-    n
-}
-
-fn put_dec(buf: &mut [u8], mut v: u32) -> usize {
+fn say_dec(mut v: u32) {
     let mut tmp = [0u8; 10];
-    let mut i = 0;
+    let mut i = tmp.len();
     loop {
+        i -= 1;
         tmp[i] = b'0' + (v % 10) as u8;
-        i += 1;
         v /= 10;
         if v == 0 {
             break;
         }
     }
-    let mut n = 0;
-    for &d in tmp[..i].iter().rev() {
-        if n < buf.len() {
-            buf[n] = d;
-            n += 1;
-        }
-    }
-    n
+    say(&tmp[i..]);
 }
 
-fn put_hex8(buf: &mut [u8], v: u32) -> usize {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for (i, slot) in buf.iter_mut().enumerate().take(8) {
-        *slot = HEX[((v >> (28 - 4 * i)) & 0xF) as usize];
+fn say_hex8(v: u32) {
+    let mut tmp = [0u8; 8];
+    for (i, slot) in tmp.iter_mut().enumerate() {
+        let d = ((v >> (28 - 4 * i)) & 0xF) as u8;
+        *slot = if d < 10 { b'0' + d } else { b'A' - 10 + d };
     }
-    8
+    say(&tmp);
+}
+
+fn eol() {
+    say(b"\r\n");
+}
+
+fn err_line(what: &[u8]) {
+    say(b"[bl] ERR ");
+    say(what);
+    eol();
 }
 
 // --- protocol state (single-task access) ---
 
-/// Phase marker: Text = line commands; Block = consuming the raw block
-/// stream entered by BEGIN. The accumulator lives in [`Proto::block`]
-/// (kept out of the enum so the feed loop borrows fields disjointly).
-#[derive(Clone, Copy, PartialEq)]
-enum Phase {
-    Text,
-    Block,
-}
-
-/// Block-stream accumulator: exactly `remaining` successful blocks are
-/// expected; a NAK'd block is retried in place (remaining does not
-/// advance), and the last successful block returns the device to Text.
-struct BlockAcc {
-    buf: [u8; BLOCK_WIRE],
-    len: usize,
-    remaining: u32,
-    /// Last fed byte, for the idle timeout.
-    last_ms: u64,
-}
-
 struct Proto {
     line: [u8; 96],
     line_len: usize,
-    phase: Phase,
+    /// Block phase = consuming the raw block stream entered by BEGIN;
+    /// otherwise line commands (Text).
+    in_block: bool,
     /// The size committed to by BEGIN; governs which block seqs are legal.
     begin_size: u32,
-    block: BlockAcc,
+    /// Block accumulator: exactly `remaining` successful blocks are
+    /// expected; a NAK'd block is retried in place (remaining does not
+    /// advance), and the last successful block returns to Text.
+    buf: [u8; BLOCK_WIRE],
+    len: usize,
+    remaining: u32,
+    /// Milliseconds of silence while in the Block phase.
+    idle_ms: u32,
 }
 
 static mut PROTO: Proto = Proto {
     line: [0; 96],
     line_len: 0,
-    phase: Phase::Text,
+    in_block: false,
     begin_size: 0,
-    block: BlockAcc {
-        buf: [0; BLOCK_WIRE],
-        len: 0,
-        remaining: 0,
-        last_ms: 0,
-    },
+    buf: [0; BLOCK_WIRE],
+    len: 0,
+    remaining: 0,
+    idle_ms: 0,
 };
 
 fn proto() -> &'static mut Proto {
     unsafe { &mut *core::ptr::addr_of_mut!(PROTO) }
 }
 
-fn err_line(what: &[u8]) {
-    let mut b = [0u8; 96];
-    let mut n = 0;
-    n += put(&mut b[n..], b"[bl] ERR ");
-    n += put(&mut b[n..], what);
-    say(&b[..n]);
-    say(b"\r\n");
-}
-
 /// Feed raw CDC bytes into the state machine.
 fn proto_feed(data: &[u8]) {
     let p = proto();
     for &byte in data {
-        if matches!(p.phase, Phase::Block) {
-            p.block.last_ms = embassy_time::Instant::now().as_millis();
-            let acc = &mut p.block;
-            acc.buf[acc.len] = byte;
-            acc.len += 1;
-            if acc.len == BLOCK_WIRE {
-                let full: [u8; BLOCK_WIRE] = acc.buf;
-                let accepted = handle_block(&full);
-                if accepted {
-                    if acc.remaining > 1 {
-                        acc.remaining -= 1;
-                        acc.len = 0;
-                    } else {
-                        // Last announced block accepted: back to Text for
-                        // COMMIT / RESET / INFO.
-                        p.phase = Phase::Text;
+        if p.in_block {
+            p.idle_ms = 0;
+            p.buf[p.len] = byte;
+            p.len += 1;
+            if p.len == BLOCK_WIRE {
+                // Accepted: count the slot down (the last one returns to
+                // Text for COMMIT / RESET / INFO). NAK'd: the host
+                // retries this same block in place.
+                p.len = 0;
+                if handle_block(&p.buf, p.begin_size) {
+                    p.remaining -= 1;
+                    if p.remaining == 0 {
+                        p.in_block = false;
                     }
-                } else {
-                    // NAK answered; the host retries this same block in
-                    // place, so the slot is not consumed.
-                    acc.len = 0;
                 }
             }
         } else if byte == b'\r' {
@@ -227,8 +206,7 @@ fn proto_feed(data: &[u8]) {
         } else if byte == b'\n' {
             let len = p.line_len;
             p.line_len = 0;
-            let line: [u8; 96] = p.line;
-            dispatch(&line[..len]);
+            dispatch(&p.line[..len]);
         } else if p.line_len >= p.line.len() {
             // Oversized command line: answer loudly, drop it.
             p.line_len = 0;
@@ -240,17 +218,17 @@ fn proto_feed(data: &[u8]) {
     }
 }
 
-/// A Block session left idle past [`BLOCK_IDLE_MS`] returns to Text,
-/// loudly — a crashed host must not leave the device swallowing the
-/// next session's INFO as block data.
-fn block_timeout_check() {
+/// One idle millisecond: a Block session left idle past
+/// [`BLOCK_IDLE_MS`] returns to Text, loudly — a crashed host must not
+/// leave the device swallowing the next session's INFO as block data.
+fn block_idle_tick() {
     let p = proto();
-    if matches!(p.phase, Phase::Block)
-        && embassy_time::Instant::now().as_millis().saturating_sub(p.block.last_ms)
-            > BLOCK_IDLE_MS
-    {
-        p.phase = Phase::Text;
-        err_line(b"block idle -> text (send BEGIN to restart)");
+    if p.in_block {
+        p.idle_ms += 1;
+        if p.idle_ms > BLOCK_IDLE_MS {
+            p.in_block = false;
+            err_line(b"block idle -> text (send BEGIN to restart)");
+        }
     }
 }
 
@@ -258,39 +236,19 @@ fn block_timeout_check() {
 fn split_cmd(line: &[u8]) -> (&[u8], &[u8]) {
     match line.iter().position(|&b| b == b' ') {
         Some(i) => (&line[..i], &line[i + 1..]),
-        None => (line, &line[line.len()..]),
+        None => (line, &[]),
     }
 }
 
-/// Parse a decimal u32 (ASCII).
-fn parse_dec(s: &[u8]) -> Option<u32> {
-    if s.is_empty() {
+/// Parse a decimal (`radix` 10) or exactly-8-digit hex (`radix` 16) u32.
+fn parse(s: &[u8], radix: u32) -> Option<u32> {
+    if s.is_empty() || (radix == 16 && s.len() != 8) {
         return None;
     }
     let mut v: u32 = 0;
     for &c in s {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        v = v.checked_mul(10)?.checked_add(u32::from(c - b'0'))?;
-    }
-    Some(v)
-}
-
-/// Parse exactly 8 hex digits into u32 (ASCII, any case).
-fn parse_hex8(s: &[u8]) -> Option<u32> {
-    if s.len() != 8 {
-        return None;
-    }
-    let mut v: u32 = 0;
-    for &c in s {
-        let d = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => return None,
-        };
-        v = (v << 4) | u32::from(d);
+        let d = (c as char).to_digit(radix)?;
+        v = v.checked_mul(radix)?.checked_add(d)?;
     }
     Some(v)
 }
@@ -302,13 +260,13 @@ fn dispatch(line: &[u8]) {
     let (cmd, rest) = split_cmd(line);
     match cmd {
         b"INFO" => info(),
-        b"BEGIN" => match parse_dec(rest) {
+        b"BEGIN" => match parse(rest, 10) {
             Some(size) => begin(size),
             None => err_line(b"begin wants size"),
         },
         b"COMMIT" => {
             let (size_s, crc_s) = split_cmd(rest);
-            match (parse_dec(size_s), parse_hex8(crc_s)) {
+            match (parse(size_s, 10), parse(crc_s, 16)) {
                 (Some(size), Some(crc)) => commit(size, crc),
                 _ => err_line(b"commit wants size crc8"),
             }
@@ -320,19 +278,17 @@ fn dispatch(line: &[u8]) {
 
 fn info() {
     let trailer = meta::read_trailer();
-    let state = meta::check();
-    let mut b = [0u8; 96];
-    let mut n = 0;
-    n += put(&mut b[..], b"[bl] INFO tag=");
-    n += put(&mut b[n..], TAG);
-    n += put(&mut b[n..], b" state=");
-    n += put(&mut b[n..], state.word().as_bytes());
-    n += put(&mut b[n..], b" size=");
-    n += put_dec(&mut b[n..], trailer.size);
-    n += put(&mut b[n..], b" crc=");
-    n += put_hex8(&mut b[n..], trailer.crc);
-    say(&b[..n]);
-    say(b"\r\n");
+    say(b"[bl] INFO tag=");
+    say(TAG);
+    say(b" state=");
+    say(meta::check().word().as_bytes());
+    say(b" size=");
+    say_dec(trailer.size);
+    say(b" crc=");
+    say_hex8(trailer.crc);
+    say(b" base=");
+    say_hex8(APP_BASE);
+    eol();
 }
 
 fn begin(size: u32) {
@@ -345,28 +301,21 @@ fn begin(size: u32) {
     p.begin_size = size;
     // Next bytes on the wire are the raw block stream: `blocks` of them,
     // retried in place on NAK, counted down only on ACK.
-    p.phase = Phase::Block;
-    p.block = BlockAcc {
-        buf: [0; BLOCK_WIRE],
-        len: 0,
-        remaining: blocks,
-        last_ms: embassy_time::Instant::now().as_millis(),
-    };
-    let mut b = [0u8; 64];
-    let mut n = 0;
-    n += put(&mut b[..], b"[bl] OK begin size=");
-    n += put_dec(&mut b[n..], size);
-    n += put(&mut b[n..], b" blocks=");
-    n += put_dec(&mut b[n..], blocks);
-    say(&b[..n]);
-    say(b"\r\n");
+    p.in_block = true;
+    p.len = 0;
+    p.remaining = blocks;
+    p.idle_ms = 0;
+    say(b"[bl] OK begin size=");
+    say_dec(size);
+    say(b" blocks=");
+    say_dec(blocks);
+    eol();
 }
 
 /// One complete wire block: verify CRC, erase + program the sector with
 /// per-word read-back verify, answer ACK or NAK. Returns true only when
 /// the block was accepted (the caller counts the slot down on ACK).
-fn handle_block(buf: &[u8; BLOCK_WIRE]) -> bool {
-    let p = proto();
+fn handle_block(buf: &[u8; BLOCK_WIRE], begin_size: u32) -> bool {
     let seq = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
     let want = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
     let data = &buf[8..];
@@ -374,41 +323,29 @@ fn handle_block(buf: &[u8; BLOCK_WIRE]) -> bool {
     let offset = seq.saturating_mul(BLOCK_DATA as u32);
     // seq*2048 must name a byte inside the BEGIN size (the final block
     // may pad past it with 0xFF) and stay inside the app region.
-    if p.begin_size == 0 || offset >= p.begin_size || offset >= APP_CAPACITY {
-        nak(seq, b"range");
-        return false;
-    }
-    let got = crc32::crc32(data);
-    if got != want {
-        nak(seq, b"crc");
-        return false;
-    }
-    match fmc::program_sector(APP_BASE + offset, data) {
+    let result = if begin_size == 0 || offset >= begin_size || offset >= APP_CAPACITY {
+        Err("range")
+    } else if fnb58_bootloader::crc32::crc32(data) != want {
+        Err("crc")
+    } else {
+        fmc::program_sector(APP_BASE + offset, data).map_err(|e| e.word())
+    };
+    match result {
         Ok(()) => {
-            let mut b = [0u8; 32];
-            let mut n = 0;
-            n += put(&mut b[..], b"[bl] ACK ");
-            n += put_dec(&mut b[n..], seq);
-            say(&b[..n]);
-            say(b"\r\n");
+            say(b"[bl] ACK ");
+            say_dec(seq);
+            eol();
             true
         }
-        Err(e) => {
-            nak(seq, e.word().as_bytes());
+        Err(reason) => {
+            say(b"[bl] NAK ");
+            say_dec(seq);
+            say(b" ");
+            say(reason.as_bytes());
+            eol();
             false
         }
     }
-}
-
-fn nak(seq: u32, reason: &[u8]) {
-    let mut b = [0u8; 48];
-    let mut n = 0;
-    n += put(&mut b[..], b"[bl] NAK ");
-    n += put_dec(&mut b[n..], seq);
-    n += put(&mut b[n..], b" ");
-    n += put(&mut b[n..], reason);
-    say(&b[..n]);
-    say(b"\r\n");
 }
 
 /// COMMIT <size> <crc8hex>: verify the written region matches the host's
@@ -421,46 +358,38 @@ fn commit(size: u32, want: u32) {
     }
     let got = meta::image_crc(size);
     if got != want {
-        let mut b = [0u8; 64];
-        let mut n = 0;
-        n += put(&mut b[..], b"[bl] ERR commit crc got=");
-        n += put_hex8(&mut b[n..], got);
-        n += put(&mut b[n..], b" want=");
-        n += put_hex8(&mut b[n..], want);
-        say(&b[..n]);
-        say(b"\r\n");
+        say(b"[bl] ERR commit crc got=");
+        say_hex8(got);
+        say(b" want=");
+        say_hex8(want);
+        eol();
         return;
     }
-    if let Err(e) = fmc::erase_sector(meta::META_BASE) {
+    if let Err(e) = write_trailer(size, want) {
         err_line(e.word().as_bytes());
         return;
     }
-    let words = [meta::MAGIC, size, want, !want];
-    for (i, &word) in words.iter().enumerate() {
-        if let Err(e) = fmc::word_program(meta::META_BASE + (i as u32) * 4, word) {
-            err_line(e.word().as_bytes());
-            return;
-        }
-    }
     // Verify the metadata exactly, then confirm to the host.
     let t = meta::read_trailer();
-    if t.magic != meta::MAGIC
-        || t.size != size
-        || t.crc != want
-        || t.crc_inv != !want
-    {
+    if t.magic != meta::MAGIC || t.size != size || t.crc != want || t.crc_inv != !want {
         err_line(b"commit verify");
         return;
     }
-    let mut b = [0u8; 48];
-    let mut n = 0;
-    n += put(&mut b[..], b"[bl] OK committed crc=");
-    n += put_hex8(&mut b[n..], want);
-    say(&b[..n]);
-    say(b"\r\n");
+    say(b"[bl] OK committed crc=");
+    say_hex8(want);
+    eol();
 }
 
-fn reset_flow() {
+fn write_trailer(size: u32, crc: u32) -> Result<(), fmc::Error> {
+    fmc::erase_sector(meta::META_BASE)?;
+    let words = [meta::MAGIC, size, crc, !crc];
+    for (i, &word) in words.iter().enumerate() {
+        fmc::word_program(meta::META_BASE + (i as u32) * 4, word)?;
+    }
+    Ok(())
+}
+
+fn reset_flow() -> ! {
     say(b"[bl] OK reset\r\n");
     // Bounded drain: a configured host gets the line; an unconfigured
     // one (the ring can never drain) just costs two seconds, then the
@@ -470,7 +399,7 @@ fn reset_flow() {
         if tx_ring().pending() == 0 {
             break;
         }
-        cortex_m::asm::delay(192_000); // ~1 ms at 192 MHz
+        delay_ms(1);
     }
     cortex_m::peripheral::SCB::sys_reset();
 }
@@ -480,16 +409,14 @@ fn reset_flow() {
 /// OK = PB4, to-GND switch with an internal pull-up — sampled exactly
 /// like the app samples its boot-mode button (`main.rs` pc_link block).
 fn sample_ok() -> bool {
-    let ok = unsafe { InputPin::new_pull_up(Port::B, 4).expect("PB4 claim") };
-    let mut held = true;
+    pins::input_pull_up(pins::B, 4);
     for _ in 0..8 {
-        if !ok.is_low() {
-            held = false;
-            break;
+        if pins::read(pins::B, 4) {
+            return false;
         }
-        cortex_m::asm::delay(192 * 50); // ~50 us pull-up settle
+        cortex_m::asm::delay(cyc_per_ms() / 20); // ~50 us pull-up settle
     }
-    held
+    true
 }
 
 // --- battery-domain boot request (the app's `run-bootloader` command) ---
@@ -500,36 +427,25 @@ fn sample_ok() -> bool {
 /// failure mode — the device just boots normally.
 const BOOT_REQUEST_MAGIC: u16 = 0xB007;
 
-/// r168 lesson, copied from the app's console.rs: the BPR sits in the
-/// battery domain — CRM's APB1 PWC clock must be ON and PWC.CTRL.BPWEN
-/// set before the DT registers respond at all. Accessors are
-/// self-sufficient or everything silently reads 0. r188 (user's external
-/// review): the BPR peripheral needs its OWN APB1 clock too (bit 27) —
-/// only PWC was ever enabled, so every DT read returned 0 and every
-/// write dropped. BPDC (CRM block, LEXT probe) needs only BPWEN, which
-/// is why that always worked while the DT cookies never did. APB writes
-/// are POSTED — read the enable registers back before touching BPR.
-fn bpr_access() {
-    unsafe {
-        use embassy_at32::pac::at32f403a::{CRM, PWC};
-        let crm = CRM::steal();
-        crm.apb1en().modify(|_, w| w.pwc().bit(true));
-        crm.apb1en().modify(|_, w| w.bpr().bit(true));
-        let _ = crm.apb1en().read();
-        let pwc = PWC::steal();
-        pwc.ctrl().modify(|_, w| w.bpwen().set_bit());
-        let _ = pwc.ctrl().read();
-    }
-}
-
 /// Read BPR DT2 and consume the request if present: clearing it here is
 /// what keeps a normal reset (or the flasher's RESET command) from
-/// looping into update mode forever. r187: returns (honored, raw) — the
-/// raw value lands in the ring, so a cookie the app wrote but this side
+/// looping into update mode forever. Returns (honored, raw) — the raw
+/// value lands in the ring, so a cookie the app wrote but this side
 /// cannot see is distinguishable from one never written.
+///
+/// r168/r188 lessons, copied from the app's console.rs: the BPR sits in
+/// the battery domain — CRM's APB1 PWC clock AND the BPR's own APB1
+/// clock (bit 27) must be ON and PWC.CTRL.BPWEN set before the DT
+/// registers respond at all; otherwise every read returns 0 and every
+/// write drops. APB writes are POSTED — read the enable registers back
+/// before touching BPR.
 fn consume_bootloader_request() -> (bool, u16) {
-    bpr_access();
-    let bpr = unsafe { embassy_at32::pac::at32f403a::BPR::steal() };
+    use embassy_at32::pac::at32f403a::{BPR, CRM, PWC};
+    let (crm, pwc, bpr) = unsafe { (CRM::steal(), PWC::steal(), BPR::steal()) };
+    crm.apb1en().modify(|_, w| w.pwc().bit(true).bpr().bit(true));
+    let _ = crm.apb1en().read();
+    pwc.ctrl().modify(|_, w| w.bpwen().set_bit());
+    let _ = pwc.ctrl().read();
     let raw = bpr.dt(2).read().dt().bits();
     if raw != BOOT_REQUEST_MAGIC {
         return (false, raw);
@@ -544,8 +460,8 @@ fn consume_bootloader_request() -> (bool, u16) {
 fn jump_to_app() -> ! {
     unsafe {
         cortex_m::interrupt::disable();
-        // Stop the SysTick the time driver left running: a tick through
-        // the old vector table after the MSP switch would be chaos.
+        // bl9 never starts the SysTick, but stopping it costs nothing and
+        // keeps the app's entry state exact whatever ran before.
         let syst = &*cortex_m::peripheral::SYST::PTR;
         syst.csr.modify(|csr| csr & !0b111);
         // Clear every external IRQ enable and pending bit.
@@ -563,12 +479,13 @@ fn jump_to_app() -> ! {
         let pc = core::ptr::read_volatile((APP_BASE + 4) as *const u32);
         // Refuse garbage vectors: SP must sit in the 96 KiB SRAM and PC in
         // the app region with the Thumb bit. The CRC check makes this
-        // near-impossible, but a stall here is recoverable (OK-held reset
-        // enters update mode) while a wild jump is not.
+        // near-impossible (an image linked for another layout passes it,
+        // though — the PC check is what catches that), and a stall here is
+        // recoverable (OK-held reset enters update mode) while a wild jump
+        // is not.
         const RAM_END: u32 = 0x2000_0000 + 96 * 1024;
-        const APP_PC_END: u32 = fnb58_bootloader::meta::APP_END;
         let pc_thumb = pc & 1 == 1;
-        let pc_in_app = (pc & !1) >= APP_BASE && (pc & !1) < APP_PC_END;
+        let pc_in_app = (pc & !1) >= APP_BASE && (pc & !1) < meta::APP_END;
         if sp < 0x2000_0000 || sp > RAM_END || !pc_thumb || !pc_in_app {
             loop {
                 cortex_m::asm::nop();
@@ -584,29 +501,27 @@ fn jump_to_app() -> ! {
     }
 }
 
-/// No clocks → no USB, no LCD, no timers. The only useful act: check the
-/// trailer directly (works at the reset 8 MHz HSI) and jump if the image
-/// is intact; otherwise this is unrecoverable except by BOOT0 DFU.
-fn clockless_path() -> ! {
-    if matches!(meta::check(), State::Valid { .. }) {
-        jump_to_app();
-    }
-    loop {
-        cortex_m::asm::nop();
-    }
+fn app_valid() -> bool {
+    matches!(meta::check(), State::Valid { .. })
 }
 
-#[embassy_executor::main]
-async fn main(_spawner: Spawner) {
+#[cortex_m_rt::entry]
+fn main() -> ! {
     // Crystal clock: 192 MHz PLL, USB /4 — the round-15 recipe. Falls
-    // back to HICK48 without a crystal (USB out of spec but alive).
-    let Ok((clocks, _)) =
-        (unsafe { embassy_at32::clocks::configure_usb(HEXT_HZ) })
-    else {
-        clockless_path()
+    // back to HICK48 without a crystal (USB out of spec but alive). No
+    // clocks → no USB, no LCD: check the trailer directly (works at the
+    // reset 8 MHz HICK) and jump if the image is intact; otherwise this is
+    // unrecoverable except by BOOT0 DFU.
+    let Ok((clocks, _)) = (unsafe { embassy_at32::clocks::configure_usb(HEXT_HZ) }) else {
+        if app_valid() {
+            jump_to_app();
+        }
+        loop {
+            cortex_m::asm::nop();
+        }
     };
-    unsafe { embassy_at32::init(clocks) };
-    unsafe { cortex_m::interrupt::enable() };
+    unsafe { core::ptr::addr_of_mut!(CYC_PER_MS).write(clocks.hclk_hz / 1000) };
+    pins::enable_clocks();
 
     let ok_held = sample_ok();
 
@@ -617,47 +532,40 @@ async fn main(_spawner: Spawner) {
     // r187: the raw DT2 always lands in the ring — the handshake's
     // failing link names itself.
     let (bl_requested, dt2_raw) = consume_bootloader_request();
-    {
-        let mut b = [0u8; 48];
-        let mut n = 0;
-        n += put(&mut b[..], b"[bl] dt2=");
-        n += put_hex8(&mut b[n..], u32::from(dt2_raw));
-        n += put(&mut b[..], b" requested=");
-        n += put(&mut b[n..], if bl_requested { b"1" } else { b"0" });
-        say(&b[..n]);
-        say(b"\r\n");
-    }
+    say(b"[bl] dt2=");
+    say_hex8(u32::from(dt2_raw));
+    say(if bl_requested { b" requested=1\r\n" } else { b" requested=0\r\n" });
     if bl_requested {
         // Queued before USB is up: the ring drains once the host connects.
         say(b"[bl] boot-to-bootloader requested via BPR\r\n");
     }
 
-    if !ok_held && !bl_requested && matches!(meta::check(), State::Valid { .. }) {
+    if !ok_held && !bl_requested && app_valid() {
         jump_to_app();
     }
     // OK held (explicit update request), the BPR request, or the app is
     // empty/invalid (recovery): update mode either way.
-    update_mode().await;
+    update_mode()
 }
 
 /// LCD banner + beep + CDC + the command loop. Never returns.
-async fn update_mode() -> ! {
+fn update_mode() -> ! {
     // LCD first: visible state before anything else can fail.
-    let spi = unsafe { embassy_at32::spi::Spi::new_spi2(Mode::Mode0, Divider::Div4) };
-    let mut lcd = unsafe { blcd::Lcd::new(spi) };
-    lcd.init().await;
-    let app_ok = matches!(meta::check(), State::Valid { .. });
-    let l2: &[u8] = if app_ok {
-        b"UPDATE MODE\0"
-    } else {
-        b"NO APP - UPDATE\0"
-    };
-    lcd.banner(b"FNB58 BL8", l2, b"CONNECT USB\0").await;
+    blcd::init();
+    let l2: &[u8] = if app_valid() { b"UPDATE MODE" } else { b"NO APP - UPDATE" };
+    blcd::banner(b"FNB58 BL9", l2, b"CONNECT USB");
 
     // One distinct beep marks update mode (the app's boot beep is
-    // 500 Hz / 30 ms).
-    let mut buzzer = unsafe { buzzer::Buzzer::new() };
-    buzzer.buzz(1000, 80);
+    // 500 Hz / 30 ms): 1 kHz on PA8, busy-toggled — 160 periods, the
+    // exact length bl8's buzz(1000, 80) produced.
+    pins::output(pins::A, 8, false);
+    let half_period = cyc_per_ms() / 2;
+    for _ in 0..160 {
+        pins::set(pins::A, 8, true);
+        cortex_m::asm::delay(half_period);
+        pins::set(pins::A, 8, false);
+        cortex_m::asm::delay(half_period);
+    }
 
     // Vendor C CDC (round-15 recipe): init, then unmask the two USB lines
     // — the same order the app's main.rs uses.
@@ -665,8 +573,9 @@ async fn update_mode() -> ! {
     unsafe {
         cortex_m::peripheral::NVIC::unmask(interrupt::USBFS_L_CAN1_RX0);
         cortex_m::peripheral::NVIC::unmask(interrupt::USBFS_H_CAN1_TX);
+        cortex_m::interrupt::enable();
     }
-    say(b"[bl] bl8 update mode ready\r\n");
+    say(b"[bl] bl9 update mode ready\r\n");
 
     loop {
         tx_ring().flush_step();
@@ -675,8 +584,8 @@ async fn update_mode() -> ! {
         if n > 0 {
             proto_feed(&pkt[..n]);
         } else {
-            Timer::after_millis(1).await;
-            block_timeout_check();
+            delay_ms(1);
+            block_idle_tick();
         }
     }
 }

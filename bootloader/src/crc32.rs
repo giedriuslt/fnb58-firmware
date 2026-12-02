@@ -7,17 +7,18 @@
 /// Reflected IEEE polynomial.
 const POLY: u32 = 0xEDB8_8320;
 
-/// 256-entry lookup table, built at compile time (no RAM cost, no
-/// first-use branch).
-const TABLE: [u32; 256] = build_table();
+/// 16-entry (nibble) lookup table, built at compile time: two lookups
+/// per byte. bl9 trades the 1 KiB byte table for 64 bytes — the boot
+/// check still CRCs a ~300 KiB app in a few tens of milliseconds.
+const TABLE: [u32; 16] = build_table();
 
-const fn build_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_table() -> [u32; 16] {
+    let mut table = [0u32; 16];
     let mut i = 0;
-    while i < 256 {
+    while i < 16 {
         let mut c = i as u32;
         let mut k = 0;
-        while k < 8 {
+        while k < 4 {
             c = if c & 1 != 0 { POLY ^ (c >> 1) } else { c >> 1 };
             k += 1;
         }
@@ -38,7 +39,9 @@ pub const INIT: u32 = 0xFFFF_FFFF;
 
 pub fn crc32_feed(mut state: u32, data: &[u8]) -> u32 {
     for &b in data {
-        state = TABLE[((state ^ u32::from(b)) & 0xFF) as usize] ^ (state >> 8);
+        state ^= u32::from(b);
+        state = TABLE[(state & 0xF) as usize] ^ (state >> 4);
+        state = TABLE[(state & 0xF) as usize] ^ (state >> 4);
     }
     state
 }
@@ -55,6 +58,27 @@ mod tests {
     #[test]
     fn check_value_123456789() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// The nibble table must agree with the bitwise definition on every
+    /// byte value (a wrong table would still be self-consistent).
+    #[test]
+    fn matches_bitwise_reference() {
+        fn reference(data: &[u8]) -> u32 {
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { POLY ^ (c >> 1) } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        let all: [u8; 256] = core::array::from_fn(|i| i as u8);
+        assert_eq!(crc32(&all), reference(&all));
+        for b in 0..=255u8 {
+            assert_eq!(crc32(&[b]), reference(&[b]));
+        }
     }
 
     #[test]

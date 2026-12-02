@@ -711,17 +711,17 @@ host navigate and capture every screen without touching the buttons:
 
 ```sh
 ./make-bin.sh    # cargo build --release + rust-objcopy
-                 # -> fnb58-bl-rNNN.bin (bootloader, <= 64 KiB guard)
-                 # -> fnb58-app-rNNN.bin (firmware, linked at 0x08010000)
-                 # -> fnb58-full-rNNN.bin (bl padded to 64 KiB + app) + md5s
+                 # -> fnb58-bl-rNNN.bin (bootloader, <= 16 KiB guard)
+                 # -> fnb58-app-rNNN.bin (firmware, linked at 0x08004000)
+                 # -> fnb58-full-rNNN.bin (bl padded to 16 KiB + app) + md5s
 ```
 
 ### r180: flash layout under the custom bootloader
 
 | Region | Range | Contents |
 |---|---|---|
-| Bootloader | 0x08000000..0x08010000 | `bootloader/` — CDC update port (tag `bl1`) |
-| App | 0x08010000..0x080FF800 | this firmware (main + pdmin bins share `firmware/memory.x`) |
+| Bootloader | 0x08000000..0x08004000 | `bootloader/` — CDC update port (16 KiB since bl9; 64 KiB through bl8) |
+| App | 0x08004000..0x080FF800 | this firmware (main + pdmin bins share `firmware/memory.x`) |
 | Trailer | 0x080FF800..0x08100000 | image-valid metadata: magic `FNB5`, size, CRC-32, ~CRC |
 
 The trailer is the boot gate: the bootloader jumps only when the
@@ -733,7 +733,22 @@ would wait in update mode forever, even right after a DFU install. Any
 CDC upload without a fresh `COMMIT` makes the trailer disagree with
 flash again → back to update mode.
 
-The bootloader (tag `bl4`, 21.7 KB) starts when OK (PB4) is held at
+**bl9 (16 KiB layout):** the bootloader was slimmed from 21.9 KB (in a
+64 KiB slot) to about 12 KB, and the boundary moved from 0x08010000 to
+0x08004000 — the app gains 48 KiB, all inside the zero-wait-state flash.
+Same protocol, same banner, beep, OK-held and `run-bootloader` entry:
+the async executor and time driver are gone (a plain loop with
+cycle-counted delays), GPIO is direct register writes, and the CRC uses
+a 16-entry table. `INFO` now ends in `base=08004000`; the flasher reads
+it (absent = a bl8-or-older device, base 0x08010000) and refuses an
+image whose reset vector is not inside its own image at that base — an
+app built for the other layout would pass every CRC and then never boot.
+Moving the boundary rewrites the bootloader sector, which only the
+BOOT0 DFU (or another full-image install) can do: install
+`fnb58-full-rNNN.bin` once, after that the CDC flow below works as
+before.
+
+The bootloader starts when OK (PB4) is held at
 reset — or automatically when the trailer says the app is
 empty/invalid. It runs the vendor C CDC stack (2E3C:5740, same VID/PID
 as the app console), shows an LCD banner + one beep, and serves a text
@@ -749,7 +764,7 @@ guard; bl3 left the backlight floating — screen dark — all found in
 the first hardware rounds). The trailer is
 written only when the device's own CRC of the written region matches
 the host's, so an interrupted or bad upload always leaves update mode
-reachable. The bootloader's own 64 KiB is hard-refused by its flash
+reachable. The bootloader's own sectors are hard-refused by its flash
 driver's address guard.
 
 Update flow after the one-time install:
@@ -779,7 +794,7 @@ increments across soft resets.
 answers `INFO` with a `[bl]` line — talking to the app console by
 mistake fails loudly, never silently. PC-link (OpenFNB58 HID) moved
 from OK-held to **BACK-held (PB9) at boot** in r180, because the
-bootloader owns OK-at-boot. The app bins set `VTOR = 0x08010000` as
+bootloader owns OK-at-boot. The app bins set `VTOR = board::APP_BASE` (0x08004000) as
 their first act (cortex-m-rt's `set-vtor` is off; kws-x1 does the same
 write).
 
