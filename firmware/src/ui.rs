@@ -254,6 +254,45 @@ fn framed(buf: &mut [u8; 24], content: &[u8], focused: bool) -> usize {
     n
 }
 
+/// r260: the graph's label boxes (rows `y0..=y1`, one x span per label,
+/// left to right), which the per-column plot clear keeps out of.
+struct PlotLabels {
+    y0: u16,
+    y1: u16,
+    spans: [(u16, u16); 3],
+}
+
+impl PlotLabels {
+    /// Fill x0..=x1, ya..=yb BLACK, except inside the label boxes.
+    async fn clear(&self, lcd: &mut Lcd, x0: u16, x1: u16, ya: u16, yb: u16) {
+        if yb < self.y0 || ya > self.y1 {
+            lcd.fill_window(x0, ya, x1, yb, BLACK).await;
+            return;
+        }
+        if ya < self.y0 {
+            lcd.fill_window(x0, ya, x1, self.y0 - 1, BLACK).await;
+        }
+        if yb > self.y1 {
+            lcd.fill_window(x0, self.y1 + 1, x1, yb, BLACK).await;
+        }
+        // The label band itself, between the boxes.
+        let (by0, by1) = (ya.max(self.y0), yb.min(self.y1));
+        let mut start = x0;
+        for &(s0, s1) in &self.spans {
+            if s1 < start || s0 > x1 {
+                continue;
+            }
+            if s0 > start {
+                lcd.fill_window(start, by0, s0 - 1, by1, BLACK).await;
+            }
+            start = s1 + 1;
+        }
+        if start <= x1 {
+            lcd.fill_window(start, by0, x1, by1, BLACK).await;
+        }
+    }
+}
+
 /// r235: what LEFT/RIGHT adjust on the PPS page (kws-x1's PpsFocus;
 /// None = closed, LEFT/RIGHT navigate, OK opens).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2414,7 +2453,9 @@ impl Ui {
 
         // The plot: y 84..204, x 4..315.
         let (top, bottom, left, right) = (84u16, 204u16, 4u16, 315u16);
-        for y in [top, (top + bottom) / 2, bottom] {
+        // r260: the mid rule is restored per column (plot_column clears
+        // the plot above each point, rule included).
+        for y in [top, bottom] {
             lcd.fill_window(left, y, right, y, RULE).await;
         }
         let (color, tint) = match self.graph_trace {
@@ -2426,7 +2467,10 @@ impl Ui {
         let scale = graph_scale(peak);
         // The scale label at the plot's top left, then the framed trace
         // and window labels top right — drawn before the trace so it
-        // stays on top where they meet.
+        // stays on top where they meet. r260: each label's box (letter
+        // gaps included) is blanked first, and the columns below leave
+        // these boxes alone, so the labels don't blink once a second.
+        let label_y = top + 4;
         let mut label = [0u8; 24];
         let mut n = scale_label(&mut label, scale);
         for &b in self.graph_trace.unit().as_bytes() {
@@ -2434,16 +2478,29 @@ impl Ui {
             n += 1;
         }
         label[n] = 0;
-        text(lcd, left + 2, top + 4, &label, 1, GRAY).await;
+        let sx = left + 2;
+        lcd.fill_window(sx, label_y, sx + n as u16 * 6 - 1, label_y + 6, BLACK).await;
+        text(lcd, sx, label_y, &label, 1, GRAY).await;
         let mut span = [0u8; 24];
         let focused_window = self.graph_focus == Some(GraphFocus::Window);
         let focused_trace = self.graph_focus == Some(GraphFocus::Trace);
         let wl = framed(&mut span, self.graph_window.label().as_bytes(), focused_window);
         let wx = right - 2 - wl as u16 * 6;
-        text(lcd, wx, top + 4, &span, 1, if focused_window { CYAN } else { GRAY }).await;
+        lcd.fill_window(wx, label_y, wx + wl as u16 * 6 - 1, label_y + 6, BLACK).await;
+        text(lcd, wx, label_y, &span, 1, if focused_window { CYAN } else { GRAY }).await;
         let tl = framed(&mut span, self.graph_trace.label().as_bytes(), focused_trace);
         let tx = wx - 12 - tl as u16 * 6;
-        text(lcd, tx, top + 4, &span, 1, if focused_trace { color } else { GRAY }).await;
+        lcd.fill_window(tx, label_y, tx + tl as u16 * 6 - 1, label_y + 6, BLACK).await;
+        text(lcd, tx, label_y, &span, 1, if focused_trace { color } else { GRAY }).await;
+        let labels = PlotLabels {
+            y0: label_y,
+            y1: label_y + 6,
+            spans: [
+                (sx, sx + n as u16 * 6 - 1),
+                (tx, tx + tl as u16 * 6 - 1),
+                (wx, wx + wl as u16 * 6 - 1),
+            ],
+        };
 
         // One column per second, or the highest second per pixel column
         // when the window outgrows the plot (kws-x1's column fold).
@@ -2456,7 +2513,7 @@ impl Ui {
             if index != column.0 {
                 self.plot_column(
                     lcd, column, columns, scale, top, bottom, left, right, color, tint,
-                    &mut previous,
+                    &labels, &mut previous,
                 )
                 .await;
                 column = (index, None);
@@ -2464,14 +2521,19 @@ impl Ui {
             column.1 = column.1.max(sample.map(|s| self.graph_trace.value(s)));
         }
         self.plot_column(
-            lcd, column, columns, scale, top, bottom, left, right, color, tint, &mut previous,
+            lcd, column, columns, scale, top, bottom, left, right, color, tint, &labels,
+            &mut previous,
         )
         .await;
     }
 
     /// Plot column `index` of `columns` at `value` (none: a gap) against
     /// `scale`, as a line in `color` over a `tint` fill, joined to the
-    /// `previous` column's point (kws-x1's plot_column).
+    /// `previous` column's point (kws-x1's plot_column). r260: the
+    /// column is cleared above its point first (all of it for a gap),
+    /// keeping out of the `labels` boxes, and the mid rule is put back
+    /// there — the plot was never erased, so a trace/window change (or
+    /// a falling value) left the old trace drawn under the new one.
     async fn plot_column(
         &mut self,
         lcd: &mut Lcd,
@@ -2484,19 +2546,32 @@ impl Ui {
         right: u16,
         color: u16,
         tint: u16,
+        labels: &PlotLabels,
         previous: &mut Option<(u16, u16)>,
     ) {
-        let Some(value) = value else {
-            *previous = None;
-            return;
-        };
         let width = (right - left + 1) as usize;
         let lx = left + (width * index / columns) as u16;
         let rx = left + (width * (index + 1) / columns) as u16;
-        let rise = (u64::from(value) * u64::from(bottom - top) / u64::from(scale)) as u16;
-        let py = bottom - 1 - rise.min(bottom - top - 1);
-        lcd.fill_window(lx, py, rx.max(lx + 1) - 1, bottom, tint).await;
-        let point = ((lx + rx.max(lx + 1) - 1) / 2, py);
+        let x1 = rx.max(lx + 1) - 1;
+        let mid = (top + bottom) / 2;
+        // Clear down to the point (a gap: down to the bottom rule).
+        let py = value.map(|value| {
+            let rise = (u64::from(value) * u64::from(bottom - top) / u64::from(scale)) as u16;
+            bottom - 1 - rise.min(bottom - top - 1)
+        });
+        let clear_to = py.unwrap_or(bottom);
+        if clear_to > top + 1 {
+            labels.clear(lcd, lx, x1, top + 1, clear_to - 1).await;
+            if mid < clear_to {
+                lcd.fill_window(lx, mid, x1, mid, RULE).await;
+            }
+        }
+        let Some(py) = py else {
+            *previous = None;
+            return;
+        };
+        lcd.fill_window(lx, py, x1, bottom, tint).await;
+        let point = ((lx + x1) / 2, py);
         let (px, py2) = previous.unwrap_or(point);
         lcd.line(px, py2, point.0, point.1, color).await;
         *previous = Some(point);
