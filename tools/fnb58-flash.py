@@ -82,6 +82,28 @@ def expect(ser, prefix, timeout_s=10.0):
     return line
 
 
+def query_info(ser, timeout_s):
+    """Send INFO and return the `[bl] INFO ` reply, skipping any other
+    line the device sends first: bl9 queues its `[bl] dt2=...` boot lines
+    before USB is up, and they drain the moment the host connects — the
+    first CDC reflash on bl9 read one as the INFO answer and gave up.
+    Returns the last line seen (None if nothing) when no reply arrives."""
+    flush_input(ser)
+    ser.write(b"INFO\n")
+    deadline = time.monotonic() + timeout_s
+    line = None
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return line
+        got = read_line(ser, left)
+        if got is None:
+            return line
+        line = got
+        if line.startswith(b"[bl] INFO "):
+            return line
+
+
 def flush_input(ser):
     """Drop anything pending on the wire AND any half-line already read
     into the leftover buffer."""
@@ -126,9 +148,7 @@ def main():
     ser = serial.Serial(args.port, 115200, timeout=0.1)
 
     # Identify FIRST. The app console will not answer with [bl].
-    flush_input(ser)
-    ser.write(b"INFO\n")
-    line = read_line(ser, 5.0)
+    line = query_info(ser, 5.0)
     if line is None or not line.startswith(b"[bl] INFO "):
         # r198: the tester is probably in LOG (app console) mode — it answers
         # INFO with the echo '[flash] cmd: I N F O' and heartbeats. Reboot it
@@ -152,9 +172,7 @@ def main():
         # Wait for the CDC to come back (same VID/PID; the OS may renumber
         # the COM port, so re-scan if the original does not return).
         ser = wait_for_port(args.port, 20.0)
-        flush_input(ser)
-        ser.write(b"INFO\n")
-        line = read_line(ser, 5.0)
+        line = query_info(ser, 5.0)
     if line is None:
         sys.exit("FATAL: no response from device after reboot attempt")
     if not line.startswith(b"[bl] INFO "):
@@ -189,7 +207,13 @@ def main():
         sys.exit(f"FATAL: image {size} bytes exceeds the {limit // 1024} KiB app region")
     if len(data) >= 8:
         pc = struct.unpack_from("<I", data, 4)[0] & ~1
-        if not base <= pc < base + size:
+        # cortex-m-rt puts Reset first in .text, right after the vector
+        # table, so the reset vector sits a few hundred bytes past the
+        # link base. A plain "inside the image" range check is not enough:
+        # a 0x08010000-linked app's reset vector (0x0801_01xx) also falls
+        # inside a 0x08004000-based image of ~300 KiB — that hole let an
+        # old-layout image through on the first bl9 bench round.
+        if not base <= pc < base + 0x1000:
             sys.exit(f"FATAL: image reset vector {pc:#010x} is not inside the image at "
                      f"{base:#010x} - it is linked for another bootloader layout")
 

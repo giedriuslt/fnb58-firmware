@@ -58,14 +58,15 @@ use fnb58_bootloader::meta::{self, State, APP_BASE, APP_CAPACITY};
 const HEXT_HZ: u32 = 8_000_000;
 
 /// Build tag, carried in the LCD banner, the ready line and every INFO —
-/// a paste can never be mistaken for another build. bl9: 16 KiB layout,
+/// a paste can never be mistaken for another build. bl10: a vector
+/// table not linked at APP_BASE means update mode, not a jump. bl9: 16 KiB layout,
 /// app at 0x08004000 (INFO reports it as `base=`). bl6: the BPR access
 /// path drains its posted APB enable writes. bl5: consume the app's
 /// battery-domain boot-to-bootloader request (BPR DT2 = 0xB007). bl4:
 /// claim the PB3 backlight gate high. bl3: the trailer sector guard
 /// covers the whole 2 KiB. bl2: blocks stay in the Block phase
 /// (countdown on ACK) + 3 s idle timeout.
-const TAG: &[u8] = b"bl9";
+const TAG: &[u8] = b"bl10";
 
 /// Block payload size = one internal-flash sector.
 const BLOCK_DATA: usize = 2048;
@@ -456,7 +457,8 @@ fn consume_bootloader_request() -> (bool, u16) {
 
 /// Disable IRQs, stop the SysTick, clear every NVIC enable/pending bit,
 /// then load the app's stack pointer and reset handler and branch. The
-/// app sets its own VTOR as its first act (kws-x1 pattern).
+/// app sets its own VTOR as its first act (kws-x1 pattern). Callers
+/// check [`app_valid`] first, which vets both vectors.
 fn jump_to_app() -> ! {
     unsafe {
         cortex_m::interrupt::disable();
@@ -477,20 +479,6 @@ fn jump_to_app() -> ! {
 
         let sp = core::ptr::read_volatile(APP_BASE as *const u32);
         let pc = core::ptr::read_volatile((APP_BASE + 4) as *const u32);
-        // Refuse garbage vectors: SP must sit in the 96 KiB SRAM and PC in
-        // the app region with the Thumb bit. The CRC check makes this
-        // near-impossible (an image linked for another layout passes it,
-        // though — the PC check is what catches that), and a stall here is
-        // recoverable (OK-held reset enters update mode) while a wild jump
-        // is not.
-        const RAM_END: u32 = 0x2000_0000 + 96 * 1024;
-        let pc_thumb = pc & 1 == 1;
-        let pc_in_app = (pc & !1) >= APP_BASE && (pc & !1) < meta::APP_END;
-        if sp < 0x2000_0000 || sp > RAM_END || !pc_thumb || !pc_in_app {
-            loop {
-                cortex_m::asm::nop();
-            }
-        }
         core::arch::asm!(
             "msr msp, {sp}",
             "bx {pc}",
@@ -501,8 +489,25 @@ fn jump_to_app() -> ! {
     }
 }
 
+/// The image may be jumped to: the trailer agrees with flash AND the
+/// vector table belongs to an app linked at [`APP_BASE`]. SP must sit in
+/// the 96 KiB SRAM; the reset vector must carry the Thumb bit and point
+/// within 4 KiB past APP_BASE (cortex-m-rt places Reset first in .text,
+/// right after the vector table). The CRC alone cannot catch an app
+/// linked for the 64 KiB layout: it is internally consistent, and its
+/// reset vector (0x0801_01xx) even lies inside a ~300 KiB image here —
+/// bl9's first bench round jumped into one and hung. A refused image now
+/// lands in update mode (no OK-held reset needed) instead of a stall.
 fn app_valid() -> bool {
-    matches!(meta::check(), State::Valid { .. })
+    if !matches!(meta::check(), State::Valid { .. }) {
+        return false;
+    }
+    let sp = unsafe { core::ptr::read_volatile(APP_BASE as *const u32) };
+    let pc = unsafe { core::ptr::read_volatile((APP_BASE + 4) as *const u32) };
+    const RAM_END: u32 = 0x2000_0000 + 96 * 1024;
+    (0x2000_0000..=RAM_END).contains(&sp)
+        && pc & 1 == 1
+        && (APP_BASE..APP_BASE + 0x1000).contains(&(pc & !1))
 }
 
 #[cortex_m_rt::entry]
@@ -553,7 +558,7 @@ fn update_mode() -> ! {
     // LCD first: visible state before anything else can fail.
     blcd::init();
     let l2: &[u8] = if app_valid() { b"UPDATE MODE" } else { b"NO APP - UPDATE" };
-    blcd::banner(b"FNB58 BL9", l2, b"CONNECT USB");
+    blcd::banner(b"FNB58 BL10", l2, b"CONNECT USB");
 
     // One distinct beep marks update mode (the app's boot beep is
     // 500 Hz / 30 ms): 1 kHz on PA8, busy-toggled — 160 periods, the
@@ -575,7 +580,7 @@ fn update_mode() -> ! {
         cortex_m::peripheral::NVIC::unmask(interrupt::USBFS_H_CAN1_TX);
         cortex_m::interrupt::enable();
     }
-    say(b"[bl] bl9 update mode ready\r\n");
+    say(b"[bl] bl10 update mode ready\r\n");
 
     loop {
         tx_ring().flush_step();

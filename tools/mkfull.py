@@ -32,10 +32,12 @@ if len(bl) != BL_SIZE:
     sys.exit(f"FATAL: bootloader is {len(bl)} bytes, must be padded to exactly {BL_SIZE:#x}")
 if len(app) == 0 or len(app) > APP_LIMIT:
     sys.exit(f"FATAL: app size {len(app)} out of range (0 < size <= {APP_LIMIT:#x})")
-# The app must be linked for this layout: its reset vector points into
-# its own image at 0x08000000 + BL_SIZE.
+# The app must be linked for this layout: cortex-m-rt places Reset first
+# in .text, right after the vector table, so the reset vector sits within
+# the first 4 KiB past 0x08000000 + BL_SIZE (an "inside the image" range
+# check would let a 0x08010000-linked app through).
 pc = struct.unpack_from("<I", app, 4)[0] & ~1
-if not 0x08000000 + BL_SIZE <= pc < 0x08000000 + BL_SIZE + len(app):
+if not 0x08000000 + BL_SIZE <= pc < 0x08000000 + BL_SIZE + 0x1000:
     sys.exit(f"FATAL: app reset vector {pc:#010x} is not inside the image at "
              f"{0x08000000 + BL_SIZE:#010x} - linked for another layout?")
 

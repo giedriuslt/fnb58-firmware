@@ -745,8 +745,21 @@ image whose reset vector is not inside its own image at that base — an
 app built for the other layout would pass every CRC and then never boot.
 Moving the boundary rewrites the bootloader sector, which only the
 BOOT0 DFU (or another full-image install) can do: install
-`fnb58-full-rNNN.bin` once, after that the CDC flow below works as
-before.
+`fnb58-full-rNNN.bin` once with `python tools/fnb58-dfu.py
+fnb58-full-rNNN.bin` (erase, program, full read-back verify; release
+BOOT0 and power-cycle afterwards), after that the CDC flow below works
+as before. `../fnb58-research/at32dfu.py` does NOT work: it writes to
+DFU alt 1, the option bytes; the flash is alt 0 (DfuSe commands).
+
+**bl10:** the reset-vector range check alone let a 0x08010000-linked
+app through on the first bench round (its reset vector, 0x0801_01xx,
+also lies inside a ~300 KiB image at 0x08004000) and bl9 jumped into it
+and hung. bl10 requires the reset vector within 4 KiB past the base
+(cortex-m-rt puts Reset first in .text) and drops into update mode on a
+foreign vector table instead of stalling; the flasher and mkfull.py
+apply the same rule. Bench-verified 2026-12-02: app boots, CDC
+reflash via `run-bootloader`, an old-layout image refused by the
+flasher, and one forced past it lands in update mode.
 
 The bootloader starts when OK (PB4) is held at
 reset — or automatically when the trailer says the app is

@@ -1,0 +1,126 @@
+"""DfuSe flasher for the AT32 mask-ROM DFU (2E3C:DF11, BOOT0 high at
+power-on). Alt 0 is the internal flash (`@Internal Flash /0x08000000/
+512*2Kg`); alt 1 is the option bytes — ../fnb58-research/at32dfu.py
+writes to alt 1 and the ROM rejects it (errFIRMWARE), which is why this
+tool exists.
+
+Erases every 2 KiB sector the image covers, programs the non-blank ones
+(DfuSe: 0x21 set-address command, then the data block as wBlockNum 2),
+reads the whole range back and compares. It does not send the DFU leave
+request: release BOOT0 and power-cycle afterwards.
+
+Usage (pip install libusb1; the DFU device needs the WinUSB driver):
+  python tools/fnb58-dfu.py fnb58-full-rNNN.bin     # 1 MiB install image
+"""
+import struct
+import sys
+import time
+
+import usb1
+
+VID, PID = 0x2E3C, 0xDF11
+BASE, SECTOR = 0x08000000, 2048
+DNLOAD, UPLOAD, GETSTATUS, CLRSTATUS, GETSTATE, ABORT = 1, 2, 3, 4, 5, 6
+
+
+class D:
+    def __init__(self):
+        self.ctx = usb1.USBContext()
+        self.h = self.ctx.openByVendorIDAndProductID(VID, PID)
+        if self.h is None:
+            sys.exit("DFU device not found")
+        self.h.claimInterface(0)
+        self.h.setInterfaceAltSetting(0, 0)
+
+    def status(self):
+        d = self.h.controlRead(0xA1, GETSTATUS, 0, 0, 6, 5000)
+        return d[0], d[4], int.from_bytes(d[1:4], "little")
+
+    def state(self):
+        return self.h.controlRead(0xA1, GETSTATE, 0, 0, 1, 2000)[0]
+
+    def idle(self):
+        for _ in range(5):
+            st = self.state()
+            if st == 2:
+                return
+            if st == 10:
+                self.h.controlWrite(0x21, CLRSTATUS, 0, 0, b"", 2000)
+            else:
+                self.h.controlWrite(0x21, ABORT, 0, 0, b"", 2000)
+        sys.exit(f"cannot reach dfuIDLE (state {self.state()})")
+
+    def dn(self, block, data, what, tries=3):
+        """One DNLOAD, polled to dfuDNLOAD-IDLE. A failure is cleared and
+        the request repeated (the first sector erase after power-on has
+        been seen to report errFIRMWARE once and then succeed); for a
+        data block the caller has re-sent the set-address command first,
+        so repeating it here would program the wrong place — data blocks
+        are never retried here."""
+        for attempt in range(tries if block == 0 else 1):
+            if attempt:
+                self.idle()
+            if self._dn_once(block, data, what):
+                return
+        sys.exit(f"{what}: failed after {attempt + 1} attempt(s)")
+
+    def _dn_once(self, block, data, what):
+        self.h.controlWrite(0x21, DNLOAD, block, 0, data, 5000)
+        t0 = time.monotonic()
+        while True:
+            status, state, poll = self.status()
+            if status != 0:
+                print(f"{what}: status {status} state {state}", flush=True)
+                return False
+            if state == 5:  # dfuDNLOAD-IDLE
+                return True
+            if time.monotonic() - t0 > 20:
+                sys.exit(f"{what}: timeout state {state}")
+            time.sleep(max(poll, 1) / 1000)
+
+    def set_addr(self, addr):
+        self.dn(0, b"\x21" + struct.pack("<I", addr), f"set address {addr:#x}")
+
+    def erase(self, addr):
+        self.dn(0, b"\x41" + struct.pack("<I", addr), f"erase {addr:#x}")
+
+    def read(self, addr, n):
+        self.idle()
+        self.set_addr(addr)
+        self.idle()
+        out = bytearray()
+        blk = 2
+        while len(out) < n:
+            out += self.h.controlRead(0xA1, UPLOAD, blk, 0, SECTOR, 5000)
+            blk += 1
+        self.idle()
+        return bytes(out[:n])
+
+
+def main():
+    img = open(sys.argv[1], "rb").read()
+    assert len(img) % SECTOR == 0 and len(img) <= 512 * SECTOR
+    d = D()
+    d.idle()
+    nsec = len(img) // SECTOR
+    for i in range(nsec):
+        d.erase(BASE + i * SECTOR)
+        if i % 64 == 0:
+            print(f"erase {i}/{nsec}", flush=True)
+    for i in range(nsec):
+        chunk = img[i * SECTOR:(i + 1) * SECTOR]
+        if chunk == b"\xff" * SECTOR:
+            continue
+        d.set_addr(BASE + i * SECTOR)
+        d.dn(2, chunk, f"write sector {i}")
+        if i % 32 == 0:
+            print(f"write {i}/{nsec}", flush=True)
+    back = d.read(BASE, len(img))
+    bad = [i for i in range(nsec) if back[i * SECTOR:(i + 1) * SECTOR] != img[i * SECTOR:(i + 1) * SECTOR]]
+    if bad:
+        sys.exit(f"VERIFY FAILED in sectors {bad[:20]} ({len(bad)} total)")
+    print(f"verified {len(img)} bytes OK")
+
+
+if __name__ == "__main__":
+    main()
