@@ -1634,6 +1634,7 @@ impl Ui {
                     4 => b"WIRE",
                     5 => b"NO VBUS",
                     6 => b"PD BUSY",
+                    7 => b"REFUSED",
                     _ => b"",
                 },
             ),
@@ -1660,7 +1661,7 @@ impl Ui {
         // the adapter's replies reached, e.g. "AFC FAIL SILENT 1104mV"
         // (22 bytes, inside the 26-character row) — readable away from
         // the console.
-        if state == 4 && matches!(failure, 3 | 4) {
+        if state == 4 && matches!(failure, 3 | 4 | 7) {
             line[n] = b' ';
             n += 1;
             n = crate::push_dec(&mut line, n, u32::from(peak));

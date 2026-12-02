@@ -283,32 +283,44 @@ logic, host-tested); the board layer is `dac.rs`
   shared `STATE` atomic + the AFC screen's names): OFF → RELEASING →
   ENTRY (DCP handshake, `[qc] entering`) → DETECT (the wire exchange)
   → AFC (session active, requests followed on VBUS) with FAIL + a
-  reason (`SILENT` = the adapter never answered the wire, `WIRE` = a
-  damaged exchange, `NODCP`/`NOENTRY` = entry failed). A commit while
+  reason (`SILENT` = the adapter never answered the wire, `REFUSED` =
+  it answered the first ping but did not complete the exchange for this
+  request (r257), `WIRE` = a damaged exchange, `NODCP`/`NOENTRY` =
+  entry failed, `NO VBUS`/`PD BUSY` = entry refused, r257). A
+  SILENT/REFUSED/WIRE row ends with the highest D- level the receive
+  windows saw, in mV (`AFC FAIL SILENT 120mV` = nothing answered). A commit while
   active retargets (9 V ↔ 12 V) or stops (5 V + the crate's 100-UI reset
   pulse); a second OK on the request already held does nothing (r252 —
   it used to stop the live session); a commit from another screen stops
   AFC first. A retarget that lands before the session's first request
   has been sent is refused with a log line (`[afc] retarget refused`,
-  OK again) instead of being dropped. A `SILENT`
-  result auto-retries once through the direct entry (no QC handshake,
-  r211). **Status on this charger** (r212–r215, partner-side verdict):
-  the adapter answers no D− single-wire ping at any width (1–60 ms),
-  level (1.8–3.2 V) or entry path — our side is verified against the
-  Samsung reference driver end to end (`afc_charger_intf.c`).
-  **r257 re-reading of that evidence:** the sweep's ≈1.1 V peaks came
-  160 µs or more after our release, far too late to be decay through
-  the charger's D− pull-down, so they look like the adapter's slave
-  ping at a 1.8 V-domain level. The receive threshold was ≈1.41 V
-  (raw 1750), so every reply was missed. It is now ≈0.75 V
-  (`afc_phy::RX_THRESHOLD_RAW` = 930). Not yet confirmed on the
-  charger. A FAIL SILENT/WIRE row now ends with the receive peak in mV
-  (`AFC FAIL SILENT 1104mV`), and an entry refused for no VBUS or a
-  busy PD session shows `FAIL NO VBUS` / `FAIL PD BUSY` instead of
-  staying at OFF.
+  OK again) instead of being dropped. **The request is repeated until
+  VBUS follows (r257)**: the first exchange carries the selected
+  request itself (as Samsung's driver does, no separate 5 V
+  identification exchange), then one more exchange per 50 ms task tick
+  while VBUS is more than 1 V from the target, up to 10 in all. On the
+  EP-TA200 one or two exchanges are answered and echoed but not applied;
+  three or more raise VBUS to 8.96 V (Samsung's `afc_set_ta_vchr` loops
+  exchange / 38 ms / VBUS check the same way).
+  **r257 root cause of the old FAIL SILENT:** `afc_phy`'s microsecond
+  wait (`DmWire::delay_us` and `spin_us`, since r198) tested
+  `cycles - target < 2^31`, i.e. "already past the target", so it
+  returned at once: the 2.56 ms master ping and every data bit lasted a
+  few µs and no adapter could answer. The r212-r215 "partner-side
+  verdict" (no answer at any width, level or entry path) and the r211
+  direct-entry retry were built on that broken wait; the verdict is
+  void and the automatic direct retry is removed (`ad` stays). Bench,
+  EP-TA200 (Samsung, USB-A, AFC 9 V): entry drops D- at 1.29 s, the
+  slave ping is about 2.4 ms at about 1.8 V, the adapter echoes the
+  request byte (`0x46` and `0x08` decoded from its reply), 9 V reached
+  and held, 5 V stop restores 5 V, 12 V ends in `FAIL REFUSED`. The
+  receive threshold is now about 0.75 V (raw 930, was 1750).
   **Console probes**: `af` = full AFC commit (handshake path), `ad` =
-  direct entry (no handshake), `ap` = ping-width sweep — each logs the
-  wire envelope `[afc] wire ping= rx_lo= rx_hi= n=` (raw counts).
+  direct entry (no handshake), `ap` = ping sweep after entry (r257: the
+  D- edge timeline after each ping, `edges: +t -t` in µs), `A5`/`A9`/
+  `A12` = set the AFC target and commit (r257; `A5` stops). Exchanges
+  log the wire envelope `[afc] wire ping= rx_lo= rx_hi= n=` (raw
+  counts).
 - **The 12 V request (r252) is an fnb58 extension, not a reference
   value.** The reference driver, kws-x1 and the `single-wire-protocols`
   revision kws-x1 pins (`cdd1101`) carry only 5 V (`0x08`) and 9 V
@@ -322,10 +334,9 @@ logic, host-tested); the board layer is `dac.rs`
   code 7. No reference gives the current code of a 12 V request: it is
   a choice, `5` = 1.5 A, so the byte is `0x75`
   (`V12_CURRENT_CODE` in `vendor/single-wire-protocols/src/afc.rs`).
-  **No adapter has been verified to honour it** — the charger below
-  answers no AFC ping at all, so on it the 12 V row ends in `FAIL
-  SILENT` like 5 V and 9 V do; a 9 V-only adapter is expected to leave
-  the output where it was (`OUTPUT IGNORED`). The crate is vendored for
+  **No adapter has been verified to honour it**: the EP-TA200 (9 V
+  only) answers the first ping of a `0x75` exchange but does not
+  complete it, so its 12 V row ends in `FAIL REFUSED` (r257). The crate is vendored for
   it (`vendor/single-wire-protocols` + a `[patch]` entry in the
   workspace manifest): the same bytes as `cdd1101` except `src/afc.rs`,
   one doc line in `src/lib.rs`, `tests/afc.rs` (whose golden-edge tests

@@ -2671,6 +2671,18 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             qc_task::commit_afc_direct();
             send_direct(b"[afc] console direct commit\r\n");
         }
+        // r257: AFC target + commit from the console (A5 = stop/5 V,
+        // A9, A12), the AFC screen's row choice and OK.
+        b'A' if cmd == b"A5" || cmd == b"A9" || cmd == b"A12" => {
+            let mv = match cmd {
+                b"A9" => 9000,
+                b"A12" => 12000,
+                _ => 5000,
+            };
+            qc_task::AFC_TARGET.store(mv, Ordering::Relaxed);
+            qc_task::commit_afc();
+            send_direct(b"[afc] console target commit\r\n");
+        }
         // r214: ping-width sweep after the next DCP entry.
         b'a' if cmd == b"ap" => {
             qc_task::PING_SWEEP.store(true, Ordering::Relaxed);

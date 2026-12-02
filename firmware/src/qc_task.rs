@@ -362,6 +362,9 @@ enum State {
         target: u16,
         follow: Option<Follow>,
         decided: bool,
+        /// r257: request exchanges sent for `target` so far (repeated
+        /// until VBUS follows, up to AFC_SENDS_MAX).
+        sends: u8,
     },
 }
 
@@ -707,8 +710,7 @@ fn update(
             // One identification exchange (blocking; the crate's retry
             // policy bounds it, ~60 ms worst case).
             let mut phy = DmWire::new();
-            let mut detection = afc::Detection::new();
-            match detection.poll(&mut phy) {
+            match afc::request(&mut phy, afc_voltage(target)) {
                 Ok(_) => {
                     // r213: receive envelope split from the ping sample.
                     let (samples, min, max, ping) = crate::afc_phy::take_envelope();
@@ -718,15 +720,21 @@ fn update(
                         &[u32::from(ping), u32::from(min), u32::from(max), samples],
                         &[b" ", b" ", b" ", b" "],
                     );
-                    log(b"[afc] adapter answered\r\n");
-                    let session = afc::Session::start(afc::Adapter, afc_voltage(target));
+                    log_dec(b"[afc] adapter answered, req ", &[u32::from(target / 1000)], &[b"v sent\r\n"]);
+                    let session = afc::Session::sent(afc::Adapter, afc_voltage(target));
                     STATE.store(STATE_AFC, Ordering::Relaxed);
                     AFC_SET_MV.store(target, Ordering::Relaxed);
+                    OUTCOME.store(1, Ordering::Relaxed);
                     State::AfcActive {
                         session,
                         target,
-                        follow: None,
+                        follow: Some(Follow::start(
+                            now,
+                            u16::try_from(vbus_mv).unwrap_or(u16::MAX),
+                            target,
+                        )),
                         decided: false,
+                        sends: 1,
                     }
                 }
                 Err(error) => {
@@ -739,11 +747,11 @@ fn update(
                     );
                     // Timeout without ever answering = a silent (non-AFC)
                     // adapter; anything else is wire damage.
-                    let silent = matches!(
-                        error,
-                        single_wire_protocols::Error::Timeout
-                    ) && !detection.answered();
-                    let name: &[u8] = if silent { b"SILENT" } else { b"WIRE" };
+                    // r257: answered but not completed = the adapter
+                    // refused this request (failure_code).
+                    let failure = failure_code(error);
+                    let silent = failure == 3;
+                    let name = failure_name(failure);
                     let mut d = [0u8; 64];
                     let mut n = 0;
                     for &b in b"[afc] fail " {
@@ -757,19 +765,14 @@ fn update(
                         n += 1;
                     }
                     log(&d[..n]);
-                    // r211: a SILENT handshake-path attempt retries once
-                    // through the direct entry (no QC handshake) — the
-                    // combo-charger HVDCP-parking hypothesis. The retry
-                    // is bounded to one per user commit (the direct flag
-                    // consumes itself).
-                    if silent && !direct {
-                        log(b"[afc] silent - retry direct\r\n");
-                        release_lines();
-                        AFC_DIRECT.store(true, Ordering::Relaxed);
-                        COMMIT.store(true, Ordering::Relaxed);
-                        return State::Off;
-                    }
-                    FAILURE.store(if silent { 3 } else { 4 }, Ordering::Relaxed);
+                    // r257: the r211 automatic SILENT -> direct-entry retry
+                    // is gone. It chased a combo-charger hypothesis that the
+                    // broken us delay made look plausible; direct entry
+                    // leaves D- shorted to D+ (r213), so it can never be
+                    // answered, and its 0.6 V envelope overwrote the real
+                    // attempt's peak on the screen. Console 'ad' remains.
+                    let _ = (silent, direct);
+                    FAILURE.store(failure, Ordering::Relaxed);
                     STATE.store(STATE_FAILED, Ordering::Relaxed);
                     release_lines();
                     State::Off
@@ -781,6 +784,7 @@ fn update(
             target,
             mut follow,
             mut decided,
+            mut sends,
         } => {
             if commit {
                 match request {
@@ -816,6 +820,7 @@ fn update(
                                     target: t,
                                     follow: None,
                                     decided: false,
+                                    sends: 0,
                                 };
                             }
                             Err(_) => {
@@ -854,6 +859,7 @@ fn update(
                             &[u32::from(target / 1000)],
                             &[b"v sent\r\n"],
                         );
+                        sends = 1;
                         if vbus_mv != 0 {
                             OUTCOME.store(1, Ordering::Relaxed);
                             follow = Some(Follow::start(
@@ -864,9 +870,48 @@ fn update(
                             decided = false;
                         }
                     }
-                    Err(_) => {
-                        log(b"[afc] fail WIRE\r\n");
-                        FAILURE.store(4, Ordering::Relaxed);
+                    Err(error) => {
+                        let failure = match error {
+                            single_wire_protocols::control::ControlError::Wire(e) => failure_code(e),
+                            _ => 4,
+                        };
+                        log_failure(b"[afc] fail ", failure);
+                        FAILURE.store(failure, Ordering::Relaxed);
+                        STATE.store(STATE_FAILED, Ordering::Relaxed);
+                        AFC_SET_MV.store(0, Ordering::Relaxed);
+                        release_lines();
+                        return State::Off;
+                    }
+                }
+            }
+            // r257: repeat the request until the output follows. A single
+            // exchange is answered and echoed but NOT applied by the
+            // EP-TA200: bench, 2026-12-02 — 1 or 2 exchanges leave VBUS at
+            // 5 V, 3 or more (≈40 ms apart) raise it to 8.96 V. Samsung's
+            // own driver loops the same way (afc_set_ta_vchr: exchange,
+            // 38 ms, check VBUS, retry). One exchange per 50 ms tick, while
+            // VBUS is more than 1 V from the target and the follow verdict
+            // is still open.
+            if !decided
+                && sends > 0
+                && sends < AFC_SENDS_MAX
+                && !session.busy()
+                && vbus_mv.abs_diff(u32::from(target)) > 1000
+            {
+                let mut phy = DmWire::new();
+                match afc::request(&mut phy, afc_voltage(target)) {
+                    Ok(()) => {
+                        sends += 1;
+                        log_dec(
+                            b"[afc] req ",
+                            &[u32::from(target / 1000), u32::from(sends)],
+                            &[b"v repeat #", b"\r\n"],
+                        );
+                    }
+                    Err(error) => {
+                        let failure = failure_code(error);
+                        log_failure(b"[afc] fail (repeat) ", failure);
+                        FAILURE.store(failure, Ordering::Relaxed);
                         STATE.store(STATE_FAILED, Ordering::Relaxed);
                         AFC_SET_MV.store(0, Ordering::Relaxed);
                         release_lines();
@@ -898,10 +943,48 @@ fn update(
                 target,
                 follow,
                 decided,
+                sends,
             }
         }
     }
 }
+
+/// r257: the FAILURE code of a failed AFC request exchange: 3 SILENT (no
+/// slave ping ever), 7 REFUSED (the adapter answered the first ping but
+/// did not complete the exchange; the EP-TA200, a 9 V adapter, does that
+/// to the 12 V request), 4 WIRE (timing or other damage).
+fn failure_code<E>(error: single_wire_protocols::Error<E>) -> u8 {
+    match error {
+        single_wire_protocols::Error::Timeout => 3,
+        single_wire_protocols::Error::Framing => 7,
+        _ => 4,
+    }
+}
+
+/// One console line: `prefix` + the failure's name.
+fn log_failure(prefix: &[u8], failure: u8) {
+    let name = failure_name(failure);
+    let mut d = [0u8; 48];
+    let n = prefix.len().min(32);
+    d[..n].copy_from_slice(&prefix[..n]);
+    d[n..n + name.len()].copy_from_slice(name);
+    let n = n + name.len();
+    d[n] = 13;
+    d[n + 1] = 10;
+    log(&d[..n + 2]);
+}
+
+fn failure_name(failure: u8) -> &'static [u8] {
+    match failure {
+        3 => b"SILENT",
+        7 => b"REFUSED",
+        _ => b"WIRE",
+    }
+}
+
+/// r257: the most request exchanges sent per target (the first plus the
+/// repeats while VBUS has not followed — see the AfcActive arm).
+const AFC_SENDS_MAX: u8 = 10;
 
 /// r257: the receive envelope's peak in mV for the AFC screen.
 fn publish_rx_peak(max_raw: u16, samples: u32) {

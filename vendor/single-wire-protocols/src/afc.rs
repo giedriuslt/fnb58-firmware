@@ -249,6 +249,16 @@ impl Session {
         }
     }
 
+    /// fnb58: a session whose `output` request has already been sent
+    /// and answered (the caller's identifying exchange was that request),
+    /// so nothing is queued.
+    pub fn sent(_adapter: Adapter, output: Voltage) -> Self {
+        Self {
+            output,
+            pending: false,
+        }
+    }
+
     pub fn output(&self) -> Voltage {
         self.output
     }

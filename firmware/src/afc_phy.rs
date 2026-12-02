@@ -32,16 +32,12 @@ pub enum Error {
 /// Cycles per microsecond at the 192 MHz SCLK (clocks::configure_usb).
 const CYCLES_PER_US: u32 = 192;
 
-/// r257: the D− receive threshold in raw counts — ≈0.75 V at VDDA 3.3 V.
-/// It was 1750 (≈1.41 V) on the assumption that the adapter answers at
-/// 2.6-3.3 V. It does not: an AFC slave ping is sized for the phone's
-/// 1.8 V-domain data GPIO (the master ping is 1.8 V too, r214), and the
-/// r215 ping sweep on the user's Samsung charger saw the adapter lift D−
-/// to only ≈1.1 V (raw ≈1365) — 160 µs or more after our release, far
-/// past any RC decay of the released line through the charger's D−
-/// pull-down, so an answer, not ringing. Every reply was below the old
-/// threshold, so every exchange timed out as SILENT. 0.75 V sits between
-/// the ≈0.16 V idle noise (raw ≈200) and that ≈1.1 V high.
+/// r257: the D- receive threshold in raw counts, about 0.75 V at VDDA
+/// 3.3 V (was 1750, about 1.41 V). On the bench the EP-TA200's slave ping
+/// lifts the tap to about 1.8 V (raw about 2245) and the idle line sits
+/// near 0 (noise up to raw about 200), so both thresholds would decode it;
+/// the lower one keeps margin for an adapter whose high follows a 1.8 V
+/// phone GPIO more loosely.
 pub const RX_THRESHOLD_RAW: u16 = 930;
 
 /// r210: the exchange's raw-count envelope — sample count, minimum and
@@ -87,46 +83,106 @@ pub fn init() {
 /// every width mean this adapter does not speak the D− single-wire AFC
 /// we know.
 pub fn ping_sweep(log_line: &mut dyn FnMut(&[u8])) {
-    const WIDTHS_MS: [u32; 8] = [1, 2, 3, 5, 10, 16, 30, 60];
-    for &width_ms in WIDTHS_MS.iter() {
-        // A quiet gap before each ping, then the ping and the watch.
+    // r257: an edge timeline instead of one peak per width. Each round:
+    // 20 ms released, a ping of `width_us` (rounds 2 and 3 at the rail
+    // level, the rest at the 1.8 V AFC level), release, then 25 ms of
+    // ~10 us samples; logs the level mid-ping, the first raw samples and
+    // the level changes (threshold RX_THRESHOLD_RAW) as `+t`/`-t` us
+    // after the release. Before r257 every width here was ~0 (spin_us's
+    // doc), so the r215 'verdict' from this sweep was void.
+    const WIDTHS_US: [u32; 6] = [2_560, 2_560, 2_560, 2_560, 1_000, 5_000];
+    for (round, &width_us) in WIDTHS_US.iter().enumerate() {
         dac::release(Line::Dm);
         spin_us(20_000);
-        dac::drive_afc(Line::Dm, true);
-        spin_us(width_ms * 1_000);
+        ping_and_watch(width_us, round == 1 || round == 2, log_line);
+    }
+}
+
+fn ping_and_watch(width_us: u32, rail: bool, log_line: &mut dyn FnMut(&[u8])) {
+    const EDGES: usize = 48;
+    {
+        if rail {
+            dac::drive_fast(Line::Dm, true);
+        } else {
+            dac::drive_afc(Line::Dm, true);
+        }
+        spin_us(width_us / 2);
+        let mid = crate::adc::read_tap_raw(2).unwrap_or(0);
+        spin_us(width_us / 2);
+        dac::drive_afc(Line::Dm, false);
         dac::release(Line::Dm);
+        let start = cycles();
+        let mut raws = [0u16; 24];
+        let mut nr = 0;
         let mut peak: u16 = 0;
-        for _ in 0..125 {
-            // One 160 µs UI per sample, matching the crate's cadence.
-            spin_us(160);
-            if let Some(raw) = crate::adc::read_tap_raw(2) {
-                peak = peak.max(raw);
+        let mut high = false;
+        let mut edges = [0u32; EDGES];
+        let mut levels = [false; EDGES];
+        let mut ne = 0;
+        loop {
+            let t = cycles().wrapping_sub(start) / CYCLES_PER_US;
+            if t >= 25_000 {
+                break;
             }
+            if let Some(raw) = crate::adc::read_tap_raw(2) {
+                if nr < raws.len() {
+                    raws[nr] = raw;
+                    nr += 1;
+                }
+                peak = peak.max(raw);
+                let h = raw > RX_THRESHOLD_RAW;
+                if h != high {
+                    high = h;
+                    if ne < EDGES {
+                        edges[ne] = t;
+                        levels[ne] = h;
+                        ne += 1;
+                    }
+                }
+            }
+            spin_us(8);
         }
-        let mut d = [0u8; 48];
+        let mut d = [0u8; 512];
         let mut n = 0;
-        for &b in b"[afc] ping w=" {
-            d[n] = b;
-            n += 1;
-        }
-        n = crate::push_dec(&mut d, n, u32::from(width_ms));
-        for &b in b"ms hi=" {
-            d[n] = b;
-            n += 1;
-        }
+        let put = |d: &mut [u8; 512], n: &mut usize, s: &[u8]| {
+            d[*n..*n + s.len()].copy_from_slice(s);
+            *n += s.len();
+        };
+        put(&mut d, &mut n, b"[afc] ping w=");
+        n = crate::push_dec(&mut d, n, width_us);
+        put(&mut d, &mut n, b"us hi=");
         n = crate::push_dec(&mut d, n, u32::from(peak));
-        for &b in b"\r\n" {
-            d[n] = b;
-            n += 1;
+        put(&mut d, &mut n, b" mid=");
+        n = crate::push_dec(&mut d, n, u32::from(mid));
+        put(&mut d, &mut n, b" raw:");
+        for &r in raws[..nr].iter() {
+            put(&mut d, &mut n, b" ");
+            n = crate::push_dec(&mut d, n, u32::from(r));
         }
+        put(&mut d, &mut n, b" edges:");
+        for i in 0..ne {
+            put(&mut d, &mut n, if levels[i] { b" +" } else { b" -" });
+            n = crate::push_dec(&mut d, n, edges[i]);
+        }
+        put(&mut d, &mut n, b"\r\n");
         log_line(&d[..n]);
     }
 }
 
 /// Busy-wait `us` microseconds on the DWT cycle counter.
+///
+/// r257 ROOT CAUSE of the AFC FAIL SILENT: since r198 this (and
+/// `DmWire::delay_us`) looped `while cycles - target < 2^31`, i.e. while
+/// the counter was already PAST the target. Entered before the target,
+/// the difference wraps to a huge value and the loop exited at once, so
+/// every wait returned immediately: the crate's 2.56 ms master ping and
+/// every data bit lasted a few µs (its `hold` guard only catches
+/// overruns, never a short hold), and the probes' widths and gaps were
+/// zero too. The adapter never saw a ping. Elapsed-count form now.
 fn spin_us(us: u32) {
-    let target = cycles().wrapping_add(us * CYCLES_PER_US);
-    while cycles().wrapping_sub(target) < 0x8000_0000 {
+    let start = cycles();
+    let span = us * CYCLES_PER_US;
+    while cycles().wrapping_sub(start) < span {
         cortex_m::asm::nop();
     }
 }
@@ -209,9 +265,8 @@ impl Transport for DmWire {
     }
 
     fn delay_us(&mut self, us: u32) {
-        let target = cycles().wrapping_add(us * CYCLES_PER_US);
-        while cycles().wrapping_sub(target) < 0x8000_0000 {
-            cortex_m::asm::nop();
-        }
+        // r257: the shared elapsed-count wait (spin_us's doc — the old
+        // inverted comparison returned at once).
+        spin_us(us);
     }
 }
