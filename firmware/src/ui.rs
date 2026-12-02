@@ -2026,46 +2026,101 @@ impl Ui {
         line[n] = 0;
         text(lcd, PLOT_RIGHT - 2 - n as u16 * 6, 40, &line, 1, WHITE).await;
 
-        // The plot: cleared per capture (the panel has no framebuffer —
-        // without the clear each capture's trace draws over the last
-        // one, oscilloscope-persistence style), then grid, spectrum
-        // bars behind, the envelope trace over.
-        lcd.fill_window(PLOT_LEFT, PLOT_TOP, PLOT_RIGHT, PLOT_BOTTOM, BLACK).await;
+        // r262: the plot is composed one pixel column at a time (grid,
+        // spectrum bar, peak labels, envelope trace) and each column is
+        // written once with its final colours (Lcd::write_column). The
+        // old full-plot black clear followed by ~500 fills blanked the
+        // grid on every capture (the flicker), and every mark is now
+        // clipped to the plot rows, so a held or rescaled redraw always
+        // replaces the previous trace completely and nothing lands
+        // outside the grid.
         let width = (PLOT_RIGHT - PLOT_LEFT + 1) as u32;
         let plot = reading
             .map(|r| (r, r.plot_scale(self.ripple_scale, reference, reference_mv)));
         if let Some((reading, plot)) = plot {
-            let y = |count: u16| {
-                let count = i32::from(count).clamp(plot.min, plot.max);
-                (i32::from(PLOT_BOTTOM)
-                    - (count - plot.min)
-                        * (i32::from(PLOT_BOTTOM) - i32::from(PLOT_TOP))
-                        / (plot.max - plot.min)) as u16
-            };
-            for division in 0..=VERTICAL_DIVISIONS {
-                let division = division as u16;
-                let row =
-                    PLOT_TOP + division * (PLOT_BOTTOM - PLOT_TOP) / VERTICAL_DIVISIONS as u16;
-                lcd.fill_window(PLOT_LEFT, row, PLOT_RIGHT, row, RULE).await;
+            const ROWS: usize = (PLOT_BOTTOM - PLOT_TOP + 1) as usize;
+            const COLS: usize = (PLOT_RIGHT - PLOT_LEFT + 1) as usize;
+            /// Text composed into the plot: 5x7 glyphs at a 6 px pitch,
+            /// on a black box (letter gaps included) in plot-relative
+            /// pixels.
+            struct Label {
+                x: i32,
+                y: i32,
+                text: [u8; 24],
+                len: usize,
+                color: u16,
             }
-            for division in 0..=HORIZONTAL_DIVISIONS {
-                let division = division as u16;
-                let x =
-                    PLOT_LEFT + division * (PLOT_RIGHT - PLOT_LEFT) / HORIZONTAL_DIVISIONS as u16;
-                lcd.fill_window(x, PLOT_TOP, x, PLOT_BOTTOM, RULE).await;
-            }
-            // The spectrum behind the trace: heights relative to the
-            // strongest bin, one bar per column scaled to the plot.
-            let bars = reading.spectrum.bars.len() as u32;
-            for (column, &height) in reading.spectrum.bars.iter().enumerate() {
-                let bar = u16::from(height) * (PLOT_BOTTOM - PLOT_TOP) / u16::from(FULL_HEIGHT);
-                if bar > 0 {
-                    let x = PLOT_LEFT + (column as u32 * width / bars) as u16;
-                    lcd.fill_window(x, PLOT_BOTTOM - bar, x, PLOT_BOTTOM, SPECTRUM).await;
+            impl Label {
+                fn pixel(&self, x: i32, row: i32) -> Option<u16> {
+                    let (dx, dy) = (x - self.x, row - self.y);
+                    if dx < 0 || dy < 0 || dy >= 7 || dx >= self.len as i32 * 6 {
+                        return None;
+                    }
+                    let glyph = Lcd::glyph(self.text[(dx / 6) as usize]);
+                    let c = (dx % 6) as usize;
+                    Some(if c < 5 && glyph[c] & (1 << dy) != 0 { self.color } else { BLACK })
                 }
             }
+            /// Widen column `x`'s trace rows to cover a..b (clamped).
+            fn mark(trace: &mut [(u8, u8); COLS], x: i32, a: i32, b: i32) {
+                let Some(cell) = usize::try_from(x).ok().and_then(|x| trace.get_mut(x)) else {
+                    return;
+                };
+                let last = ROWS as i32 - 1;
+                let (a, b) = (a.min(b).clamp(0, last), a.max(b).clamp(0, last));
+                cell.0 = cell.0.min(a as u8);
+                cell.1 = cell.1.max(b as u8);
+            }
+
+            let span = i32::from(PLOT_BOTTOM - PLOT_TOP);
+            let range = (plot.max - plot.min).max(1);
+            // A count's row offset from PLOT_TOP, clamped to the plot.
+            let y = |count: u16| {
+                let count = i32::from(count).clamp(plot.min, plot.max);
+                span - (count - plot.min) * span / range
+            };
+
+            // The spectrum behind the trace: heights relative to the
+            // strongest bin, one bar per column scaled to the plot.
+            let mut bar = [0u8; COLS];
+            let bars = reading.spectrum.bars.len() as u32;
+            for (column, &height) in reading.spectrum.bars.iter().enumerate() {
+                let h = (i32::from(height) * span / i32::from(FULL_HEIGHT)).min(span) as u8;
+                let x = (column as u32 * width / bars) as usize;
+                if let Some(cell) = bar.get_mut(x) {
+                    *cell = (*cell).max(h);
+                }
+            }
+
+            // The envelope trace: one vertical span per bin, joined
+            // centre-to-centre (r227's Lcd::line per-column spans).
+            let mut trace = [(u8::MAX, 0u8); COLS];
+            let mut previous: Option<(i32, i32)> = None;
+            for (column, bin) in reading.trace.iter().enumerate() {
+                let x = (column as u32 * width / TRACE_COLUMNS as u32) as i32;
+                let (low, high) = (y(bin.min), y(bin.max));
+                mark(&mut trace, x, low, high);
+                let centre = (x, (low + high) / 2);
+                if let Some((px, py)) = previous {
+                    let (dx, dy) = (centre.0 - px, centre.1 - py);
+                    if dx == 0 {
+                        mark(&mut trace, px, py, centre.1);
+                    } else {
+                        for xx in px..centre.0 {
+                            let ya = (xx - px) * dy / dx;
+                            let yb = (xx + 1 - px) * dy / dx;
+                            mark(&mut trace, xx, py + ya, py + yb);
+                        }
+                    }
+                }
+                previous = Some(centre);
+            }
+
             // Peak frequencies at the plot's top right (tenths of a kHz
-            // below 100 kHz, whole kHz above).
+            // below 100 kHz, whole kHz above), under the trace; the peak
+            // digits at the bar feet, beside the bar, over the trace so
+            // they stay legible (kws-x1).
+            let mut under: Option<Label> = None;
             if let Some(rate) = reading
                 .timebase
                 .sampling(crate::ripple::ADC_CLOCK_HZ)
@@ -2096,45 +2151,65 @@ impl Ui {
                     n += 1;
                 }
                 if n > 0 {
-                    line[n] = 0;
-                    text(
-                        lcd,
-                        PLOT_RIGHT - 2 - n as u16 * 6,
-                        PLOT_TOP + 2,
-                        &line,
-                        1,
-                        SPECTRUM_LABEL,
-                    )
-                    .await;
+                    under = Some(Label {
+                        x: COLS as i32 - 3 - n as i32 * 6,
+                        y: 2,
+                        text: line,
+                        len: n,
+                        color: SPECTRUM_LABEL,
+                    });
                 }
             }
-            // The envelope trace: one vertical span per bin (r208: the
-            // y() mapping is inverted — the span wants top, bottom
-            // ordered), joined centre-to-centre (r227's line()).
-            let mut previous: Option<(u16, u16)> = None;
-            for (column, bin) in reading.trace.iter().enumerate() {
-                let x = PLOT_LEFT + (column as u32 * width / TRACE_COLUMNS as u32) as u16;
-                let low = y(bin.min);
-                let high = y(bin.max);
-                let (a, b) = if low <= high { (low, high) } else { (high, low) };
-                lcd.fill_window(x, a, x, b, YELLOW).await;
-                let centre = (x, (a + b) / 2);
-                if let Some((px, py)) = previous {
-                    lcd.line(px, py, centre.0, centre.1, YELLOW).await;
-                }
-                previous = Some(centre);
-            }
-            // Peak digits at the bar feet, beside rather than over the
-            // bar, over the trace so they stay legible (kws-x1).
+            let mut over: [Option<Label>; spectrum::PEAKS] = [const { None }; spectrum::PEAKS];
             for (index, position) in reading.spectrum.peaks.iter().enumerate() {
                 let Some(position) = position else { break };
-                let digit = [b'1' + index as u8, 0];
-                let x = PLOT_LEFT
-                    + ((spectrum::column(*position) as u32) * width / bars) as u16;
-                let dx = if x + 8 < PLOT_RIGHT { x + 2 } else { x - 7 };
-                text(lcd, dx, PLOT_BOTTOM - 9, &digit, 1, SPECTRUM_LABEL).await;
+                let x = (spectrum::column(*position) as u32 * width / bars) as i32;
+                let dx = if x + 8 < COLS as i32 - 1 { x + 2 } else { x - 7 };
+                let mut text = [0u8; 24];
+                text[0] = b'1' + index as u8;
+                over[index] = Some(Label {
+                    x: dx,
+                    y: span - 9,
+                    text,
+                    len: 1,
+                    color: SPECTRUM_LABEL,
+                });
+            }
+
+            // Grid rows and columns, then compose and write each column.
+            let mut grid_row = [false; ROWS];
+            for division in 0..=VERTICAL_DIVISIONS as i32 {
+                grid_row[(division * span / VERTICAL_DIVISIONS as i32) as usize] = true;
+            }
+            let mut pixels = [BLACK; ROWS];
+            for x in 0..COLS {
+                let grid_col = (0..=HORIZONTAL_DIVISIONS as usize)
+                    .any(|d| d * (COLS - 1) / HORIZONTAL_DIVISIONS as usize == x);
+                let (lo, hi) = trace[x];
+                let bar_top = span - i32::from(bar[x]);
+                for (row, pixel) in pixels.iter_mut().enumerate() {
+                    let r = row as i32;
+                    let mut color = if grid_col || grid_row[row] { RULE } else { BLACK };
+                    if bar[x] > 0 && r >= bar_top {
+                        color = SPECTRUM;
+                    }
+                    if let Some(c) = under.as_ref().and_then(|l| l.pixel(x as i32, r)) {
+                        color = c;
+                    }
+                    if lo <= hi && row >= lo as usize && row <= hi as usize {
+                        color = YELLOW;
+                    }
+                    for label in over.iter().flatten() {
+                        if let Some(c) = label.pixel(x as i32, r) {
+                            color = c;
+                        }
+                    }
+                    *pixel = color;
+                }
+                lcd.write_column(PLOT_LEFT + x as u16, PLOT_TOP, &pixels).await;
             }
         } else {
+            lcd.fill_window(PLOT_LEFT, PLOT_TOP, PLOT_RIGHT, PLOT_BOTTOM, BLACK).await;
             let label = b"NO CAPTURE";
             text(
                 lcd,

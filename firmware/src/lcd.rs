@@ -395,6 +395,38 @@ impl Lcd {
         self.cs.set_high();
     }
 
+    /// r262: write one pixel column, `colors[i]` at (x, y0 + i), in a
+    /// single window. Each pixel goes straight to its final colour (no
+    /// clear-then-draw), so a plot redrawn this way cannot flicker.
+    /// The screenshot capture sees it as one fill per same-colour run.
+    pub async fn write_column(&mut self, x: u16, y0: u16, colors: &[u16]) {
+        if colors.is_empty() {
+            return;
+        }
+        if self.capture {
+            let mut start = 0;
+            for i in 1..=colors.len() {
+                if i == colors.len() || colors[i] != colors[start] {
+                    let (a, b) = (y0 + start as u16, y0 + i as u16 - 1);
+                    self.capture_fill(x, a, x, b, colors[start]);
+                    start = i;
+                }
+            }
+        }
+        self.set_window(x, y0, x, y0 + colors.len() as u16 - 1).await;
+        self.cs.set_low();
+        self.dc.set_high();
+        let mut buf = [0u8; 256];
+        for part in colors.chunks(buf.len() / 2) {
+            for (pair, &color) in buf.chunks_mut(2).zip(part) {
+                pair[0] = (color >> 8) as u8;
+                pair[1] = color as u8;
+            }
+            let _ = self.spi.write_busy(&buf[..part.len() * 2]);
+        }
+        self.cs.set_high();
+    }
+
     /// Full-screen fill.
     pub async fn fill(&mut self, color: u16) {
         self.fill_window(0, 0, W - 1, H - 1, color).await;
@@ -421,12 +453,10 @@ impl Lcd {
         }
     }
 
-    /// Draw one character at (x, y), `scale` pixels per font pixel, fg on
-    /// bg. Returns the character width (5*scale). The glyph pixels are
-    /// composed into a line buffer (max scale 3: 15x21x2 = 630 B) and
-    /// streamed with one busy write.
-    pub async fn draw_char(&mut self, x: u16, y: u16, ch: u8, scale: u8, fg: u16, bg: u16) -> u16 {
-        self.capture_char(x, y, scale, fg, bg, ch);
+    /// r262: the 5x7 glyph for `ch` (one byte per column, bit r = row
+    /// r), shared by draw_char and the ripple plot, which composes its
+    /// labels into whole pixel columns instead of drawing text over them.
+    pub fn glyph(ch: u8) -> &'static [u8; 5] {
         // r189: Q and X appended (the QC screen title + the BK:EX hint);
         // r199: k s d i v p ~ appended (the ripple screen's kHz / us /
         // div / p-p / nominal-timebase labels); r238: b ? , _ appended
@@ -496,7 +526,16 @@ impl Lcd {
             .iter()
             .position(|&c| c == ch)
             .unwrap_or(11); // default: blank
-        let glyph = &FONT_5X7[idx];
+        &FONT_5X7[idx]
+    }
+
+    /// Draw one character at (x, y), `scale` pixels per font pixel, fg on
+    /// bg. Returns the character width (5*scale). The glyph pixels are
+    /// composed into a line buffer (max scale 3: 15x21x2 = 630 B) and
+    /// streamed with one busy write.
+    pub async fn draw_char(&mut self, x: u16, y: u16, ch: u8, scale: u8, fg: u16, bg: u16) -> u16 {
+        self.capture_char(x, y, scale, fg, bg, ch);
+        let glyph = Self::glyph(ch);
 
         let w = 5 * u16::from(scale);
         let h = 7 * u16::from(scale);
