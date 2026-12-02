@@ -2458,6 +2458,29 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 send_direct(b"[pd] avs: no session\r\n");
             }
         }
+        // r263: a FIXED PD request from the console, "P<mV>" (the PD
+        // PROFILES page's OK): only an advertised fixed voltage, re-
+        // requested in place on the live session (bench checks of a
+        // charger's fixed PDOs without the buttons).
+        b'P' if cmd.len() > 1 && cmd[1..].iter().all(u8::is_ascii_digit) => {
+            let mut mv: u32 = 0;
+            for &c in &cmd[1..] {
+                mv = (mv * 10 + u32::from(c - b'0')).min(99_999);
+            }
+            let count = pd_task::CAPS_N.load(Ordering::Relaxed).min(pd_task::CAPS_MV.len());
+            let offered = pd_task::CAPS_MV[..count]
+                .iter()
+                .any(|slot| u32::from(slot.load(Ordering::Relaxed)) == mv);
+            if !offered {
+                send_direct(b"[pd] fixed: not offered\r\n");
+            } else if pd_task::SESSION_ACTIVE.load(Ordering::Relaxed) {
+                pd_task::DESIRED_MV.store(mv as u16, Ordering::Relaxed);
+                pd_task::commit_desired();
+                send_direct(b"[pd] console fixed commit\r\n");
+            } else {
+                send_direct(b"[pd] fixed: no session\r\n");
+            }
+        }
         // r225: arm one screen advance (consumed by the main loop's
         // next tick — remote navigation for the screenshot workflow).
         b'q' => {
