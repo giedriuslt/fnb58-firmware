@@ -296,6 +296,16 @@ logic, host-tested); the board layer is `dac.rs`
   the adapter answers no D− single-wire ping at any width (1–60 ms),
   level (1.8–3.2 V) or entry path — our side is verified against the
   Samsung reference driver end to end (`afc_charger_intf.c`).
+  **r257 re-reading of that evidence:** the sweep's ≈1.1 V peaks came
+  160 µs or more after our release, far too late to be decay through
+  the charger's D− pull-down, so they look like the adapter's slave
+  ping at a 1.8 V-domain level. The receive threshold was ≈1.41 V
+  (raw 1750), so every reply was missed. It is now ≈0.75 V
+  (`afc_phy::RX_THRESHOLD_RAW` = 930). Not yet confirmed on the
+  charger. A FAIL SILENT/WIRE row now ends with the receive peak in mV
+  (`AFC FAIL SILENT 1104mV`), and an entry refused for no VBUS or a
+  busy PD session shows `FAIL NO VBUS` / `FAIL PD BUSY` instead of
+  staying at OFF.
   **Console probes**: `af` = full AFC commit (handshake path), `ad` =
   direct entry (no handshake), `ap` = ping-width sweep — each logs the
   wire envelope `[afc] wire ping= rx_lo= rx_hi= n=` (raw counts).

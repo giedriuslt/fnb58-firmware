@@ -32,6 +32,18 @@ pub enum Error {
 /// Cycles per microsecond at the 192 MHz SCLK (clocks::configure_usb).
 const CYCLES_PER_US: u32 = 192;
 
+/// r257: the D− receive threshold in raw counts — ≈0.75 V at VDDA 3.3 V.
+/// It was 1750 (≈1.41 V) on the assumption that the adapter answers at
+/// 2.6-3.3 V. It does not: an AFC slave ping is sized for the phone's
+/// 1.8 V-domain data GPIO (the master ping is 1.8 V too, r214), and the
+/// r215 ping sweep on the user's Samsung charger saw the adapter lift D−
+/// to only ≈1.1 V (raw ≈1365) — 160 µs or more after our release, far
+/// past any RC decay of the released line through the charger's D−
+/// pull-down, so an answer, not ringing. Every reply was below the old
+/// threshold, so every exchange timed out as SILENT. 0.75 V sits between
+/// the ≈0.16 V idle noise (raw ≈200) and that ≈1.1 V high.
+pub const RX_THRESHOLD_RAW: u16 = 930;
+
 /// r210: the exchange's raw-count envelope — sample count, minimum and
 /// maximum raw counts seen on the D− tap. Read (and reset) by the task
 /// right after a detection exchange: `hi` never lifting above the
@@ -177,14 +189,13 @@ impl Transport for DmWire {
     }
 
     fn sample(&mut self) -> Result<bool, Error> {
-        // One raw conversion of CH2 (PA2 = D−) on ADC3; threshold ≈ 1.4 V
-        // in counts (raw 1750 at VDDA 3.3 V) — the charger's low sits near
-        // 0, its high at 2.6-3.3 V, both far from the midpoint. The raw
-        // value feeds the exchange envelope (r210).
+        // One raw conversion of CH2 (PA2 = D−) on ADC3, compared against
+        // RX_THRESHOLD_RAW. The raw value feeds the exchange envelope
+        // (r210).
         match crate::adc::read_tap_raw(2) {
             Some(raw) => {
                 self.record(raw);
-                Ok(raw > 1750)
+                Ok(raw > RX_THRESHOLD_RAW)
             }
             None => Err(Error::Tap),
         }

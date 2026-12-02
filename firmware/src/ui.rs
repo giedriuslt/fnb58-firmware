@@ -330,6 +330,8 @@ pub struct Ui {
     afc_failure: u8,
     afc_tgt: u16,
     afc_held: u16,
+    /// r257: the last detection's D− receive peak (mV), shown on FAIL.
+    afc_peak: u16,
     /// r229: the profiles selector's state (kws-x1's editing flag and
     /// the previewed row) plus the body's identity cache.
     pub profiles_edit: bool,
@@ -630,6 +632,7 @@ impl Ui {
             afc_failure: 0xFF,
             afc_tgt: 0xFFFF,
             afc_held: 0xFFFF,
+            afc_peak: 0xFFFF,
             profiles_edit: false,
             profiles_sel: 0,
             profiles_drawn: (true, usize::MAX, 0, 0),
@@ -1062,6 +1065,7 @@ impl Ui {
         self.afc_failure = 0xFF;
         self.afc_tgt = 0xFFFF;
         self.afc_held = 0xFFFF;
+        self.afc_peak = 0xFFFF;
         self.ripple_at = 0;
         self.ripple_tag = 0xFFFF;
         self.set_drawn = -1;
@@ -1363,6 +1367,8 @@ impl Ui {
         let detail: &[u8] = match (state, failure, outcome) {
             (4, 1, _) => b"NODCP",
             (4, 2, _) => b"NOENTRY",
+            (4, 5, _) => b"NO VBUS",
+            (4, 6, _) => b"PD BUSY",
             (3, _, 1) => b"OUTPUT WAIT",
             (3, _, 2) => b"OUTPUT FOLLOWED",
             (3, _, 3) => b"OUTPUT IGNORED",
@@ -1560,11 +1566,13 @@ impl Ui {
         let failure = crate::qc_task::FAILURE.load(Ordering::Relaxed);
         let tgt = crate::qc_task::AFC_TARGET.load(Ordering::Relaxed);
         let held = crate::qc_task::AFC_SET_MV.load(Ordering::Relaxed);
+        let peak = crate::qc_task::AFC_RX_PEAK_MV.load(Ordering::Relaxed);
         if state == self.afc_state
             && outcome == self.afc_outcome
             && failure == self.afc_failure
             && tgt == self.afc_tgt
             && held == self.afc_held
+            && peak == self.afc_peak
         {
             return;
         }
@@ -1573,6 +1581,7 @@ impl Ui {
         self.afc_failure = failure;
         self.afc_tgt = tgt;
         self.afc_held = held;
+        self.afc_peak = peak;
         lcd.fill_window(0, 32, 319, 210, BLACK).await;
         for (i, &mv) in crate::qc_task::AFC_TARGETS_MV.iter().enumerate() {
             let y = 40 + i as u16 * 34;
@@ -1623,6 +1632,8 @@ impl Ui {
                     2 => b"NOENTRY",
                     3 => b"SILENT",
                     4 => b"WIRE",
+                    5 => b"NO VBUS",
+                    6 => b"PD BUSY",
                     _ => b"",
                 },
             ),
@@ -1644,6 +1655,17 @@ impl Ui {
             }
             line[n..n + part.len()].copy_from_slice(part);
             n += part.len();
+        }
+        // r257: a wire failure (SILENT/WIRE) names the highest D− level
+        // the adapter's replies reached, e.g. "AFC FAIL SILENT 1104mV"
+        // (22 bytes, inside the 26-character row) — readable away from
+        // the console.
+        if state == 4 && matches!(failure, 3 | 4) {
+            line[n] = b' ';
+            n += 1;
+            n = crate::push_dec(&mut line, n, u32::from(peak));
+            line[n..n + 2].copy_from_slice(b"mV");
+            n += 2;
         }
         line[n] = 0;
         lcd.draw_text(

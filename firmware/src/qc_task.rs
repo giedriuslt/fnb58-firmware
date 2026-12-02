@@ -48,6 +48,10 @@ pub static AFC_TARGET: AtomicU16 = AtomicU16::new(9000);
 /// LEFT/RIGHT may move the pending one while the session holds its own;
 /// the AFC screen's ACTIVE badge and the overview's badge read this.
 pub static AFC_SET_MV: AtomicU16 = AtomicU16::new(0);
+/// r257: the highest D− level (mV) the last AFC detection exchange saw
+/// in its receive windows (0 = no exchange yet). The AFC screen prints it
+/// on a FAIL row, so a failure is diagnosable without the console.
+pub static AFC_RX_PEAK_MV: AtomicU16 = AtomicU16::new(0);
 pub static COMMIT: AtomicBool = AtomicBool::new(false);
 /// TPA626 bus voltage in mV, published by the main loop's meter read.
 pub static VBUS_MV: AtomicU16 = AtomicU16::new(0);
@@ -67,7 +71,8 @@ pub static DM_MV: AtomicU16 = AtomicU16::new(0);
 pub static STATE: AtomicU8 = AtomicU8::new(0);
 /// 0 none, 1 Waiting, 2 Followed, 3 Ignored.
 pub static OUTCOME: AtomicU8 = AtomicU8::new(0);
-/// 0 none, 1 NotDcp, 2 NoEntry.
+/// 0 none, 1 NotDcp, 2 NoEntry, 3 AFC silent, 4 AFC wire damage,
+/// 5 no VBUS in the entry window, 6 a PD session owns the lines (r257).
 pub static FAILURE: AtomicU8 = AtomicU8::new(0);
 /// The continuous-mode set point in mV (the crate's own count), for the
 /// QC3 screen.
@@ -393,6 +398,10 @@ fn update(
                     &[vbus_mv, u32::from(pd_idle)],
                     &[b"mV pd_idle=", b"\r\n"],
                 );
+                // r257: and on the screen — this refusal used to leave
+                // the AFC/QC screens at OFF with no reason shown.
+                FAILURE.store(if in_window { 6 } else { 5 }, Ordering::Relaxed);
+                STATE.store(STATE_FAILED, Ordering::Relaxed);
                 return State::Off;
             }
             log(b"[qc] releasing lines\r\n");
@@ -703,6 +712,7 @@ fn update(
                 Ok(_) => {
                     // r213: receive envelope split from the ping sample.
                     let (samples, min, max, ping) = crate::afc_phy::take_envelope();
+                    publish_rx_peak(max, samples);
                     log_dec(
                         b"[afc] wire ping= rx_lo= rx_hi= n=",
                         &[u32::from(ping), u32::from(min), u32::from(max), samples],
@@ -721,6 +731,7 @@ fn update(
                 }
                 Err(error) => {
                     let (samples, min, max, ping) = crate::afc_phy::take_envelope();
+                    publish_rx_peak(max, samples);
                     log_dec(
                         b"[afc] wire ping= rx_lo= rx_hi= n=",
                         &[u32::from(ping), u32::from(min), u32::from(max), samples],
@@ -890,6 +901,17 @@ fn update(
             }
         }
     }
+}
+
+/// r257: the receive envelope's peak in mV for the AFC screen.
+fn publish_rx_peak(max_raw: u16, samples: u32) {
+    let mv = if samples == 0 {
+        0
+    } else {
+        let vdda = adc::vdda_mv().unwrap_or(3300);
+        (u32::from(max_raw) * vdda / 4095).min(u32::from(u16::MAX)) as u16
+    };
+    AFC_RX_PEAK_MV.store(mv, Ordering::Relaxed);
 }
 
 /// The AFC voltage for a mV target (AFC_TARGETS_MV). 12 V is the fnb58
