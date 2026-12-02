@@ -58,12 +58,12 @@ The PD passthrough sniffer is **not working** (see its section below).
 Physical pin table — `Side` = where the pin sits on the board (probing
 reference). Functions marked ✓ are verified on hardware; **(unverified)**
 marks a user observation or inference not yet confirmed; "unclaimed"
-pins have no known connection. Notes on the rows marked ¹–⁵ follow the
+pins have no known connection. Notes on the rows marked ¹–⁶ follow the
 table.
 
 | Pin | Name | Side | Function |
 |-----|------|------|----------|
-| 1 | VBAT | Left | battery-backup input — user probe: shorted to the supply (reported as VBUS; most likely the 3.3 V rail — **unverified**, see ¹) |
+| 1 | VBAT | Left | ✓ VBAT (DS) — user probe: tied to the supply; must be the 3.3 V rail, not VBUS (VBAT max 3.6 V), see ¹ |
 | 2 | PC13 | Left | ✓ FUSB302 INT_N (open-drain, EXINT13 falling) |
 | 3 | PC14 / LEXT_IN | Left | ✓ 32 kHz crystal (confirmed present, `lext=1`) |
 | 4 | PC15 / LEXT_OUT | Left | ✓ 32 kHz crystal |
@@ -82,8 +82,8 @@ table.
 | 17 | PA7 | Bottom | ✓ shorted to PA6 (same clamp node; ADC12_IN7 reads the same level, 2026-12-02); purpose **unverified** — likely a second ADC input for interleaved sampling, see ² |
 | 18 | PB0 | Bottom | unclaimed |
 | 19 | PB1 | Bottom | unclaimed |
-| 20 | PB2 | Bottom | ✓ RS2228 USB-mux SELECT — DUT data lines: default (undriven) = passthrough; the other position's purpose is **unknown** (possibly cable/e-marker simulation — a guess), see ³ |
-| 21 | PB10 | Bottom | unclaimed |
+| 20 | PB2 / BOOT1 | Bottom | ✓ RS2228 USB-mux SELECT — DUT data lines: undriven = passthrough; also the BOOT1 strap (DS); the other position's purpose is **unknown** (possibly cable/e-marker simulation — a guess), see ³ |
+| 21 | PB10 | Bottom | user probe: tied to VCC; purpose **unknown** (strap or pull-up?) — never drive low, see ⁶ |
 | 22 | PB11 | Bottom | ✓ LCD DC |
 | 23 | VSS_1 | Bottom | ground |
 | 24 | VDD_1 | Bottom | digital supply |
@@ -92,7 +92,7 @@ table.
 | 27 | PB14 | Right | ✓ SPI2 MISO (W25Q128 flash) |
 | 28 | PB15 | Right | ✓ SPI2 MOSI (LCD + W25Q128 shared) |
 | 29 | PA8 | Right | ✓ buzzer (2 kHz square wave) |
-| 30 | PA9 | Right | USART1_TX (default AF) — likely the Bluetooth module link on BT units, **unverified** (this unit has no BT module), see ⁴ |
+| 30 | PA9 | Right | USART1_TX (DS; also the ROM bootloader's UART) — likely the Bluetooth module link on BT units, **unverified** (this unit has no BT module), see ⁴ |
 | 31 | PA10 | Right | USART1_RX (default AF) — as pin 30 |
 | 32 | PA11 | Right | ✓ USB D− |
 | 33 | PA12 | Right | ✓ USB D+ |
@@ -112,95 +112,114 @@ table.
 | 47 | VSS_3 | Top | ground |
 | 48 | VDD_3 | Top | digital supply |
 
-Still unclaimed: PA0, PA1, PB0, PB1, PB10 (pins 10, 11, 18, 19, 21)
-and PA14 once SWJ is off. **PB5 (pin 41), load-bank FET gate
-(SMD-marked 3400), active-high** — driving PB5 high (or enabling a
-pull-up) turns the whole 4×20Ω bank ON (~1 A at 5 V, ~5 W). The CDC
-console is permanently wired to its own connector (micro-B →
-PA11/PA12) and never goes through the RS2228 mux. **Never drive
-unclaimed pins blindly, and never pull PB5 up outside deliberate
-load-bank tests** (r24/25 heated the board doing exactly that).
+Still unclaimed: PA0, PA1, PB0, PB1 (pins 10, 11, 18, 19) and PA14
+once SWJ is off. **PB5 (pin 41), load-bank FET gate (SMD-marked 3400),
+active-high** — driving PB5 high (or enabling a pull-up) turns the
+whole 4×20Ω bank ON (~1 A at 5 V, ~5 W). The CDC console is
+permanently wired to its own connector (micro-B → PA11/PA12) and never
+goes through the RS2228 mux. **Never drive unclaimed pins blindly, and
+never pull PB5 up outside deliberate load-bank tests** (r24/25 heated
+the board doing exactly that).
 
 ### Pin notes (2026-12-02 review)
 
-What was checked: the firmware and bootloader sources, the vendor
-AT32F403A_407 firmware library (`../AT32F403A_407_Firmware_Library`),
-Artery's AT32F403A product page, and the tester itself. The datasheet
-and reference manual PDFs could not be downloaded this round, so
-figures that only they would settle are marked **unverified**.
+Sources: the firmware and bootloader code, the vendor AT32F403A_407
+firmware library (`../AT32F403A_407_Firmware_Library`), the tester, and
+the **AT32F403A datasheet V2.04** (2023-10-17,
+<https://www.arterychip.com/download/DS/DS_AT32F403A_V2.04_EN.pdf>;
+"DS" below). Short-shift (interleave) timing rules live in the
+reference manual, which was not read — those stay **unverified**.
 
-1. **VBAT (pin 1)** — user probe: shorted to the supply, reported as
-   VBUS. VBAT is a 3.3 V-class input (the product page gives a 2.6–3.6 V
-   supply; the VBAT absolute maximum is in the datasheet, **unverified**),
-   so a direct short to a 5–20 V VBUS would not survive. Most likely the
-   short is to the 3.3 V regulator output (itself fed from VBUS). The
-   code-side evidence fits "tied to VDD, no backup cell": the battery-
-   domain `run-bootloader` cookie survives soft resets but not power
-   removal. **To confirm:** meter pin 1 to GND with the tester powered;
-   expect ≈3.3 V.
+1. **VBAT (pin 1)** — DS pinout: LQFP48 pin 1 is VBAT. User probe: tied
+   to the supply, reported as VBUS. DS §2 power supply: VBAT = 1.8–3.6 V,
+   fed "from VDD when the external battery or super capacitor is not
+   present"; the main-supply absolute maximum is 4.0 V (DS Table 8).
+   So it cannot be tied to a 5–20 V VBUS directly — it is almost
+   certainly the 3.3 V VDD rail (itself regulated from VBUS), the
+   datasheet's no-battery wiring. This matches the code-side evidence:
+   the battery-domain `run-bootloader` cookie survives soft resets but
+   not power removal. **To confirm:** meter pin 1 to GND with the tester
+   powered; expect ≈3.3 V.
 2. **PA7 (pin 17) = PA6, interleaved sampling** — the short is
    confirmed on the bench: console `a` read `c6=2238 c7=2242` counts
    (VREFINT 1473 → VDDA ≈ 3.34 V, both ≈ 1.82 V, the clamp node's idle).
-   Feasibility of the stock "4 MHz" claim:
-   - **Verified from the vendor library**: ADC1 has a combine mode
-     (`adc_combine_mode_select`, CTRL1.MSSEL) that includes
-     `ADC_ORDINARY_SHORTSHIFT_ONLY_MODE` (fast interleave of ADC1 and
-     ADC2 ordinary conversions). In combine mode ADC1's data register
-     carries ADC2's result in bits 31:16 (`odt_bit.adc2odt`), and the
-     vendor example moves it with ADC1's DMA1 channel 1 as 32-bit words —
-     so ADC2 having no DMA request of its own (see *Ripple scope*) is not
-     an obstacle. The shortest sample time is 1.5 cycles
-     (`ADC_SAMPLETIME_1_5`), plus 12.5 cycles of conversion = 14 ADC
-     clocks per sample. PA6/PA7 are ADC12_IN6/IN7, so ADC1 and ADC2 can
-     each own a pin of the same node — a plausible reason the stock board
-     routes it to two pins.
-   - **Rate**: one ADC = fADC / 14. The product page's "0.5 µs" conversion
-     is 14 clocks at 28 MHz, i.e. 2 MSPS per ADC and **4 MSPS
-     interleaved — consistent with the stock claim**. The 28 MHz fADC
-     maximum and short-shift mode's exact constraints (on the STM32F1
-     analogue: a 7-clock shift and a sample time under 7 clocks) are
-     **unverified** against the datasheet/RM.
+   DS pin table: PA6 = ADC12_IN6, PA7 = ADC12_IN7 (both FTa), so ADC1
+   and ADC2 can each own a pin of the same node.
+   - **Per-ADC limits (DS Table 50)**: fADC 0.6–28 MHz, sampling rate
+     fS up to **2 MHz**, total conversion = sample time + 12.5 cycles
+     (14–252 cycles; 0.5 µs at 28 MHz), CADC 10 pF. DS §2.16 lists
+     "interleaved sample and hold" among the ADC's combined modes.
+   - **Two ADCs interleaved = 4 MSPS — consistent with the stock "4 MHz"
+     claim.** The vendor library has the mode
+     (`adc_combine_mode_select(ADC_ORDINARY_SHORTSHIFT_ONLY_MODE)`,
+     ADC1 CTRL1.MSSEL); ADC1's data register carries ADC2's result in
+     bits 31:16 (`odt_bit.adc2odt`), and the vendor example moves it
+     with ADC1's DMA1 channel 1 as 32-bit words, so ADC2 having no DMA
+     request of its own (see *Ripple scope*) is not an obstacle. The
+     shift interval and the sample-time limit of short-shift mode are
+     RM material — **unverified** (on the STM32F1 analogue: a 7-clock
+     shift, sample time under 7 clocks).
    - **What this firmware's clocks allow**: ADCCLK = APB2 /
-     {2, 4, 6, 8, 12, 16} and USB = PLL / {1, 1.5, 2, 2.5, 3, 3.5, 4}
-     (vendor `CRM_ADC_DIV_*` / `CRM_USB_DIV_*`). At today's 192 MHz /
-     APB2 96 MHz, ADCDIV 4 gives 24 MHz → 1.71 MSPS per ADC, **≈3.4 MSPS
-     interleaved** (the ripple scope runs ADCDIV 8 = 12 MHz now). None of
-     the USB-compatible PLL frequencies yields an APB2 of 56 or 112 MHz,
-     so an exact 28 MHz ADC clock (the full 4 MSPS) with USB running
-     looks out of reach without running the ADC above spec — an inference
-     from the divider tables, not tested.
-   - **Analog caveat**: a 1.5-cycle window is ~60 ns; the node is a diode
-     clamp with a 100 k pull-up, so only the AC path that feeds it can
-     charge the sample capacitor that fast. Check the waveform fidelity
-     before trusting such captures.
-   - **Verdict**: feasible in principle (≈3.4 MSPS at the current clocks),
-     not implemented.
-3. **PB2 (pin 20), RS2228 USB-mux SELECT** — the firmware never drives
-   PB2 (it stays a floating input from reset), and the observed default
-   is passthrough (the stock FNB58 behavior). The other position routes
+     {2, 4, 6, 8, 12, 16}, APB2 ≤ 120 MHz (DS block diagram), USB =
+     PLL / {1, 1.5, 2, 2.5, 3, 3.5, 4} must be 48 MHz (vendor
+     `CRM_ADC_DIV_*` / `CRM_USB_DIV_*`). No USB-compatible PLL frequency
+     gives an APB2 of 56 or 112 MHz, so 28 MHz is out of reach while USB
+     runs; the best in-spec ADC clock is 24 MHz (today's 192 MHz /
+     APB2 96 MHz with ADCDIV 4) → 1.71 MSPS per ADC, **≈3.4 MSPS
+     interleaved**. The ripple scope runs ADCDIV 8 (12 MHz) now.
+   - **Analog limit (DS Tables 51/52)**: for an error under ¼ LSB at
+     fADC = 28 MHz, a 1.5-cycle sample allows RAIN ≤ 0.1 kΩ and 7.5
+     cycles ≤ 0.6 kΩ; even 239.5 cycles at 14 MHz allows only 40 kΩ.
+     The pickup node is a diode clamp with a 100 k pull-up, so only the
+     AC path feeding it can charge the 10 pF sample capacitor at these
+     speeds — measure the waveform fidelity before trusting such
+     captures.
+   - **Verdict**: feasible (≈3.4 MSPS at the current clocks, 4 MSPS only
+     with USB off or the ADC above spec), not implemented.
+3. **PB2 (pin 20), RS2228 USB-mux SELECT** — DS pin table: PB2 is also
+   **BOOT1**, sampled at reset with BOOT0 to pick the boot source, and
+   DS footnote 9 suggests pulling it down when booting from flash. BOOT0
+   DFU (the boot-code area) works on this unit, which is consistent
+   with it reading low at reset. The firmware never drives PB2 (it
+   stays a floating input), and the observed default is passthrough
+   (the stock FNB58 behavior), so **low/undriven = passthrough** is the
+   likely polarity (inferred, not measured). The other position routes
    the DUT data lines to a measurement path into the MCU — NOT a USB
    device connection; its landing pins and purpose are **unknown**
-   (cable/e-marker "dash" simulation is the user's guess). PB2 may also
-   be the part's BOOT1 strap as on STM32F1 (**unverified**); BOOT0 DFU
-   works, which is consistent with it reading low at reset. Never drive
+   (cable/e-marker "dash" simulation is the user's guess). Never drive
    PB2 blindly.
-4. **PA9/PA10 (pins 30/31)** — USART1 TX/RX by default alternate
-   function: the vendor AT-START board files use PA9 as USART1 TX
-   (`PRINT_UART`), and PA10 is its RX partner in the F1-compatible
-   pinout (not checked against the datasheet table). That they go to the
-   Bluetooth module on BT-equipped units is an inference — this unit has
-   no BT module, the pads are otherwise unused, and the protocol is
-   unknown, so this cannot be developed here.
-5. **PA14 (pin 37), SWCLK** — both the bootloader (`bootloader/src/pins.rs`)
-   and the app (`firmware/src/lcd.rs`) set IOMUX `SWJTAG_GMUX = 100`
-   (full SWJ disabled) early at boot; PA13 (SWDIO) already serves as the
-   W25Q128 CS on that basis. So PA14 is a plain GPIO after that, and
-   using it costs nothing: recovery is the mask-ROM BOOT0 DFU and the
-   CDC bootloader, never SWD. Caveats: from reset until the bootloader's
-   remap (milliseconds) the pin is SWCLK with its internal pull-down, so
-   anything attached sees it pulled low during boot; and no board
-   connection is known — do a continuity check before driving it as an
-   output.
+4. **PA9/PA10 (pins 30/31)** — DS pin table and Table 3: USART1_TX /
+   USART1_RX by default, and the **mask-ROM bootloader's USART1
+   interface** (the ROM can be flashed over these two pins as well as
+   over USB). That they go to the Bluetooth module on BT-equipped units
+   is an inference: this unit has no BT module, the pads are otherwise
+   unused, and the protocol is unknown, so this cannot be developed
+   here.
+5. **PA14 (pin 37), SWCLK** — DS pin table: main function JTCK-SWCLK
+   after reset, no default alternate function, plain PA14 once remapped.
+   Both the bootloader (`bootloader/src/pins.rs`) and the app
+   (`firmware/src/lcd.rs`) set IOMUX `SWJTAG_GMUX = 100` (full SWJ
+   disabled) early at boot; PA13 (SWDIO) already serves as the W25Q128
+   CS on that basis. So PA14 is a plain GPIO after that, and using it
+   costs nothing: recovery is the mask-ROM BOOT0 DFU and the CDC
+   bootloader, never SWD. Caveats: from reset until the bootloader's
+   remap (milliseconds) the pin is SWCLK with its internal pull-down
+   (DS: 60–100 kΩ weak pulls, 70 kΩ typical), so anything attached sees it pulled
+   low during boot; and no board connection is known — do a continuity
+   check before driving it as an output.
+6. **PB10 (pin 21)** — DS pin table: an ordinary 5 V-tolerant GPIO
+   (FT), not a supply pin; default functions USART3_TX / I2C2_SCL,
+   remaps I2S3_MCK / SPIM_IO0 / TMR2_CH3. User probe (2026-12-02): tied
+   to VCC. Nothing in this firmware or the bootloader uses it. Likely
+   explanations, none confirmed: an unused pin tied high by the board
+   designer; a hardware-variant strap the stock firmware reads (e.g. to
+   tell board revisions or BT/non-BT builds apart); or, if the "short"
+   is really a low-value resistor, the pull-up of an I2C2/USART3 line
+   that is not populated on this unit. **To tell these apart:** with the
+   tester unpowered, measure the resistance from pin 21 to pin 24
+   (VDD_1) — ~0 Ω is a hard tie, hundreds of ohms to tens of kΩ is a
+   pull-up. **Never configure PB10 as a push-pull output driving low**:
+   on a hard tie that shorts the 3.3 V rail through the pin.
 
 I2C1 bus device map (0x0E-verified r20): TPA626 power monitor @ 0x40
 (mfr 0x5549, die 0x2260), FUSB302B PD PHY @ 0x22 (INT_N = PC13),
@@ -899,7 +918,8 @@ SWD pins (PA13/PA14) are not needed and both images disable SWJ
    `adc::read_line_mv` into the report (temperature is live since r136).
 6. Ripple at the stock rate: ADC1+ADC2 short-shift interleave on
    PA6/PA7 (≈3.4 MSPS at the current clocks — see pin note 2).
-7. Pin follow-ups: meter VBAT (pin 1); find the RS2228 measure-path
+7. Pin follow-ups: meter VBAT (pin 1); resistance from PB10 (pin 21)
+   to VDD (hard tie or pull-up?); find the RS2228 measure-path
    landing pins and PB2's non-default use; a continuity check on PA14
    before reusing it. The USART1 (PA9/PA10) Bluetooth link needs a
    BT-equipped unit.
