@@ -586,10 +586,11 @@ async fn write_config(bus: &mut embassy_at32::i2c::I2c, values: [u8; 11]) -> Res
 /// case) holds SDA low and dead-ends EVERY device on I2C1, the
 /// meter at 0x40 included. The pins are re-driven as GPIO open-
 /// drain; if SDA is held low, up to 9 SCL pulses release it, then
-/// a STOP condition. The caller re-muxes the pins to their
-/// alternate function afterwards (and holds `BUS` at runtime, so
-/// no transaction can interleave). Harmless on a healthy bus: the
-/// pulses only fire when SDA is actually held.
+/// a STOP condition. The pins are re-muxed to their alternate
+/// function before returning. The caller holds `BUS` at runtime (or
+/// the transfers never yield), so no transaction can interleave.
+/// Harmless on a healthy bus: the pulses only fire when SDA is
+/// actually held.
 /// Moved here from main.rs (r250): the PD task's park arms run it
 /// themselves — the FUSB302-only wedge never trips the meter arm's
 /// read transition (the TPA keeps answering), so on charger-only
@@ -625,6 +626,15 @@ pub(crate) unsafe fn i2c_unwedge() {
     cortex_m::asm::delay(HALF);
     sda.set_high();
     cortex_m::asm::delay(HALF);
+    // Hand the pins back to I2C1 (mux open-drain). Left as GPIO, the
+    // controller is cut off from the bus and every later transfer fails;
+    // the PD-side callers never re-muxed (review 2026-12-03), so the
+    // function owns it now.
+    {
+        use embassy_at32::gpio::AlternatePin;
+        let _ = unsafe { AlternatePin::new_open_drain(Port::B, 6, Drive::Moderate) };
+        let _ = unsafe { AlternatePin::new_open_drain(Port::B, 7, Drive::Moderate) };
+    }
     // The dance frees the lines; this clears the controller's own state
     // (a pending START/STOP after a dropped START, AT32 errata 1.4.2, or
     // a stuck BUSYF), timing kept. A no-op at boot, before I2C1's clock
@@ -1296,10 +1306,10 @@ async fn session() {
                         crate::pd_log(
                             b"[pd] diag FAIL x3 - retry after unwedge\r\n",
                         );
-                        {
-                            let mut guard = BUS.lock().await;
-                            unsafe { i2c_unwedge() };
-                        }
+                        // The diagnostic's own `guard` still holds BUS here;
+                        // a second BUS.lock() deadlocked the task (review
+                        // 2026-12-03).
+                        unsafe { i2c_unwedge() };
                         first = true; // the loop top skips its own wait
                         boot_wake = false; // no second auto-wake
                         Timer::after_millis(1500).await;
@@ -1342,10 +1352,10 @@ async fn session() {
                         crate::pd_log(
                             b"[pd] diag FAIL x3 - retry after unwedge\r\n",
                         );
-                        {
-                            let mut guard = BUS.lock().await;
-                            unsafe { i2c_unwedge() };
-                        }
+                        // The diagnostic's own `guard` still holds BUS here;
+                        // a second BUS.lock() deadlocked the task (review
+                        // 2026-12-03).
+                        unsafe { i2c_unwedge() };
                         first = true; // the loop top skips its own wait
                         boot_wake = false; // no second auto-wake
                         Timer::after_millis(1500).await;

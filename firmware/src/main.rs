@@ -2144,19 +2144,8 @@ async fn main(spawner: Spawner) {
                         // SDA) — the pin dance releases it without a
                         // power cycle; the BUS mutex is held, so no
                         // transaction can interleave.
+                        // (i2c_unwedge re-muxes PB6/PB7 to I2C1 itself.)
                         unsafe { crate::pd_task::i2c_unwedge() };
-                        {
-                            // Restore the alternate-function mux (the
-                            // I2C peripheral's registers survived; only
-                            // the pin mux moved to GPIO for the dance).
-                            use embassy_at32::gpio::{AlternatePin, Drive, Port};
-                            unsafe {
-                                AlternatePin::new_open_drain(Port::B, 6, Drive::Moderate)
-                            };
-                            unsafe {
-                                AlternatePin::new_open_drain(Port::B, 7, Drive::Moderate)
-                            };
-                        }
                         sender.push(b"[meter] reads FAIL (i2c) - unwedged\r\n");
                     }
                     false
