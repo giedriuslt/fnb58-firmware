@@ -856,6 +856,59 @@ pub static SNIFFING: AtomicBool = AtomicBool::new(false);
 /// screen shows "SNIFFER STOPPED - REBOOT" instead of a live-looking log.
 pub static SNIFF_STOPPED: AtomicBool = AtomicBool::new(false);
 
+/// r266: the sniffer start failure, in full — "[pd] sniff start FAIL
+/// e=<kind> cc=<STATUS0 CC1>,<STATUS0 CC2> r=<register> v=<value> u=<0|1>".
+/// Kinds: O orientation (both quiet STATUS0 samples; the rest of the
+/// line is that pair), B baseline (r/v = the first register differing
+/// from the expected power-on set), V verify (r/v = the listening-set
+/// mismatch), I bus (r = the register, v = ff), F FIFO boundary (v =
+/// STATUS1), R wire/PHY event during start, S stopped. cc = -- when the
+/// CC samples were never taken; u=1: a write happened and the listening
+/// configuration is not verified.
+fn log_start_failure<E>(failure: &fusb302_pd::sniffer::StartFailure<E>) {
+    use fusb302_pd::config::Error as Cfg;
+    use fusb302_pd::sniffer::Error;
+    let (kind, register, value): (u8, Option<u8>, Option<u8>) = match &failure.error {
+        Error::Orientation(_) => (b'O', None, None),
+        Error::Config(Cfg::Baseline { register, value }) => (b'B', Some(*register), Some(*value)),
+        Error::Config(Cfg::Verify { register, value }) => (b'V', Some(*register), Some(*value)),
+        Error::Config(Cfg::Bus { register, .. }) => (b'I', Some(*register), Some(0xFF)),
+        Error::Boundary { status } => (b'F', None, Some(*status)),
+        Error::Drift { register, value } => (b'D', Some(*register), Some(*value)),
+        Error::Rx(_) => (b'R', None, None),
+        Error::Stopped => (b'S', None, None),
+    };
+    let mut d = [0u8; 64];
+    let mut n = 0;
+    let put = |d: &mut [u8; 64], n: &mut usize, s: &[u8]| {
+        for &b in s {
+            d[*n] = b;
+            *n += 1;
+        }
+    };
+    put(&mut d, &mut n, b"[pd] sniff start FAIL e=");
+    put(&mut d, &mut n, &[kind]);
+    put(&mut d, &mut n, b" cc=");
+    match failure.cc_status {
+        Some([cc1, cc2]) => {
+            n = crate::push_hex8(&mut d, n, u32::from(cc1));
+            put(&mut d, &mut n, b",");
+            n = crate::push_hex8(&mut d, n, u32::from(cc2));
+        }
+        None => put(&mut d, &mut n, b"--,--"),
+    }
+    if let Some(register) = register {
+        put(&mut d, &mut n, b" r=");
+        n = crate::push_hex8(&mut d, n, u32::from(register));
+    }
+    if let Some(value) = value {
+        put(&mut d, &mut n, b" v=");
+        n = crate::push_hex8(&mut d, n, u32::from(value));
+    }
+    put(&mut d, &mut n, if failure.unverified { b" u=1\r\n" } else { b" u=0\r\n" });
+    crate::pd_log(&d[..n]);
+}
+
 /// r233: the passthrough sniff loop (kws-x1's sniff()): the CC pull-downs
 /// come off in the sniffer's listening configuration within milliseconds
 /// of boot (before the charger's PD negotiation), the RX stays on and
@@ -918,8 +971,8 @@ async fn sniff() {
                                         cc = Some(sniffer.selected());
                                         Some(sniffer)
                                     }
-                                    Err(_) => {
-                                        crate::pd_log(b"[pd] sniff start FAIL\r\n");
+                                    Err(failure) => {
+                                        log_start_failure(&failure);
                                         None
                                     }
                                 }
