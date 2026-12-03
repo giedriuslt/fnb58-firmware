@@ -3284,19 +3284,22 @@ impl Ui {
         self.sniff_drawn = tag;
         lcd.fill_window(0, 32, 319, 210, BLACK).await;
         // The head: "SNIFF CC1 RP3.0A M:9" (kws-x1's SNIFF line).
+        // r268: the published head/rows are 24 bytes and a full one has
+        // no NUL — the old 24-byte copy then wrote h[24] / buf[24] (a
+        // bounds PANIC: the freeze whenever a 24-char row such as "SNK
+        // RQ1 FIX 15.00V 3.00A" arrived, i.e. a >= 10 V request). Draw
+        // straight from the 24 bytes (draw_text stops at a NUL or the end;
+        // text() would also cut the 24th character).
         let head = *crate::pd_task::SNIFF_HEAD.lock().await;
-        let mut h = [0u8; 24];
-        let hn = head.iter().position(|&b| b == 0).unwrap_or(24);
-        h[..hn].copy_from_slice(&head[..hn]);
-        h[hn] = 0;
-        text(lcd, 8, 38, &h, 2, CYAN).await;
+        lcd.draw_text(8, 38, &head, 2, CYAN, BLACK).await;
         // "PASSTHROUGH RX ONLY NO TX NO GOODCRC" (kws-x1's notices), and
         // the waiting state while no message has arrived (kws-x1's
         // "WAITING FOR PD TRAFFIC" — a source only transmits to a sink's
         // Rd, so without a device sharing the CC line there is nothing
         // to hear).
         if stopped {
-            text(lcd, 8, 62, b"SNIFFER STOPPED - REBOOT", 1, ORANGE).await;
+            // 24 characters: past text()'s 23-character cut.
+            lcd.draw_text(8, 62, b"SNIFFER STOPPED - REBOOT", 1, ORANGE, BLACK).await;
         } else {
             text(lcd, 8, 62, b"RX ONLY - NO TX NO CRC", 1, GRAY).await;
         }
@@ -3305,13 +3308,12 @@ impl Ui {
             text(lcd, 68, 122, b"TRAFFIC", 2, GRAY).await;
         }
         // The messages, oldest first, from the published rows.
-        let rows = crate::pd_task::SNIFF_ROWS.lock().await;
+        // r268: copied out first — the lock is not held across the draw
+        // (the PD task publishes while holding the I2C BUS lease, so a
+        // held lock stalled the sniffer's FIFO service for a whole draw).
+        let rows = *crate::pd_task::SNIFF_ROWS.lock().await;
         for (i, row) in rows.iter().enumerate() {
-            let mut buf = [0u8; 24];
-            let n = row.iter().position(|&b| b == 0).unwrap_or(24);
-            buf[..n].copy_from_slice(&row[..n]);
-            buf[n] = 0;
-            text(lcd, 8, 86 + i as u16 * 17, &buf, 1, WHITE).await;
+            lcd.draw_text(8, 86 + i as u16 * 17, row, 1, WHITE, BLACK).await;
         }
         self.draw_hint(lcd).await;
     }
