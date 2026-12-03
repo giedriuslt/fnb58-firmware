@@ -546,8 +546,13 @@ fn stop_requested() -> bool {
 /// clears; a real fault re-latches and the next begin still catches it.
 /// r167: also the pdmin probe's per-attempt bring-up step.
 pub(crate) async fn restore_baseline(bus: &mut embassy_at32::i2c::I2c) -> Result<(), ()> {
-    use fusb302_pd::phy::Platform as _;
-    let baseline = <crate::pd_phy::FnbPlatform as fusb302_pd::phy::Platform>::BASELINE;
+    write_config(bus, <crate::pd_phy::FnbPlatform as fusb302_pd::phy::Platform>::BASELINE).await
+}
+
+/// Write the 10 writable configuration bytes of `values` (snapshot
+/// order) and drain the latched interrupt flags. r267: shared by the
+/// baseline restore and the sniffer's Rd release.
+async fn write_config(bus: &mut embassy_at32::i2c::I2c, values: [u8; 11]) -> Result<(), ()> {
     // REGISTERS is 13 wide (the two dynamic STATUS bytes trail); the
     // BASELINE covers the first 11, and DEVICE_ID (read-only) is skipped.
     use embedded_hal_async::i2c::I2c as _;
@@ -555,7 +560,7 @@ pub(crate) async fn restore_baseline(bus: &mut embassy_at32::i2c::I2c) -> Result
         .iter()
         .skip(1)
         .take(10)
-        .zip(baseline.iter().skip(1))
+        .zip(values.iter().skip(1))
     {
         bus.write(0x22, &[*reg, *value]).await.map_err(|_| ())?;
     }
@@ -856,6 +861,100 @@ pub static SNIFFING: AtomicBool = AtomicBool::new(false);
 /// screen shows "SNIFFER STOPPED - REBOOT" instead of a live-looking log.
 pub static SNIFF_STOPPED: AtomicBool = AtomicBool::new(false);
 
+/// r267: the sniffer is waiting, Rd off: 0 = not waiting, else the reason.
+pub static SNIFF_WAITING: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// No Rp on either CC: no source attached yet.
+pub const WAIT_NO_SOURCE: u8 = 1;
+/// A source's Rp but no device Rd loading it, and no VBUS.
+pub const WAIT_NO_VBUS: u8 = 2;
+
+/// r267: the meter's sink is off — the sniffer runs or waits with Rd off
+/// (the PROFILES/CABLE "SINK OFF" notices).
+pub fn sink_off() -> bool {
+    SNIFFING.load(Ordering::Relaxed) || SNIFF_WAITING.load(Ordering::Relaxed) != 0
+}
+
+/// r267: the passive (released) configuration: the power-on baseline with
+/// SWITCHES0 = 00 — no Rd, no measure (kws-x1's PASSIVE_EXPECTED).
+const PASSIVE: [u8; 11] = {
+    let mut values = <crate::pd_phy::FnbPlatform as fusb302_pd::phy::Platform>::BASELINE;
+    values[1] = 0x00;
+    values
+};
+
+/// VBUS below this (TPA626 bus register, raw 1.25 mV LSB) = absent.
+const VBUS_PRESENT_MV: u32 = 3500;
+
+enum Attempt {
+    Started(fusb302_pd::sniffer::ActiveSniffer),
+    Wait(u8),
+    Fail,
+}
+
+/// r267: one sniffer start from the released state, under one bus lease.
+/// `waiting` is the previous attempt's wait reason: a repeat of the same
+/// wait is not logged again.
+async fn sniff_attempt(waiting: u8) -> Attempt {
+    use embedded_hal_async::i2c::I2c as _;
+    let mut guard = BUS.lock().await;
+    let Some(bus) = guard.0.as_mut() else {
+        crate::pd_log(b"[pd] no bus\r\n");
+        return Attempt::Fail;
+    };
+    if write_config(bus, PASSIVE).await.is_err() {
+        crate::pd_log(b"[pd] Rd release FAIL\r\n");
+        return Attempt::Fail;
+    }
+    let snapshot = match fusb302_pd::snapshot::snapshot(bus).await {
+        Ok(snapshot) => snapshot,
+        Err(failure) => {
+            let mut d = [0u8; 32];
+            let mut n = 0;
+            for &b in b"[pd] snapshot FAIL reg=" {
+                d[n] = b;
+                n += 1;
+            }
+            n = crate::push_hex8(&mut d, n, u32::from(failure.register));
+            d[n] = b'\r';
+            d[n + 1] = b'\n';
+            crate::pd_log(&d[..n + 2]);
+            return Attempt::Fail;
+        }
+    };
+    let mut delay = embassy_time::Delay;
+    let failure = match fusb302_pd::sniffer::Sniffer::once(PASSIVE, MEASURE)
+        .start(bus, &mut delay, snapshot)
+        .await
+    {
+        Ok(sniffer) => return Attempt::Started(sniffer),
+        Err(failure) => failure,
+    };
+    let reason = match (&failure.error, failure.cc_status) {
+        (fusb302_pd::sniffer::Error::Orientation(_), Some([cc1, cc2])) => {
+            use fusb302_pd::register::status0::BC_LVL;
+            if cc1 & BC_LVL == 0 && cc2 & BC_LVL == 0 {
+                WAIT_NO_SOURCE
+            } else {
+                let mut raw = [0u8; 2];
+                let vbus = bus
+                    .write_read(0x40, &[0x02], &mut raw)
+                    .await
+                    .ok()
+                    .map(|()| u32::from(u16::from_be_bytes(raw)) * 5 / 4);
+                match vbus {
+                    Some(mv) if mv < VBUS_PRESENT_MV => WAIT_NO_VBUS,
+                    _ => 0,
+                }
+            }
+        }
+        _ => 0,
+    };
+    if reason == 0 || reason != waiting {
+        log_start_failure(&failure);
+    }
+    if reason == 0 { Attempt::Fail } else { Attempt::Wait(reason) }
+}
+
 /// r266: the sniffer start failure, in full — "[pd] sniff start FAIL
 /// e=<kind> cc=<STATUS0 CC1>,<STATUS0 CC2> r=<register> v=<value> u=<0|1>".
 /// Kinds: O orientation (both quiet STATUS0 samples; the rest of the
@@ -927,66 +1026,44 @@ async fn sniff() {
     let mut caps_n = 0usize;
     let mut uncaptured: Option<usize> = None;
     let mut rp: Option<pd_protocol::pd_sniff::Rp> = None;
-    let mut cc: Option<u8> = None;
     loop {
         STAGE.store(2, Ordering::Relaxed);
         crate::dbg_stage(11);
         SESSION_ACTIVE.store(false, Ordering::Relaxed);
         BUSY.store(false, Ordering::Relaxed);
-        // The released snapshot: the power-on configuration restored and
-        // verified (the sniffer's start removes the CC pull-downs).
-        let started: Option<fusb302_pd::sniffer::ActiveSniffer> = {
-            let mut guard = BUS.lock().await;
-            let started_inner = match guard.0.as_mut() {
-                Some(bus) => {
-                    if restore_baseline(bus).await.is_err() {
-                        crate::pd_log(b"[pd] baseline FAIL\r\n");
-                        None
-                    } else {
-                        match fusb302_pd::snapshot::snapshot(bus).await {
-                            Err(failure) => {
-                                let mut d = [0u8; 24];
-                                let mut n = 0;
-                                for &b in b"[pd] snapshot FAIL reg=" {
-                                    d[n] = b;
-                                    n += 1;
-                                }
-                                n = crate::push_hex8(&mut d, n, u32::from(failure.register));
-                                d[n] = b'\r';
-                                d[n + 1] = b'\n';
-                                crate::pd_log(&d[..n + 2]);
-                                None
-                            }
-                            Ok(snapshot) => {
-                                let mut delay = embassy_time::Delay;
-                                match fusb302_pd::sniffer::Sniffer::once(
-                                    <crate::pd_phy::FnbPlatform
-                                        as fusb302_pd::phy::Platform>::BASELINE,
-                                    MEASURE,
-                                )
-                                .start(bus, &mut delay, snapshot)
-                                .await
-                                {
-                                    Ok(sniffer) => {
-                                        cc = Some(sniffer.selected());
-                                        Some(sniffer)
-                                    }
-                                    Err(failure) => {
-                                        log_start_failure(&failure);
-                                        None
-                                    }
-                                }
-                            }
-                        }
+        // r267: kws-x1's order — the Rd release first (SWITCHES0 = 00,
+        // verified), then the sniffer start from that released state.
+        // An orientation refusal with NO source on either CC (the meter
+        // on external power, nothing plugged yet) or with a source but
+        // no VBUS (external power, charger without a device: it never
+        // turns VBUS on for a sink it cannot see) keeps Rd OFF and
+        // retries every 100 ms with the bus released in between. Any
+        // other refusal (a source with VBUS on and no device Rd: the
+        // VBUS-powered charger-only case, which would bootloop) falls
+        // back to the sink as r264 does.
+        let mut waiting = 0u8;
+        let started = loop {
+            match sniff_attempt(waiting).await {
+                Attempt::Started(sniffer) => break Some(sniffer),
+                Attempt::Fail => break None,
+                Attempt::Wait(reason) => {
+                    if reason != waiting {
+                        crate::pd_log(if reason == WAIT_NO_SOURCE {
+                            b"[pd] sniff wait: no source, Rd off\r\n"
+                        } else {
+                            b"[pd] sniff wait: source, no device/VBUS\r\n"
+                        });
                     }
+                    waiting = reason;
+                    SNIFF_WAITING.store(reason, Ordering::Relaxed);
+                    Timer::after_millis(100).await;
                 }
-                None => {
-                    crate::pd_log(b"[pd] no bus\r\n");
-                    None
-                }
-            };
-            started_inner
+            }
         };
+        if waiting != 0 {
+            SNIFF_WAITING.store(0, Ordering::Relaxed);
+            crate::pd_log(b"[pd] sniff wait end\r\n");
+        }
         let Some(mut sniffer) = started else {
             // r264: the sniffer is once-per-boot (kws-x1's semantics), but
             // the meter must not stay without Rd: restore the power-on
@@ -1005,6 +1082,7 @@ async fn sniff() {
             crate::pd_log(b"[pd] sniff not started: sink fallback\r\n");
             return;
         };
+        let cc = Some(sniffer.selected());
         SNIFFING.store(true, Ordering::Relaxed);
         publish_sniff(&log, cc, rp).await;
         let mut next_check =

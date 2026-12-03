@@ -2946,7 +2946,8 @@ impl Ui {
         let contracted = crate::pd_task::VIEW.contract.load(Ordering::Relaxed);
         // r265: the running sniffer is part of the identity, so a page
         // drawn before the sniffer started switches to its notice.
-        let sniffing = crate::pd_task::SNIFFING.load(Ordering::Relaxed);
+        // r267: or waiting with Rd off (pd_task::sink_off).
+        let sniffing = crate::pd_task::sink_off();
         let ident = (
             self.profiles_edit,
             self.profiles_sel,
@@ -3165,8 +3166,8 @@ impl Ui {
     /// for the SOP' read. Redraws when the published state tuple moves
     /// (the inspection's breadcrumb publishes each change the data).
     pub async fn draw_cable(&mut self, lcd: &mut Lcd) {
-        use core::sync::atomic::Ordering;
-        if crate::pd_task::SNIFFING.load(Ordering::Relaxed) {
+        if crate::pd_task::sink_off() {
+            // r267: running OR waiting with Rd off.
             // r264: gated on the RUNNING sniffer, not the stored flag (a
             // saved PD PASS only applies at the next boot, and a sniffer
             // that could not start falls back to the sink).
@@ -3181,6 +3182,11 @@ impl Ui {
                 self.draw_hint(lcd).await;
             }
             return;
+        }
+        // r267: a wait that ended in the sink fallback drops the notice.
+        if self.cable_notice {
+            self.cable_notice = false;
+            self.cable_ident = None;
         }
         let data = crate::pd_task::CABLE.lock(|cell| *cell.borrow());
         let sections = crate::cable_page::sections(&data).max(1);
@@ -3239,11 +3245,24 @@ impl Ui {
             // running: a pending reboot or the sink fallback (no
             // downstream device at boot, or BACK held).
             let stored = crate::settings::passthrough();
-            let tag = if stored { 0xFFFD } else { 0xFFFE };
+            // r267: waiting for a source/device with Rd off (0xFFFB/C).
+            let waiting = crate::pd_task::SNIFF_WAITING.load(Ordering::Relaxed);
+            let tag = match waiting {
+                0 if stored => 0xFFFD,
+                0 => 0xFFFE,
+                crate::pd_task::WAIT_NO_SOURCE => 0xFFFC,
+                _ => 0xFFFB,
+            };
             if self.sniff_drawn != tag {
                 self.sniff_drawn = tag;
                 lcd.fill_window(0, 32, 319, 210, BLACK).await;
-                if stored {
+                if waiting == crate::pd_task::WAIT_NO_SOURCE {
+                    text(lcd, 60, 92, b"SNIFF WAIT SOURCE", 2, YELLOW).await;
+                    text(lcd, 76, 122, b"RD OFF - PLUG CHARGER", 1, GRAY).await;
+                } else if waiting != 0 {
+                    text(lcd, 60, 92, b"SNIFF WAIT DEVICE", 2, YELLOW).await;
+                    text(lcd, 76, 122, b"RD OFF - PLUG DEVICE", 1, GRAY).await;
+                } else if stored {
                     text(lcd, 84, 92, b"SNIFFER IDLE", 2, GRAY).await;
                     text(lcd, 76, 122, b"REBOOT: CHARGER+DEVICE", 1, GRAY).await;
                 } else {
