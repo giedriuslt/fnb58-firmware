@@ -459,7 +459,7 @@ async fn main(spawner: Spawner) {
             let mut guard = pd_task::BUS.lock().await;
             *guard = pd_task::BusCell(i2c.ok());
         }
-        // r260: the PD task spawns after settings::open (below) — here
+        // r264: the PD task spawns after settings::open (below) — here
         // the PD PASS flag was still its OFF default, so a pass=ON boot
         // always ran the sink session.
         // r189: the QC2.0 trigger task — DAC drive + ADC verify on the
@@ -515,7 +515,7 @@ async fn main(spawner: Spawner) {
     let (mut store, _stored) = settings::open(&mut flash);
     // r233/r238 FIX: the boot-chosen passthrough spawns the receive-only
     // SNIFFER instead of the sink session (the r226 settings row's own
-    // contract). r260: the dispatch moved here, after settings::open —
+    // contract). r264: the dispatch moved here, after settings::open —
     // before it PASSTHROUGH always read its OFF default. Holding BACK
     // while plugging in skips passthrough for this boot (the escape if
     // the sniffer ever leaves the VBUS-powered meter power-cycling).
@@ -1549,7 +1549,7 @@ async fn main(spawner: Spawner) {
                     }
                     ui.profiles_sel =
                         ((ui.profiles_sel as i16 + dir).rem_euclid(n as i16)) as usize;
-                    ui.profiles_drawn = (true, usize::MAX, 0, 0); // force redraw
+                    ui.profiles_drawn = (true, usize::MAX, 0, 0, false); // force redraw
                     let mv = pd_task::CAPS_MV[ui.profiles_sel].load(Ordering::Relaxed);
                     let mut d = [0u8; 24];
                     let mut n2 = 0;

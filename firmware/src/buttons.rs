@@ -108,6 +108,10 @@ pub const RIGHT: usize = 3;
 pub struct Buttons {
     stable: [bool; 4],
     deb: [u8; 4],
+    /// r265: buttons already down when this consumer started (BACK held
+    /// through boot to skip passthrough): no press and no release is
+    /// reported for them until they have been released once.
+    muted: [bool; 4],
 }
 
 impl Buttons {
@@ -124,9 +128,15 @@ impl Buttons {
         for &(_, base, num) in &BTN_PINS {
             pull_up(base, num);
         }
+        let mut muted = [false; 4];
+        for (i, slot) in muted.iter_mut().enumerate() {
+            let (_, base, num) = BTN_PINS[i];
+            *slot = read_levels(base) & (1u32 << num) == 0;
+        }
         Self {
-            stable: [false; 4],
+            stable: muted,
             deb: [0; 4],
+            muted,
         }
     }
 
@@ -140,6 +150,14 @@ impl Buttons {
                 if self.deb[i] >= BTN_DEB {
                     self.deb[i] = 0;
                     self.stable[i] = down;
+                    if self.muted[i] {
+                        // r265: the held-at-start button's own release
+                        // ends the mute; neither edge is an event.
+                        if !down {
+                            self.muted[i] = false;
+                        }
+                        continue;
+                    }
                     return Some((i, down));
                 }
             } else {
@@ -149,7 +167,7 @@ impl Buttons {
         None
     }
 
-    /// r260: the raw (undebounced) level of button `i` right now — the
+    /// r264: the raw (undebounced) level of button `i` right now — the
     /// boot-time BACK check that skips passthrough.
     pub fn held(&self, i: usize) -> bool {
         let (_, base, num) = BTN_PINS[i];

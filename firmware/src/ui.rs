@@ -455,7 +455,7 @@ pub struct Ui {
     /// the previewed row) plus the body's identity cache.
     pub profiles_edit: bool,
     pub profiles_sel: usize,
-    pub profiles_drawn: (bool, usize, usize, u16),
+    pub profiles_drawn: (bool, usize, usize, u16, bool),
     /// r233: the sniff body's identity (the message count).
     sniff_drawn: u16,
     /// r238: the cable page — the browse mode (OK-gated sections, the
@@ -760,7 +760,7 @@ impl Ui {
             afc_peak: 0xFFFF,
             profiles_edit: false,
             profiles_sel: 0,
-            profiles_drawn: (true, usize::MAX, 0, 0),
+            profiles_drawn: (true, usize::MAX, 0, 0, false),
             sniff_drawn: u16::MAX,
             cable_browse: false,
             cable_page: 0,
@@ -1280,7 +1280,7 @@ impl Ui {
         self.avs_drawn = None;
         // r229/r233: the profiles and sniff bodies too (the notice and
         // the message list re-arm on a forced repaint).
-        self.profiles_drawn = (true, usize::MAX, 0, 0);
+        self.profiles_drawn = (true, usize::MAX, 0, 0, false);
         self.sniff_drawn = u16::MAX;
         // r238: the cable page's two gates too.
         self.cable_notice = false;
@@ -2944,19 +2944,23 @@ impl Ui {
         let n = crate::pd_task::CAPS_N.load(Ordering::Relaxed);
         let contract_mv = crate::pd_task::VIEW.selected_mv.load(Ordering::Relaxed);
         let contracted = crate::pd_task::VIEW.contract.load(Ordering::Relaxed);
+        // r265: the running sniffer is part of the identity, so a page
+        // drawn before the sniffer started switches to its notice.
+        let sniffing = crate::pd_task::SNIFFING.load(Ordering::Relaxed);
         let ident = (
             self.profiles_edit,
             self.profiles_sel,
             n,
             if contracted { contract_mv } else { 0 },
+            sniffing,
         );
         if ident == self.profiles_drawn {
             return;
         }
         self.profiles_drawn = ident;
         lcd.fill_window(0, 32, 319, 210, BLACK).await;
-        if crate::pd_task::SNIFFING.load(core::sync::atomic::Ordering::Relaxed) {
-            // r260: gated on the RUNNING sniffer, not the stored flag (a
+        if sniffing {
+            // r264: gated on the RUNNING sniffer, not the stored flag (a
             // saved PD PASS only applies at the next boot, and a sniffer
             // that could not start falls back to the sink).
             // kws-x1 HIDES the sink pages in passthrough (the meter never
@@ -3162,8 +3166,8 @@ impl Ui {
     /// (the inspection's breadcrumb publishes each change the data).
     pub async fn draw_cable(&mut self, lcd: &mut Lcd) {
         use core::sync::atomic::Ordering;
-        if crate::pd_task::SNIFFING.load(core::sync::atomic::Ordering::Relaxed) {
-            // r260: gated on the RUNNING sniffer, not the stored flag (a
+        if crate::pd_task::SNIFFING.load(Ordering::Relaxed) {
+            // r264: gated on the RUNNING sniffer, not the stored flag (a
             // saved PD PASS only applies at the next boot, and a sniffer
             // that could not start falls back to the sink).
             // kws-x1 HIDES the sink pages in passthrough (the meter never
@@ -3229,7 +3233,7 @@ impl Ui {
         if !crate::pd_task::SNIFFING.load(Ordering::Relaxed) {
             // The notice is static: draw it once (the r230b flicker
             // class — an ungated redraw per tick strobes the screen).
-            // r260: gated on the running sniffer; the notice tags sit
+            // r264: gated on the running sniffer; the notice tags sit
             // above the message tags (<= 999) so a sniffer that starts
             // while this screen is up still redraws. Stored ON but not
             // running: a pending reboot or the sink fallback (no
@@ -3251,7 +3255,10 @@ impl Ui {
             return;
         }
         let m = crate::pd_task::SNIFF_MESSAGES.load(Ordering::Relaxed);
-        let tag = m.min(999);
+        // r265: a sniffer that stopped on an error keeps its log but says
+        // so (bit 15 of the tag: still below the notice tags).
+        let stopped = crate::pd_task::SNIFF_STOPPED.load(Ordering::Relaxed);
+        let tag = m.min(999) | if stopped { 0x8000 } else { 0 };
         if tag == self.sniff_drawn {
             return;
         }
@@ -3269,8 +3276,12 @@ impl Ui {
         // "WAITING FOR PD TRAFFIC" — a source only transmits to a sink's
         // Rd, so without a device sharing the CC line there is nothing
         // to hear).
-        text(lcd, 8, 62, b"RX ONLY - NO TX NO CRC", 1, GRAY).await;
-        if m == 0 {
+        if stopped {
+            text(lcd, 8, 62, b"SNIFFER STOPPED - REBOOT", 1, ORANGE).await;
+        } else {
+            text(lcd, 8, 62, b"RX ONLY - NO TX NO CRC", 1, GRAY).await;
+        }
+        if m == 0 && !stopped {
             text(lcd, 84, 92, b"WAITING FOR PD", 2, GRAY).await;
             text(lcd, 68, 122, b"TRAFFIC", 2, GRAY).await;
         }
