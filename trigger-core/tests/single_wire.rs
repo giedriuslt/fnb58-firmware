@@ -24,6 +24,8 @@ enum Reply {
     BadCrc,
     BadParity,
     WriteAck,
+    /// r270: a write acknowledgement with a damaged CRC.
+    BadWriteCrc,
 }
 
 struct Source {
@@ -46,6 +48,9 @@ struct Source {
     /// r269: registers this adapter NACKs (an FCP-only adapter's SCP
     /// identification registers).
     nack: Vec<u8>,
+    /// r270: damage the CRC of this many next replies (after decoding
+    /// and applying the command, as a real adapter would).
+    bad_crc_next: u32,
 }
 
 impl Source {
@@ -68,6 +73,7 @@ impl Source {
             reject_write: false,
             corrupt_readback: false,
             nack: vec![],
+            bad_crc_next: 0,
         }
     }
 
@@ -122,14 +128,23 @@ impl Source {
         } else {
             self.replies.pop_front().unwrap_or(Reply::Nack)
         };
+        let reply = if self.bad_crc_next > 0 {
+            self.bad_crc_next -= 1;
+            match reply {
+                Reply::WriteAck => Reply::BadWriteCrc,
+                other => other,
+            }
+        } else {
+            reply
+        };
         let mut packet = match reply {
             Reply::Ack(data) => vec![0x08, data],
             Reply::Nack => vec![0x03],
-            Reply::WriteAck => vec![0x08],
+            Reply::WriteAck | Reply::BadWriteCrc => vec![0x08],
             Reply::BadCrc | Reply::BadParity => vec![0x08, 0x98],
         };
         let checksum = checksum(&packet);
-        packet.push(if matches!(reply, Reply::BadCrc) {
+        packet.push(if matches!(reply, Reply::BadCrc | Reply::BadWriteCrc) {
             checksum ^ 1
         } else {
             checksum
@@ -528,14 +543,76 @@ fn scp_falls_back_to_fcp_on_an_fcp_only_adapter() {
 
 #[test]
 fn scp_without_ratings_falls_back_to_fcp() {
+    // No rated power: no setpoint can be checked against it.
     let mut r = scp_registers();
-    r[0x96] = 0;
+    r[0x90] = 0;
     let mut s = source(r);
     let mut now = 0;
     let mut t = Trigger::new(Kind::Scp, 9_000, SCP_DEFAULT_MA, now);
     assert_eq!(drive(&mut t, &mut s, &mut now, 80, holding), Phase::Holding);
     assert!(t.fell_back());
     assert!(t.scp_adapter().is_some());
+}
+
+/// r270: the bench adapter (2026-12-03), a Huawei 22.5 W SuperCharge
+/// charger: Type0 0xb8 (type B, SC, LVC allowed), 3.3-10 V, 5 A, 23 W,
+/// FCP 5.2/9/12 V at 24 W - and VStep/IStep read as 0 (not reported).
+/// SCP must still run, on the fallback steps, not fall back to FCP.
+fn bench_scp_registers() -> [u8; 256] {
+    let mut r = fcp_registers();
+    r[0x22] = 48; // 24 W
+    r[0x7e] = 0xb8;
+    r[0x92] = 0x80 | 33; // 33 x 10^2 mV
+    r[0x93] = 0xc0 | 10; // 10 x 10^3 mV
+    r[0x94] = 0;
+    r[0x95] = 0xc0 | 5; // 5 x 10^3 mA
+    r[0x96] = 0;
+    r[0x97] = 0;
+    r[0x90] = 0x80 | 23; // 23 x 10 dW
+    r[0xa0] = 0x80;
+    r[0xa1] = 2;
+    r
+}
+
+#[test]
+fn scp_without_reported_steps_uses_the_fallback_grid() {
+    let mut s = source(bench_scp_registers());
+    let mut now = 0;
+    let mut t = Trigger::new(Kind::Scp, 9_000, SCP_DEFAULT_MA, now);
+    assert_eq!(drive(&mut t, &mut s, &mut now, 80, holding), Phase::Holding);
+    assert!(!t.fell_back());
+    assert!(t.scp_steps_defaulted());
+    assert_eq!(t.setpoint(), Some((9_000, Some(2_000))));
+    assert_eq!(&regs(&s)[0xb8..=0xb9], &9_000u16.to_be_bytes());
+    assert_eq!(&regs(&s)[0xba..=0xbb], &2_000u16.to_be_bytes());
+    let adapter = t.scp_adapter().unwrap();
+    assert_eq!(scp_range(adapter), Some((3_300, 10_000, 100)));
+    // 10 V at 2 A fits 23 W; 12 V clamps to the 10 V maximum.
+    now += 100;
+    assert_eq!(t.retarget(12_000), Ok(10_000));
+    assert_eq!(drive(&mut t, &mut s, &mut now, 80, holding), Phase::Holding);
+    assert_eq!(&regs(&s)[0xb8..=0xb9], &10_000u16.to_be_bytes());
+}
+
+/// r270: an FCP adapter holding the undervoltage flag (bit 3) on every
+/// status read (the bench adapter at 9 V, output followed) keeps its
+/// session; overvoltage still ends it.
+#[test]
+fn fcp_undervoltage_flag_is_not_fatal() {
+    let mut s = source(fcp_registers());
+    let mut now = 0;
+    let mut t = Trigger::new(Kind::Fcp, 9_000, 0, now);
+    assert_eq!(drive(&mut t, &mut s, &mut now, 40, holding), Phase::Holding);
+    s.registers.as_mut().unwrap()[0x28] = 0x08;
+    for _ in 0..60 {
+        t.poll(&mut s, now);
+        now += 50;
+    }
+    assert_eq!(t.phase(), Phase::Holding);
+    assert_eq!(t.fcp_status(), 0x08);
+    s.registers.as_mut().unwrap()[0x28] = 0x0c;
+    let phase = drive(&mut t, &mut s, &mut now, 40, |p| matches!(p, Phase::Failed(_)));
+    assert_eq!(phase, Phase::Failed(Failure::Protection));
 }
 
 #[test]
@@ -595,4 +672,40 @@ fn crc_reference_check_value() {
     let mut with = frame.to_vec();
     with.push(crc);
     assert_eq!(checksum(&with), 0, "a frame plus its CRC leaves no remainder");
+}
+
+/// r270: the follow verdict's window, with the bench readings.
+#[test]
+fn output_reached_tolerates_drop_but_not_the_old_voltage() {
+    use trigger_core::single_wire::output_reached;
+    assert!(output_reached(9_000, 8_912));
+    assert!(output_reached(10_000, 9_906));
+    assert!(output_reached(5_500, 5_468));
+    assert!(output_reached(12_000, 12_083));
+    assert!(!output_reached(9_000, 5_128));
+    assert!(!output_reached(5_500, 9_906));
+    assert!(!output_reached(12_000, 9_103));
+}
+
+/// r270: a damaged write reply is retried (the write is absolute and read
+/// back), instead of ending the session - bench: ~1 in 100 SCP write
+/// replies failed framing.
+#[test]
+fn a_damaged_write_reply_is_retried() {
+    let mut s = source(scp_registers());
+    let mut now = 0;
+    let mut t = Trigger::new(Kind::Scp, 9_000, SCP_DEFAULT_MA, now);
+    assert_eq!(drive(&mut t, &mut s, &mut now, 80, holding), Phase::Holding);
+    assert_eq!(t.retarget(6_000), Ok(6_000));
+    // The set's three checks (reads), then its first write.
+    for _ in 0..3 {
+        t.poll(&mut s, now);
+        now += 50;
+    }
+    let start = s.commands.len();
+    s.bad_crc_next = 1;
+    assert_eq!(drive(&mut t, &mut s, &mut now, 80, holding), Phase::Holding);
+    assert_eq!(&regs(&s)[0xb8..=0xb9], &6_000u16.to_be_bytes());
+    let w = writes(&s, start);
+    assert_eq!(w[0], w[1], "the damaged write was sent again");
 }

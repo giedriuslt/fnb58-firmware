@@ -17,7 +17,14 @@ const MAX_POWER_STEP_MW: u32 = 500;
 /// and overtemperature flags in bits 3..0, each set by a fault since the
 /// last read, which clears them (draft standard, Table B.10).
 const STATUS: u8 = 0x28;
-const FAULTS: u8 = 0x0f;
+/// fnb58 r270: the faults that end a session - overvoltage, overcurrent
+/// and overtemperature (bits 2..0). Undervoltage (bit 3) is reported by
+/// [`Session::status`] but not fatal: on the bench a Huawei FCP adapter
+/// held bit 3 set on every read while its 9 V output had followed (VBUS
+/// 9 V, no load), so it does not signal a lost output there; the caller
+/// verifies VBUS itself.
+const FAULTS: u8 = 0x07;
+pub const STATUS_UNDERVOLTAGE: u8 = 0x08;
 /// `FCP_PROTOCOL_OUTPUT_CONTROL`: written after the voltage to apply it.
 const OUTPUT_CONTROL: u8 = 0x2b;
 const ENABLE: u8 = 1;
@@ -174,6 +181,14 @@ pub struct Session {
     next: Option<Step>,
     /// The queued procedure writes `output` after its status check.
     writing: bool,
+    /// fnb58 r270: the last ADAPTER_STATUS byte read (0 before any).
+    status: u8,
+    /// fnb58 r270: the next status check only clears the flags. An
+    /// output change can latch a fault flag while VBUS ramps (bench: a
+    /// Huawei adapter's first status read after 5 -> 9 V reported a fault
+    /// while the output had followed); the flags are clear-on-read, so the
+    /// read after a write clears that transient, and later reads judge.
+    clear_next: bool,
 }
 
 impl Session {
@@ -186,6 +201,8 @@ impl Session {
             output,
             next: None,
             writing: false,
+            status: 0,
+            clear_next: false,
         };
         session.queue_set(output)?;
         session.next = Some(Step::ClearStatus);
@@ -200,6 +217,12 @@ impl Session {
     /// Transactions are still queued.
     pub fn busy(&self) -> bool {
         self.next.is_some()
+    }
+
+    /// fnb58 r270: the last ADAPTER_STATUS byte read (fault flags in
+    /// bits 3..0), for diagnostics.
+    pub fn status(&self) -> u8 {
+        self.status
     }
 
     pub fn request(&self, mv: u16) -> Result<Output, RequestError> {
@@ -247,17 +270,19 @@ impl Session {
         let code = self.output.code();
         self.next = match step {
             Step::ClearStatus => {
-                read(phy, STATUS)?;
+                self.status = read(phy, STATUS)?;
                 Some(Step::Write)
             }
             Step::CheckStatus => {
-                if read(phy, STATUS)? & FAULTS != 0 {
+                self.status = read(phy, STATUS)?;
+                let clearing = core::mem::take(&mut self.clear_next);
+                if !clearing && self.status & FAULTS != 0 {
                     return Err(ControlError::Protection);
                 }
                 self.writing.then_some(Step::Write)
             }
-            // Writes are never retried: a missing reply may hide an
-            // applied write.
+            // fnb58 r270: the wire layer retries a damaged write reply
+            // (absolute values, read back below; see `wire::write`).
             Step::Write => {
                 wire::write(phy, VOLTAGE, &[code]).map_err(ControlError::Wire)?;
                 Some(Step::Verify)
@@ -271,6 +296,7 @@ impl Session {
             Step::Enable => {
                 wire::write(phy, OUTPUT_CONTROL, &[ENABLE]).map_err(ControlError::Wire)?;
                 self.writing = false;
+                self.clear_next = true;
                 None
             }
         };

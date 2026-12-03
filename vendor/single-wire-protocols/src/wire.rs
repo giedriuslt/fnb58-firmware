@@ -81,17 +81,28 @@ pub(super) fn retried<T: Transport, R>(
     attempt(phy)
 }
 
-/// Control writes are never retried: a missing reply may hide an applied
-/// write. The caller must release the session on any ambiguous outcome.
 /// Two-byte values use one packet, avoiding partially updated setpoints.
+///
+/// fnb58 r270: damaged or unanswered writes ARE retried, like reads
+/// (upstream never retried them: a missing reply may hide an applied
+/// write). Every write the sessions issue stores an absolute value
+/// (voltage, current, bounds, control and watchdog bytes without the
+/// reset bit), so repeating an applied write changes nothing, and each is
+/// read back afterwards. Bench, 2026-12-03: a Huawei SCP adapter's write
+/// replies failed framing about once per hundred transactions, which
+/// without a retry ended the session (and dropped the output to 5 V). A
+/// NACK is an answer and is still not retried.
 pub(super) fn write<T: Transport>(
     phy: &mut T,
     register: u8,
     value: &[u8],
 ) -> Result<(), Error<T::Error>> {
     match value {
-        [byte] => attempt(phy, &[WRITE, register, *byte], false).map(|_| ()),
-        [high, low] => attempt(phy, &[MULTI_WRITE, register, 2, *high, *low], false).map(|_| ()),
+        [byte] => retried(phy, |phy| attempt(phy, &[WRITE, register, *byte], false)).map(|_| ()),
+        [high, low] => retried(phy, |phy| {
+            attempt(phy, &[MULTI_WRITE, register, 2, *high, *low], false)
+        })
+        .map(|_| ()),
         // All callers are internal and use one- or two-byte control registers.
         _ => Err(Error::Framing),
     }

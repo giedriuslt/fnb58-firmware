@@ -298,8 +298,9 @@ impl Session {
         }
     }
 
-    /// Queue a write and a readback per byte. Writes are never retried:
-    /// a missing reply may hide an applied write.
+    /// Queue a write and a readback per byte. fnb58 r270: the wire layer
+    /// retries a damaged write reply; every value here is absolute, so a
+    /// repeat is harmless, and the readback checks the result.
     fn write(&mut self, register: u8, bytes: &[u8]) {
         let mut buffer = [0; 2];
         buffer[..bytes.len()].copy_from_slice(bytes);

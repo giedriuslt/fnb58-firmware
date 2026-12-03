@@ -372,14 +372,14 @@ trigger-core` checks the RDO bits, the refusals, and that the fixed /
 PPS requests and the Sink PDP are unchanged. **No AVS charger has been
 on the bench: the on-device AVS request is untested.**
 
-## Huawei FCP / SCP trigger (r269) — UNTESTED on hardware
+## Huawei FCP / SCP trigger (r269, bench-fixed r270)
 
 Two more TRIGGER rows, HUAWEI FCP and HUAWEI SCP, run on the AFC PHY
 (`afc_phy::DmWire`: the same D− DAC/ADC transport and DWT µs clock) and
 the vendored `single-wire-protocols` crate's SCP/FCP wire layer (160 µs
 UI, 16-UI pings, ¼-UI syncs, MSB-first bytes with odd parity, CRC-8
-poly 0x39, ACK 0x08 / NACK 0x03, three attempts per read, writes never
-retried). The trigger on top — protocol choice, SCP → FCP fallback,
+poly 0x39, ACK 0x08 / NACK 0x03, three attempts per read; r270: a
+write whose reply is damaged or missing is retried too, a NACK is not). The trigger on top — protocol choice, SCP → FCP fallback,
 setpoint choice, the keepalive and the stop — is
 `trigger-core/src/single_wire.rs`, host-tested at the wire level in
 `trigger-core/tests/single_wire.rs` (`cargo test -p trigger-core`).
@@ -416,10 +416,27 @@ setpoint choice, the keepalive and the stop — is
   FAIL with `SILENT` (no answer; plus the D− receive peak), `WIRE`,
   `NOT FCP`, `NO SCP/FCP`, `NOT OFFERED`, `PROTECT`, `READBACK`,
   `NO SETPOINT`, and the shared `NODCP`/`NOENTRY`/`NO VBUS`/`PD BUSY`.
-- **Not done / unverified**: SCP authentication (some adapters only
-  allow more than 10 V after it), current-limit editing (a fixed 2 A
-  request), and the D− data level (1.8 V, AFC's) and D+ level against a
-  real Huawei charger.
+- **Bench (r270, Huawei 22.5 W SuperCharge adapter)**: idle D+/D−
+  2.71 V, VBUS 5.13 V. FCP lists 5.2/9/12 V, 24 W: 9 V → 9.10 V (30 s
+  hold), 12 V → 12.08 V. SCP Type0 0xb8, 3.3–10 V, 5 A, 23 W, no steps
+  reported: 9 V → 8.91 V, 7 V, 4.5 V and 5.5 V (5.47 V) follow, 10 V →
+  9.91 V (90 s holds), a 12 V request clamps to 10 V. Stop returns to
+  5.13 V. The default D+ 0.6 V works; `Fd` (2.8 V) fell back to FCP
+  and then failed, so it stays an opt-in.
+- **r270 fixes from the bench**: FCP undervoltage (status bit 3) is
+  not fatal (the adapter holds it set at a followed 9 V) and the first
+  status read after an output change only clears the flags; each
+  transaction runs with interrupts masked (bit timing); an SCP adapter
+  that reports no voltage/current step gets 100 mV / 50 mA; the
+  FOLLOWED verdict waits up to 2 s and accepts max(5 %, 300 mV)
+  (`output_reached`); write retries (above). The FAIL line logs the wire
+  error, transaction count, FCP status, ping width, D− receive levels
+  and the longest tick gap; the stop line logs that gap too (bench: max
+  73 ms against the 2 s SCP watchdog). One early 60 s SCP 10 V hold
+  ended `WIRE FRAMING` after 214 transactions; two later 90 s holds
+  ran clean.
+- **Not done**: SCP authentication (some adapters only allow more than
+  10 V after it) and current-limit editing (a fixed 2 A request).
 
 ## QC2.0/QC3.0/AFC trigger (r189–r215, screens r230/r252)
 

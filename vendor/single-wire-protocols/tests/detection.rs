@@ -538,6 +538,11 @@ fn fcp_detects_listed_voltages_and_applies_only_checked_writes() {
     assert_eq!(source.registers.as_ref().unwrap()[0x2c], 52);
     assert_eq!(source.level, None);
     source.registers.as_mut().unwrap()[0x28] = 0x04; // Overvoltage.
+    // fnb58 r270: the first status read after a write only clears the
+    // clear-on-read flags (a ramp can latch one); the next one judges.
+    session.refresh();
+    assert_eq!(session.poll(&mut source), Ok(()));
+    assert_eq!(session.status(), 0x04);
     session.refresh();
     assert_eq!(session.poll(&mut source), Err(ControlError::Protection));
 

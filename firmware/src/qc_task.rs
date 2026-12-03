@@ -114,6 +114,11 @@ pub static SCP_MAX_MA: AtomicU16 = AtomicU16::new(0);
 /// FCP/SCP exchange instead of Huawei sc8545's BC1.2 0.6 V. Off by
 /// default; for an adapter that stays SILENT at 0.6 V.
 pub static SW_DP_SCP: AtomicBool = AtomicBool::new(false);
+/// r270: the SCP detection line was logged for this run.
+static SW_SCP_LOGGED: AtomicBool = AtomicBool::new(false);
+/// r270: this run's previous tick (ms, 0 = none) and longest tick gap.
+static SW_LAST_TICK: AtomicU32 = AtomicU32::new(0);
+pub static SW_MAX_GAP: AtomicU32 = AtomicU32::new(0);
 /// The FCP rows (5 V = the stop/restore).
 pub const FCP_TARGETS_MV: [u16; 3] = [5000, 9000, 12000];
 /// The SCP screen's target range and step before an adapter's ratings
@@ -487,7 +492,9 @@ enum State {
         trigger: sw::Trigger,
         /// The setpoint the follow verdict is judging (0 = none yet).
         judged_mv: u16,
-        follow: Option<Follow>,
+        /// r270: when that setpoint's writes completed (the verdict's
+        /// clock; `trigger_core::single_wire::output_reached` judges).
+        follow: Option<u64>,
         decided: bool,
         /// A commit for another trigger stopped this one: go to Off
         /// (re-commit to enter) instead of the 5 V settle.
@@ -1170,8 +1177,21 @@ fn update(
                 }
             }
             let mut phy = DmWire::new();
-            let phase = trigger.poll(&mut phy, now);
-            let (samples, _min, max, _ping) = crate::afc_phy::take_envelope();
+            // r270: the longest gap between two ticks of this run (ms) -
+            // a gap near SCP's 2 s watchdog would let the adapter reset.
+            let last_tick = SW_LAST_TICK.swap(now as u32, Ordering::Relaxed);
+            if last_tick != 0 {
+                SW_MAX_GAP.fetch_max((now as u32).wrapping_sub(last_tick), Ordering::Relaxed);
+            }
+            // r270: one transaction (with its read retries) with interrupts
+            // masked. Bench, 2026-12-03: an interrupt landing inside a
+            // ¼-UI sync stretched it past the wire layer's 10% guard
+            // (`err=TIMING`), and writes are never retried, so a session
+            // died on its voltage write. A transaction is ~10-15 ms (up
+            // to ~70 ms with three read attempts); USB and the DMA'd ADC
+            // ride it out, the executor's timers catch up.
+            let phase = cortex_m::interrupt::free(|_| trigger.poll(&mut phy, now));
+            let (samples, min, max, ping) = crate::afc_phy::take_envelope();
             if matches!(phase, SwPhase::Detecting | SwPhase::Failed(_)) && samples > 0 {
                 publish_rx_peak(max, samples);
             }
@@ -1179,9 +1199,37 @@ fn update(
             match phase {
                 SwPhase::Failed(failure) => {
                     let code = sw_failure_code(failure);
-                    log_tagged(tag, b" fail ");
-                    log(sw_failure_name(code));
-                    log(b"\r\n");
+                    // r270: one line - the failure, the wire error behind it,
+                    // the transactions that had completed and the last
+                    // exchange's D- envelope (raw counts).
+                    let mut d = [0u8; 128];
+                    let mut n = 0;
+                    let mut put = |d: &mut [u8; 128], n: &mut usize, b: &[u8]| {
+                        let m = b.len().min(128 - *n);
+                        d[*n..*n + m].copy_from_slice(&b[..m]);
+                        *n += m;
+                    };
+                    put(&mut d, &mut n, tag);
+                    put(&mut d, &mut n, b" fail ");
+                    put(&mut d, &mut n, sw_failure_name(code));
+                    put(&mut d, &mut n, b" err=");
+                    put(&mut d, &mut n, trigger.last_error().unwrap_or("-").as_bytes());
+                    put(&mut d, &mut n, b" ok=");
+                    n = crate::push_dec(&mut d, n, trigger.transactions());
+                    put(&mut d, &mut n, b" gap=");
+                    n = crate::push_dec(&mut d, n, SW_MAX_GAP.load(Ordering::Relaxed));
+                    put(&mut d, &mut n, b" st=");
+                    n = crate::push_dec(&mut d, n, u32::from(trigger.fcp_status()));
+                    put(&mut d, &mut n, b" ping=");
+                    n = crate::push_dec(&mut d, n, u32::from(ping));
+                    put(&mut d, &mut n, b" rx_lo=");
+                    n = crate::push_dec(&mut d, n, u32::from(min));
+                    put(&mut d, &mut n, b" rx_hi=");
+                    n = crate::push_dec(&mut d, n, u32::from(max));
+                    put(&mut d, &mut n, b" n=");
+                    n = crate::push_dec(&mut d, n, samples);
+                    put(&mut d, &mut n, b"\r\n");
+                    log(&d[..n]);
                     FAILURE.store(code, Ordering::Relaxed);
                     STATE.store(STATE_FAILED, Ordering::Relaxed);
                     SW_SET_MV.store(0, Ordering::Relaxed);
@@ -1195,7 +1243,17 @@ fn update(
                         release_lines_logged();
                         return State::Off;
                     }
-                    log_tagged(tag, b" stopped, settling\r\n");
+                    // r270: with the longest tick gap of the run (ms), to
+                    // see how close keep-alives came to the 2 s watchdog.
+                    let mut d = [0u8; 64];
+                    let mut n = tag.len().min(16);
+                    d[..n].copy_from_slice(&tag[..n]);
+                    let infix: &[u8] = b" stopped, settling gap=";
+                    d[n..n + infix.len()].copy_from_slice(infix);
+                    n += infix.len();
+                    n = crate::push_dec(&mut d, n, SW_MAX_GAP.load(Ordering::Relaxed));
+                    d[n..n + 4].copy_from_slice(b"ms\r\n");
+                    log(&d[..n + 4]);
                     return State::Stopping(now);
                 }
                 SwPhase::Detecting => {
@@ -1210,27 +1268,36 @@ fn update(
                 if let Some((mv, ma)) = trigger.setpoint() {
                     if mv != judged_mv {
                         judged_mv = mv;
+                        let prefix: &[u8] = match (trigger.in_use(), trigger.fell_back()) {
+                            (SwKind::Scp, _) => b"[scp] set mV=",
+                            (SwKind::Fcp, true) => b"[scp->fcp] set mV=",
+                            (SwKind::Fcp, false) => b"[fcp] set mV=",
+                        };
                         log_dec(
-                            if trigger.in_use() == SwKind::Scp {
-                                b"[scp] set mV="
-                            } else {
-                                b"[fcp] set mV="
-                            },
+                            prefix,
                             &[u32::from(mv), u32::from(ma.unwrap_or(0))],
                             &[b" mA=", b"\r\n"],
                         );
                         OUTCOME.store(1, Ordering::Relaxed);
-                        follow = Some(Follow::start(
-                            now,
-                            u16::try_from(vbus_mv).unwrap_or(u16::MAX),
-                            mv,
-                        ));
+                        follow = Some(now);
                         decided = false;
                     }
                 }
             }
-            if let (Some(f), false) = (follow, decided) {
-                match f.poll(now, u16::try_from(vbus_mv).unwrap_or(u16::MAX)) {
+            // r270: the verdict is the measured VBUS near the setpoint, not
+            // QC's halfway crossing from the output at the final write:
+            // bench, an SCP adapter had already ramped to 8.91 V by then,
+            // so the halfway mark (8.96 V) was never crossed and every
+            // working request read IGNORED.
+            if let (Some(since), false, Some((mv, _))) = (follow, decided, trigger.setpoint()) {
+                let verdict = if sw::output_reached(mv, u16::try_from(vbus_mv).unwrap_or(u16::MAX)) {
+                    Outcome::Followed
+                } else if now.saturating_sub(since) > sw::OUTPUT_SETTLE_MS {
+                    Outcome::Ignored
+                } else {
+                    Outcome::Waiting
+                };
+                match verdict {
                     Outcome::Waiting => {}
                     Outcome::Followed => {
                         log_tagged(tag, b" follow: output followed\r\n");
@@ -1301,12 +1368,65 @@ fn sw_clear_published() {
     SW_SET_MA.store(0, Ordering::Relaxed);
     SW_FELL_BACK.store(false, Ordering::Relaxed);
     SW_WRITTEN.store(false, Ordering::Relaxed);
+    SW_SCP_LOGGED.store(false, Ordering::Relaxed);
+    SW_LAST_TICK.store(0, Ordering::Relaxed);
+    SW_MAX_GAP.store(0, Ordering::Relaxed);
     OUTCOME.store(0, Ordering::Relaxed);
     FAILURE.store(0, Ordering::Relaxed);
 }
 
 /// r269: publish what the run knows for the FCP/SCP screens.
 fn sw_publish(trigger: &sw::Trigger) {
+    // r270: one console line per detection fact, the first time it shows.
+    if trigger.fell_back() && !SW_FELL_BACK.load(Ordering::Relaxed) {
+        let mut d = [0u8; 64];
+        let mut n = 0;
+        for &b in b"[scp] no SCP (" {
+            d[n] = b;
+            n += 1;
+        }
+        let why: &[u8] = if trigger.scp_adapter().is_some() {
+            b"no ratings"
+        } else {
+            trigger.last_error().unwrap_or("?").as_bytes()
+        };
+        d[n..n + why.len()].copy_from_slice(why);
+        n += why.len();
+        for &b in b") - trying FCP\r\n" {
+            d[n] = b;
+            n += 1;
+        }
+        log(&d[..n]);
+    }
+    if let (Some(adapter), 0) = (trigger.fcp_adapter(), FCP_LEVELS[0].load(Ordering::Relaxed)) {
+        let l = adapter.levels();
+        log_dec(
+            b"[fcp] listed mV=",
+            &[
+                u32::from(l[0]),
+                u32::from(l.get(1).copied().unwrap_or(0)),
+                u32::from(l.get(2).copied().unwrap_or(0)),
+                adapter.max_power_mw.unwrap_or(0),
+            ],
+            &[b" ", b" ", b" max mW=", b"\r\n"],
+        );
+    }
+    if let (Some(adapter), false) = (trigger.scp_adapter(), SW_SCP_LOGGED.swap(trigger.scp_adapter().is_some(), Ordering::Relaxed)) {
+        let c = adapter.capabilities;
+        log_dec(
+            b"[scp] type0=",
+            &[
+                u32::from(adapter.type0.unwrap_or(0)),
+                u32::from(adapter.type1.unwrap_or(0)),
+                u32::from(c.map_or(0, |c| c.min_mv)),
+                u32::from(c.map_or(0, |c| c.max_mv)),
+                u32::from(c.map_or(0, |c| c.max_ma)),
+                u32::from(c.and_then(|c| c.vstep_mv).unwrap_or(0)),
+                u32::from(c.and_then(|c| c.max_power_dw).unwrap_or(0)),
+            ],
+            &[b" type1=", b" mV=", b"-", b" mA=", if trigger.scp_steps_defaulted() { b" step(default)=" } else { b" step=" }, b" dW=", b"\r\n"],
+        );
+    }
     if let Some(adapter) = trigger.fcp_adapter() {
         for (i, slot) in FCP_LEVELS.iter().enumerate() {
             slot.store(adapter.levels().get(i).copied().unwrap_or(0), Ordering::Relaxed);

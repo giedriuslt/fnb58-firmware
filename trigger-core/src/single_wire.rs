@@ -40,9 +40,29 @@ pub const SCP_MAX_MA: u16 = 5_000;
 /// The current limit an SCP request asks for unless the adapter offers
 /// less (a limit, not a load: the tester draws nothing itself).
 pub const SCP_DEFAULT_MA: u16 = 2_000;
+/// r270: the steps assumed when an SCP adapter reports none. Bench,
+/// 2026-12-03: a Huawei 22.5 W SuperCharge adapter (Type0 0xb8, 3.3-10 V,
+/// 5 A, 23 W) answers VStep (0x96) with 0 = "not reported" (Table B.19).
+/// Its setpoint registers are plain mV / mA (0xb8/0xba, two bytes), so a
+/// coarse grid that every usual step (10/20/50/100) divides is safe:
+/// 100 mV from the reported minimum, 50 mA from the minimum current.
+pub const SCP_FALLBACK_VSTEP_MV: u16 = 100;
+pub const SCP_FALLBACK_ISTEP_MA: u16 = 50;
 /// An FCP request matches a listed level within this many mV: adapters
 /// list e.g. 5.2 V for the 5 V row (draft Table B.11).
 pub const FCP_MATCH_MV: u16 = 600;
+/// r270: how long a written setpoint may take to show on VBUS before the
+/// verdict is IGNORED (kws-x1's OUTPUT_SETTLE_MS).
+pub const OUTPUT_SETTLE_MS: u64 = 2_000;
+
+/// r270: VBUS shows the setpoint: within 5% or 300 mV, whichever is
+/// wider (cable and shunt drop under load; bench: SCP 9 V read 8.91 V,
+/// 10 V read 9.91 V, 5.5 V read 5.47 V).
+pub fn output_reached(setpoint_mv: u16, vbus_mv: u16) -> bool {
+    let tolerance = (u32::from(setpoint_mv) * 5 / 100).max(300);
+    u32::from(setpoint_mv.abs_diff(vbus_mv)) <= tolerance
+}
+
 /// SCP low-voltage (LVC) adapters take one-byte setpoints up to 5.5 V.
 const LVC_MAX_MV: u16 = 5_500;
 
@@ -86,6 +106,22 @@ pub enum Phase {
     Failed(Failure),
 }
 
+/// The wire error's name, for the console (r270 bench diagnostics).
+pub fn error_name<E>(error: &Error<E>) -> &'static str {
+    match error {
+        Error::Transport(_) => "TRANSPORT",
+        Error::Timing => "TIMING",
+        Error::Timeout => "TIMEOUT",
+        Error::Framing => "FRAMING",
+        Error::Parity => "PARITY",
+        Error::Crc => "CRC",
+        Error::Nack => "NACK",
+        Error::Ack => "ACK",
+        Error::NotScp => "NOTSCP",
+        Error::NotFcp => "NOTFCP",
+    }
+}
+
 fn wire<E>(error: Error<E>) -> Failure {
     match error {
         Error::NotFcp => Failure::NotFcp,
@@ -121,6 +157,17 @@ pub fn fcp_fallback_level(levels: &[u16], target_mv: u16) -> Option<u16> {
         .filter(|mv| *mv <= target_mv.saturating_add(FCP_MATCH_MV))
         .max()
         .or_else(|| levels.first().copied())
+}
+
+/// `adapter` with [`SCP_FALLBACK_VSTEP_MV`] / [`SCP_FALLBACK_ISTEP_MA`]
+/// filled in where its ratings report no step (r270). Other missing
+/// ratings stay missing.
+pub fn scp_with_default_steps(mut adapter: scp::Adapter) -> scp::Adapter {
+    if let Some(cap) = adapter.capabilities.as_mut() {
+        cap.vstep_mv = cap.vstep_mv.filter(|s| *s > 0).or(Some(SCP_FALLBACK_VSTEP_MV));
+        cap.istep_ma = cap.istep_ma.filter(|s| *s > 0).or(Some(SCP_FALLBACK_ISTEP_MA));
+    }
+    adapter
 }
 
 /// The SCP voltage range the tester can request from `adapter`:
@@ -224,6 +271,16 @@ pub struct Trigger {
     last_ms: u64,
     /// The current setpoint's writes have all completed.
     written: bool,
+    /// r270: the last wire error's name (detection or session), for the
+    /// console line of a failure.
+    last_error: Option<&'static str>,
+    /// r270: wire transactions completed (successful polls).
+    transactions: u32,
+    /// r270: the FCP session's last ADAPTER_STATUS byte.
+    fcp_status: u8,
+    /// r270: the SCP adapter reported no voltage or current step and the
+    /// fallback steps are in use.
+    scp_steps_defaulted: bool,
 }
 
 impl Trigger {
@@ -243,6 +300,10 @@ impl Trigger {
             scp: None,
             last_ms: now_ms,
             written: false,
+            last_error: None,
+            transactions: 0,
+            fcp_status: 0,
+            scp_steps_defaulted: false,
         }
     }
 
@@ -257,6 +318,28 @@ impl Trigger {
         } else {
             self.requested
         }
+    }
+
+    /// r270: the last wire error seen (its name), if any.
+    pub fn last_error(&self) -> Option<&'static str> {
+        self.last_error
+    }
+
+    /// r270: the FCP session's last ADAPTER_STATUS byte (fault flags in
+    /// bits 3..0: UVP, OVP, OCP, OTP).
+    pub fn fcp_status(&self) -> u8 {
+        self.fcp_status
+    }
+
+    /// r270: the SCP steps are [`SCP_FALLBACK_VSTEP_MV`] /
+    /// [`SCP_FALLBACK_ISTEP_MA`] because the adapter reported none.
+    pub fn scp_steps_defaulted(&self) -> bool {
+        self.scp_steps_defaulted
+    }
+
+    /// r270: transactions that completed so far.
+    pub fn transactions(&self) -> u32 {
+        self.transactions
     }
 
     pub fn fell_back(&self) -> bool {
@@ -310,9 +393,15 @@ impl Trigger {
         match state {
             State::DetectScp(mut detection) => {
                 self.last_ms = now_ms;
-                match detection.poll(phy) {
+                let result = detection.poll(phy);
+                self.note(&result);
+                match result {
                     Ok(None) => State::DetectScp(detection),
                     Ok(Some(adapter)) => {
+                        self.scp_steps_defaulted = adapter.capabilities.is_some_and(|c| {
+                            c.vstep_mv.is_none_or(|s| s == 0) || c.istep_ma.is_none_or(|s| s == 0)
+                        });
+                        let adapter = scp_with_default_steps(adapter);
                         self.scp = Some(adapter);
                         match scp_output(adapter, self.target_mv, self.preferred_ma)
                             .map(|output| scp::control::Session::start(adapter, output))
@@ -333,7 +422,9 @@ impl Trigger {
             }
             State::DetectFcp(mut detection) => {
                 self.last_ms = now_ms;
-                match detection.poll(phy) {
+                let result = detection.poll(phy);
+                self.note(&result);
+                match result {
                     Ok(None) => State::DetectFcp(detection),
                     Ok(Some(adapter)) => {
                         self.fcp = Some(adapter);
@@ -372,10 +463,16 @@ impl Trigger {
                 self.last_ms = now_ms;
                 match session.poll(phy) {
                     Ok(()) => {
+                        self.transactions += 1;
                         self.written |= !session.busy();
                         State::Scp(session)
                     }
-                    Err(error) => State::Failed(control(error)),
+                    Err(error) => {
+                        if let ControlError::Wire(e) = &error {
+                            self.last_error = Some(error_name(e));
+                        }
+                        State::Failed(control(error))
+                    }
                 }
             }
             State::Fcp(mut session) => {
@@ -386,12 +483,20 @@ impl Trigger {
                     return State::Fcp(session);
                 }
                 self.last_ms = now_ms;
-                match session.poll(phy) {
+                let result = session.poll(phy);
+                self.fcp_status = session.status();
+                match result {
                     Ok(()) => {
+                        self.transactions += 1;
                         self.written |= !session.busy();
                         State::Fcp(session)
                     }
-                    Err(error) => State::Failed(control(error)),
+                    Err(error) => {
+                        if let ControlError::Wire(e) = &error {
+                            self.last_error = Some(error_name(e));
+                        }
+                        State::Failed(control(error))
+                    }
                 }
             }
             // A failed stop transaction ends the stop: the caller releases
@@ -405,6 +510,13 @@ impl Trigger {
                 _ => State::Stopped,
             },
             done @ (State::Stopped | State::Failed(_)) => done,
+        }
+    }
+
+    fn note<R, E>(&mut self, result: &Result<R, Error<E>>) {
+        match result {
+            Ok(_) => self.transactions += 1,
+            Err(e) => self.last_error = Some(error_name(e)),
         }
     }
 
