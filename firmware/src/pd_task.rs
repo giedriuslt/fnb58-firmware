@@ -836,8 +836,22 @@ fn uncaptured_request(uncaptured: &mut Option<usize>, rdo: u32) -> pd_protocol::
 /// assumes the sink is off in that mode).
 #[embassy_executor::task]
 pub async fn sniff_task() {
-    sniff().await;
+    // r260: a sniffer that cannot start (no downstream device, a baseline
+    // or orientation refusal, a bus error) puts the meter's Rd back and
+    // runs the normal sink session instead. The FNB58 is VBUS-powered: a
+    // charger that loses its sink cuts VBUS, and with the flag stored ON
+    // every reboot would release Rd again (the bootloop that hid the SET
+    // screen). Only a running sniffer keeps the sink off.
+    if sniff().await {
+        return;
+    }
+    session().await;
 }
+
+/// r260: true only while the receive-only sniffer is actually listening
+/// (the stored PD PASS flag only says what the next boot will try). The
+/// UI's "SINK OFF" notices and the SNIFF screen gate on THIS.
+pub static SNIFFING: AtomicBool = AtomicBool::new(false);
 
 /// r233: the passthrough sniff loop (kws-x1's sniff()): the CC pull-downs
 /// come off in the sniffer's listening configuration within milliseconds
@@ -845,7 +859,11 @@ pub async fn sniff_task() {
 /// auto-CRC stays off — the meter never sends, never acknowledges, never
 /// resets. Every heard frame lands in the Log for the SNIFF screen. Any
 /// error stops it for good (parked; the screen keeps the last state).
-async fn sniff() {
+///
+/// r260: returns false when the sniffer never started — the baseline is
+/// restored (Rd back on both CCs) and the caller falls back to the sink
+/// session. It never returns once the sniffer is listening.
+async fn sniff() -> bool {
     const SNIFF_FULL_POLL: embassy_time::Duration = embassy_time::Duration::from_millis(10);
     crate::pd_log(b"[pd] passthrough: listen only\r\n");
     let mut log = pd_protocol::pd_sniff::Log::new();
@@ -914,12 +932,24 @@ async fn sniff() {
             started_inner
         };
         let Some(mut sniffer) = started else {
-            // The sniffer is once-per-boot (kws-x1's semantics): park.
-            crate::pd_log(b"[pd] sniff parked\r\n");
-            loop {
-                Timer::after_secs(3600).await;
+            // r260: the sniffer is once-per-boot (kws-x1's semantics), but
+            // the meter must not stay without Rd: restore the power-on
+            // configuration (SWITCHES0 PDWN1|PDWN2) at once and hand the
+            // port to the sink session.
+            {
+                let mut guard = BUS.lock().await;
+                let restored = match guard.0.as_mut() {
+                    Some(bus) => restore_baseline(bus).await.is_ok(),
+                    None => false,
+                };
+                if !restored {
+                    crate::pd_log(b"[pd] sniff Rd restore FAIL\r\n");
+                }
             }
+            crate::pd_log(b"[pd] sniff not started: sink fallback\r\n");
+            return false;
         };
+        SNIFFING.store(true, Ordering::Relaxed);
         publish_sniff(&log, cc, rp).await;
         let mut next_check =
             embassy_time::Instant::now() + embassy_time::Duration::from_secs(1);
@@ -975,7 +1005,7 @@ async fn sniff() {
                                 *slot = raw;
                             }
                         }
-                        let entry = pd_protocol::pd_sniff::Entry::classify(
+                        let mut entry = pd_protocol::pd_sniff::Entry::classify(
                             frame.header(),
                             frame.data(),
                             &caps[..caps_n],
@@ -987,7 +1017,9 @@ async fn sniff() {
                                 }
                                 supply => supply,
                             };
-                            let _ = supply;
+                            // r260: keep the PPS heuristic's answer (it
+                            // was computed and then dropped).
+                            entry.supply = Some(supply);
                         }
                         log.push(entry);
                         changed = true;
@@ -997,7 +1029,10 @@ async fn sniff() {
                 Err(_) => {
                     crate::pd_log(b"[pd] sniff stop\r\n");
                     // Parked for good: any error ends the sniffer without
-                    // cleanup writes (kws-x1's semantics).
+                    // cleanup writes (kws-x1's semantics). r260: release
+                    // the I2C lease first — parking while holding it froze
+                    // the main loop on its next meter/accel read.
+                    drop(guard);
                     loop {
                         Timer::after_secs(3600).await;
                     }
@@ -1012,6 +1047,12 @@ async fn sniff() {
 
 #[embassy_executor::task]
 pub async fn run() {
+    session().await;
+}
+
+/// The sink session (the r171 boot session and its retry loop); r260:
+/// split out of run() so the passthrough task can fall back to it.
+async fn session() {
     // r171: the boot session starts IMMEDIATELY and unconditionally, and
     // it now COMPLETES a contract: with the r170 I2C fix the Request is on
     // the wire ~10 ms after the caps' GoodCRC, inside every charger's

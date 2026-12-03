@@ -149,6 +149,13 @@ impl Buttons {
         None
     }
 
+    /// r260: the raw (undebounced) level of button `i` right now — the
+    /// boot-time BACK check that skips passthrough.
+    pub fn held(&self, i: usize) -> bool {
+        let (_, base, num) = BTN_PINS[i];
+        read_levels(base) & (1u32 << num) == 0
+    }
+
     /// Button name bytes ("LEFT", "OK", ...).
     pub fn name(i: usize) -> &'static [u8] {
         BTN_PINS[i].0

@@ -459,16 +459,9 @@ async fn main(spawner: Spawner) {
             let mut guard = pd_task::BUS.lock().await;
             *guard = pd_task::BusCell(i2c.ok());
         }
-        // r233/r238 FIX: the boot-chosen passthrough spawns the receive-
-        // only SNIFFER instead of the sink session (the r226 settings
-        // row's own contract). The dispatch was lost in the r233 rebuild
-        // — sniff() was dead code and a pass=ON boot still negotiated;
-        // caught while wiring the r238 cable page.
-        if settings::passthrough() {
-            spawner.spawn(pd_task::sniff_task().expect("one pd sniffer task"));
-        } else {
-            spawner.spawn(pd_task::run().expect("one pd task"));
-        }
+        // r260: the PD task spawns after settings::open (below) — here
+        // the PD PASS flag was still its OFF default, so a pass=ON boot
+        // always ran the sink session.
         // r189: the QC2.0 trigger task — DAC drive + ADC verify on the
         // traced data-line front end (board.rs).
         spawner.spawn(qc_task::run().expect("one qc task"));
@@ -520,6 +513,25 @@ async fn main(spawner: Spawner) {
     // r218: the settings store — loads the stored dim timeout (or the
     // 1-minute default) from the external flash's first 20 sectors.
     let (mut store, _stored) = settings::open(&mut flash);
+    // r233/r238 FIX: the boot-chosen passthrough spawns the receive-only
+    // SNIFFER instead of the sink session (the r226 settings row's own
+    // contract). r260: the dispatch moved here, after settings::open —
+    // before it PASSTHROUGH always read its OFF default. Holding BACK
+    // while plugging in skips passthrough for this boot (the escape if
+    // the sniffer ever leaves the VBUS-powered meter power-cycling).
+    {
+        let btns = buttons::Buttons::new();
+        Timer::after_millis(2).await; // internal pull-up settle
+        let skip = btns.held(buttons::BACK);
+        if settings::passthrough() && !skip {
+            spawner.spawn(pd_task::sniff_task().expect("one pd sniffer task"));
+        } else {
+            if settings::passthrough() {
+                say(b"[pd] BACK held: passthrough skipped\r\n");
+            }
+            spawner.spawn(pd_task::run().expect("one pd task"));
+        }
+    }
     // r226: the energy journal — prepare the pair, recover the newest
     // checkpoint read-only, and start the tracker from it (kws-x1
     // main.rs:1052). The journal keeps only cursor state; the flash is

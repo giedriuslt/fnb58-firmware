@@ -2955,7 +2955,10 @@ impl Ui {
         }
         self.profiles_drawn = ident;
         lcd.fill_window(0, 32, 319, 210, BLACK).await;
-        if crate::settings::passthrough() {
+        if crate::pd_task::SNIFFING.load(core::sync::atomic::Ordering::Relaxed) {
+            // r260: gated on the RUNNING sniffer, not the stored flag (a
+            // saved PD PASS only applies at the next boot, and a sniffer
+            // that could not start falls back to the sink).
             // kws-x1 HIDES the sink pages in passthrough (the meter never
             // negotiates); fnb58's flat screen list shows the notice.
             text(lcd, 76, 100, b"PASSTHROUGH: SINK OFF", 2, GRAY).await;
@@ -3159,7 +3162,10 @@ impl Ui {
     /// (the inspection's breadcrumb publishes each change the data).
     pub async fn draw_cable(&mut self, lcd: &mut Lcd) {
         use core::sync::atomic::Ordering;
-        if crate::settings::passthrough() {
+        if crate::pd_task::SNIFFING.load(core::sync::atomic::Ordering::Relaxed) {
+            // r260: gated on the RUNNING sniffer, not the stored flag (a
+            // saved PD PASS only applies at the next boot, and a sniffer
+            // that could not start falls back to the sink).
             // kws-x1 HIDES the sink pages in passthrough (the meter never
             // negotiates; the r233 profiles notice).
             if !self.cable_notice {
@@ -3220,14 +3226,26 @@ impl Ui {
     /// Redraws on the published message count.
     pub async fn draw_sniff(&mut self, lcd: &mut Lcd) {
         use core::sync::atomic::Ordering;
-        if !crate::settings::passthrough() {
+        if !crate::pd_task::SNIFFING.load(Ordering::Relaxed) {
             // The notice is static: draw it once (the r230b flicker
             // class — an ungated redraw per tick strobes the screen).
-            if self.sniff_drawn != 0 {
-                self.sniff_drawn = 0;
+            // r260: gated on the running sniffer; the notice tags sit
+            // above the message tags (<= 999) so a sniffer that starts
+            // while this screen is up still redraws. Stored ON but not
+            // running: a pending reboot or the sink fallback (no
+            // downstream device at boot, or BACK held).
+            let stored = crate::settings::passthrough();
+            let tag = if stored { 0xFFFD } else { 0xFFFE };
+            if self.sniff_drawn != tag {
+                self.sniff_drawn = tag;
                 lcd.fill_window(0, 32, 319, 210, BLACK).await;
-                text(lcd, 84, 92, b"PASSTHROUGH OFF", 2, GRAY).await;
-                text(lcd, 76, 122, b"SET: PD PASS ON", 1, GRAY).await;
+                if stored {
+                    text(lcd, 84, 92, b"SNIFFER IDLE", 2, GRAY).await;
+                    text(lcd, 76, 122, b"REBOOT: CHARGER+DEVICE", 1, GRAY).await;
+                } else {
+                    text(lcd, 84, 92, b"PASSTHROUGH OFF", 2, GRAY).await;
+                    text(lcd, 76, 122, b"SET: PD PASS ON", 1, GRAY).await;
+                }
                 self.draw_hint(lcd).await;
             }
             return;
