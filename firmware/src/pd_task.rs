@@ -625,6 +625,11 @@ pub(crate) unsafe fn i2c_unwedge() {
     cortex_m::asm::delay(HALF);
     sda.set_high();
     cortex_m::asm::delay(HALF);
+    // The dance frees the lines; this clears the controller's own state
+    // (a pending START/STOP after a dropped START, AT32 errata 1.4.2, or
+    // a stuck BUSYF), timing kept. A no-op at boot, before I2C1's clock
+    // is on. The caller holds BUS (or runs before the bus exists).
+    unsafe { embassy_at32::i2c::reset_i2c1() };
     #[cfg(feature = "i2c-trace")]
     embassy_at32::i2c::trace::mark(1, found, embassy_at32::i2c::trace::pins());
 }
