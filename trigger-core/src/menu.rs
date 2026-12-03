@@ -18,16 +18,23 @@ pub enum Protocol {
     Qc3,
     /// Samsung Adaptive Fast Charging.
     Afc,
+    /// r269: Huawei Fast Charge Protocol (listed fixed voltages).
+    Fcp,
+    /// r269: Huawei SuperCharge Protocol (programmable voltage; falls
+    /// back to FCP on an FCP-only adapter).
+    Scp,
 }
 
 impl Protocol {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::PdFixed,
         Self::Pps,
         Self::Avs,
         Self::Qc2,
         Self::Qc3,
         Self::Afc,
+        Self::Fcp,
+        Self::Scp,
     ];
 
     /// The row label. The tester's font has digits, space, `.`, `-`, `:`,
@@ -40,6 +47,8 @@ impl Protocol {
             Self::Qc2 => b"QC 2.0",
             Self::Qc3 => b"QC 3.0",
             Self::Afc => b"AFC",
+            Self::Fcp => b"HUAWEI FCP",
+            Self::Scp => b"HUAWEI SCP",
         }
     }
 
@@ -118,12 +127,15 @@ pub fn status(protocol: Protocol, facts: &Facts) -> Status {
 
 /// Which protocol holds the output: a live D+/D- session supersedes the
 /// PD contract (the overview badge's rule). `dpdm_mode` is the QC task's
-/// MODE when its session is live (0 QC2, 1 QC3, 2 AFC); `pd_kind` the
+/// MODE when its session is live (0 QC2, 1 QC3, 2 AFC, 3 FCP, 4 SCP -
+/// r269; an SCP request that fell back to FCP reports 3); `pd_kind` the
 /// established PD contract's supply (0 fixed, 1 PPS, 2 AVS).
 pub fn active(dpdm_mode: Option<u8>, pd_kind: Option<u8>) -> Option<Protocol> {
     match dpdm_mode {
         Some(1) => return Some(Protocol::Qc3),
         Some(2) => return Some(Protocol::Afc),
+        Some(3) => return Some(Protocol::Fcp),
+        Some(4) => return Some(Protocol::Scp),
         Some(_) => return Some(Protocol::Qc2),
         None => {}
     }
@@ -140,8 +152,9 @@ mod tests {
 
     #[test]
     fn rows_wrap_both_ways() {
-        assert_eq!(Protocol::PdFixed.step(-1), Protocol::Afc);
-        assert_eq!(Protocol::Afc.step(1), Protocol::PdFixed);
+        assert_eq!(Protocol::PdFixed.step(-1), Protocol::Scp);
+        assert_eq!(Protocol::Scp.step(1), Protocol::PdFixed);
+        assert_eq!(Protocol::Afc.step(1), Protocol::Fcp);
         assert_eq!(Protocol::Pps.step(1), Protocol::Avs);
         for p in Protocol::ALL {
             assert_eq!(p.step(1).step(-1), p);
@@ -174,6 +187,8 @@ mod tests {
         assert_eq!(status(Protocol::Pps, &facts), Status::Offered);
         assert_eq!(status(Protocol::Avs, &facts), Status::NotOffered);
         assert_eq!(status(Protocol::Qc2, &facts), Status::Unknown);
+        assert_eq!(status(Protocol::Fcp, &facts), Status::Unknown);
+        assert_eq!(status(Protocol::Scp, &facts), Status::Unknown);
         let none = Facts::default();
         assert_eq!(status(Protocol::Avs, &none), Status::Unknown);
     }
@@ -187,5 +202,7 @@ mod tests {
         assert_eq!(active(Some(0), Some(2)), Some(Protocol::Qc2));
         assert_eq!(active(Some(1), None), Some(Protocol::Qc3));
         assert_eq!(active(Some(2), Some(0)), Some(Protocol::Afc));
+        assert_eq!(active(Some(3), Some(0)), Some(Protocol::Fcp));
+        assert_eq!(active(Some(4), None), Some(Protocol::Scp));
     }
 }

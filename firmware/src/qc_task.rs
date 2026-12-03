@@ -27,6 +27,7 @@ use qc_protocol::detect::{Follow, Outcome};
 use qc_protocol::qc2::{Failure, Handshake, Level, Progress, Session, Voltage, REQUEST_SETTLE_MS};
 use qc_protocol::qc3::Continuous;
 use single_wire_protocols::afc::{self, Voltage as AfcVoltage};
+use trigger_core::single_wire::{self as sw, Failure as SwFailure, Kind as SwKind, Phase as SwPhase};
 
 use crate::adc;
 use crate::afc_phy::DmWire;
@@ -72,11 +73,52 @@ pub static STATE: AtomicU8 = AtomicU8::new(0);
 /// 0 none, 1 Waiting, 2 Followed, 3 Ignored.
 pub static OUTCOME: AtomicU8 = AtomicU8::new(0);
 /// 0 none, 1 NotDcp, 2 NoEntry, 3 AFC silent, 4 AFC wire damage,
-/// 5 no VBUS in the entry window, 6 a PD session owns the lines (r257).
+/// 5 no VBUS in the entry window, 6 a PD session owns the lines (r257),
+/// 7 AFC refused; r269 FCP/SCP: 8 not FCP, 9 neither SCP nor FCP, 10 the
+/// FCP level is not offered, 11 protection/watchdog, 12 readback, 13 no
+/// valid setpoint.
 pub static FAILURE: AtomicU8 = AtomicU8::new(0);
 /// The continuous-mode set point in mV (the crate's own count), for the
 /// QC3 screen.
 pub static SET_MV: AtomicU16 = AtomicU16::new(0);
+
+// --- r269: Huawei FCP / SCP (trigger_core::single_wire on the AFC PHY) ---
+
+/// The FCP screen's pending request in mV: one of FCP_TARGETS_MV (5 V is
+/// the stop/restore). Matched to the adapter's listed levels within
+/// trigger_core::single_wire::FCP_MATCH_MV (a 5.2 V level serves 5 V).
+pub static FCP_TARGET: AtomicU16 = AtomicU16::new(9000);
+/// The SCP screen's pending setpoint in mV (100 mV steps on the screen;
+/// the adapter's own step snaps it). 5000 is the stop/restore.
+pub static SCP_TARGET: AtomicU16 = AtomicU16::new(9000);
+/// The setpoint a live FCP/SCP session has requested (0 = none) and, for
+/// SCP, its current limit (0 for FCP).
+pub static SW_SET_MV: AtomicU16 = AtomicU16::new(0);
+pub static SW_SET_MA: AtomicU16 = AtomicU16::new(0);
+/// The live SCP request fell back to FCP (an FCP-only adapter, or SCP
+/// without usable ratings).
+pub static SW_FELL_BACK: AtomicBool = AtomicBool::new(false);
+/// The setpoint's writes are done (keepalive phase) vs. still queued.
+pub static SW_WRITTEN: AtomicBool = AtomicBool::new(false);
+/// The last FCP detection: listed levels (mV, 0 = none) and rated power.
+pub static FCP_LEVELS: [AtomicU16; 3] = [AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0)];
+pub static FCP_POWER_MW: AtomicU32 = AtomicU32::new(0);
+/// The last SCP detection's usable range (0 = unknown): min/max mV, the
+/// voltage step and the rated maximum current.
+pub static SCP_MIN_MV: AtomicU16 = AtomicU16::new(0);
+pub static SCP_MAX_MV: AtomicU16 = AtomicU16::new(0);
+pub static SCP_STEP_MV: AtomicU16 = AtomicU16::new(0);
+pub static SCP_MAX_MA: AtomicU16 = AtomicU16::new(0);
+/// r269 bench experiment (console `Fd` toggles): hold D+ at the draft
+/// standard's VDP_SRC_SCP (2.8 V, kws-x1's SCP/FCP level) during the
+/// FCP/SCP exchange instead of Huawei sc8545's BC1.2 0.6 V. Off by
+/// default; for an adapter that stays SILENT at 0.6 V.
+pub static SW_DP_SCP: AtomicBool = AtomicBool::new(false);
+/// The FCP rows (5 V = the stop/restore).
+pub const FCP_TARGETS_MV: [u16; 3] = [5000, 9000, 12000];
+/// The SCP screen's target range and step before an adapter's ratings
+/// are known (trigger_core's envelope).
+pub const SCP_UI_STEP_MV: u16 = 100;
 
 const STATE_OFF: u8 = 0;
 const STATE_RELEASING: u8 = 1;
@@ -87,6 +129,10 @@ const STATE_STEPPING: u8 = 5;
 /// r198: AFC states — the wire detection exchange, then the session.
 const STATE_AFC_DETECT: u8 = 6;
 const STATE_AFC: u8 = 7;
+/// r269: FCP/SCP states - the entry settle and register detection, then
+/// a session (setting or holding, with keepalive refreshes).
+const STATE_SW_DETECT: u8 = 8;
+const STATE_SW: u8 = 9;
 
 /// The selectable QC2 targets in cycle order (5 V = the stop/restore).
 pub const TARGETS_MV: [u16; 4] = [5000, 9000, 12000, 20000];
@@ -174,6 +220,55 @@ pub fn commit_afc_direct() {
     commit_afc();
 }
 
+/// r269: the FCP screen's row cycle (AFC's shape).
+pub fn cycle_fcp_target(dir: i16) -> u16 {
+    let current = FCP_TARGET.load(Ordering::Relaxed);
+    let index = FCP_TARGETS_MV
+        .iter()
+        .position(|&mv| mv == current)
+        .unwrap_or(1);
+    let next = (index as i16 + dir).rem_euclid(FCP_TARGETS_MV.len() as i16) as usize;
+    let next = FCP_TARGETS_MV[next];
+    FCP_TARGET.store(next, Ordering::Relaxed);
+    next
+}
+
+/// r269: the SCP screen's target, one SCP_UI_STEP_MV step in `dir`,
+/// clamped to the detected range (or the tester's envelope before one).
+pub fn cycle_scp_target(dir: i16) -> u16 {
+    let (lo, hi) = scp_ui_range();
+    let next = (i32::from(SCP_TARGET.load(Ordering::Relaxed))
+        + i32::from(SCP_UI_STEP_MV) * i32::from(dir))
+    .clamp(i32::from(lo), i32::from(hi)) as u16;
+    SCP_TARGET.store(next, Ordering::Relaxed);
+    next
+}
+
+/// r269: the SCP screen's selectable range: the detected adapter's range
+/// when known, else trigger_core's envelope.
+pub fn scp_ui_range() -> (u16, u16) {
+    let lo = SCP_MIN_MV.load(Ordering::Relaxed);
+    let hi = SCP_MAX_MV.load(Ordering::Relaxed);
+    if lo != 0 && hi >= lo {
+        // 5000 (the stop) stays reachable below a higher adapter floor.
+        (lo.min(5000), hi)
+    } else {
+        (sw::SCP_MIN_MV, sw::SCP_MAX_MV)
+    }
+}
+
+/// r269: the FCP screen's OK.
+pub fn commit_fcp() {
+    MODE.store(MODE_FCP, Ordering::Relaxed);
+    COMMIT.store(true, Ordering::Relaxed);
+}
+
+/// r269: the SCP screen's OK.
+pub fn commit_scp() {
+    MODE.store(MODE_SCP, Ordering::Relaxed);
+    COMMIT.store(true, Ordering::Relaxed);
+}
+
 fn log(line: &[u8]) {
     crate::pd_log(line);
 }
@@ -224,6 +319,9 @@ fn log_dec(prefix: &[u8], values: &[u32], infixes: &[&[u8]]) {
 const MODE_FIXED: u8 = 0;
 const MODE_CONTINUOUS: u8 = 1;
 const MODE_AFC: u8 = 2;
+/// r269: Huawei FCP / SCP.
+pub const MODE_FCP: u8 = 3;
+pub const MODE_SCP: u8 = 4;
 /// r224: which trigger owns the protocol-strip badge while a QC/AFC
 /// session is live (the overview reads it when STATE is Active/
 /// Stepping). Stored by every commit path before COMMIT.
@@ -266,12 +364,18 @@ enum Request {
     Continuous(u16),
     /// r198: an AFC single-wire request (one of AFC_TARGETS_MV).
     Afc(u16),
+    /// r269: a Huawei FCP request (one of FCP_TARGETS_MV) and an SCP
+    /// setpoint (mV); 5000 is each one's stop/restore.
+    Fcp(u16),
+    Scp(u16),
 }
 
 fn request_from_statics() -> Request {
     match MODE.load(Ordering::Relaxed) {
         MODE_CONTINUOUS => Request::Continuous(M3_TARGET.load(Ordering::Relaxed)),
         MODE_AFC => Request::Afc(AFC_TARGET.load(Ordering::Relaxed)),
+        MODE_FCP => Request::Fcp(FCP_TARGET.load(Ordering::Relaxed)),
+        MODE_SCP => Request::Scp(SCP_TARGET.load(Ordering::Relaxed)),
         _ => Request::Fixed(
             Voltage::ALL[TARGET.load(Ordering::Relaxed) as usize % Voltage::ALL.len()],
         ),
@@ -281,7 +385,9 @@ fn request_from_statics() -> Request {
 fn request_mv(request: Request) -> u32 {
     match request {
         Request::Fixed(v) => u32::from(v.millivolts()),
-        Request::Continuous(t) | Request::Afc(t) => u32::from(t),
+        Request::Continuous(t) | Request::Afc(t) | Request::Fcp(t) | Request::Scp(t) => {
+            u32::from(t)
+        }
     }
 }
 
@@ -366,6 +472,27 @@ enum State {
         /// until VBUS follows, up to AFC_SENDS_MAX).
         sends: u8,
     },
+    /// r269: FCP/SCP - D+ settled at 0.6 V after the DCP entry (Huawei's
+    /// sc8545 entry: BC1.2 VDP_SRC, the HVDCP wait, D- below 0.325 V -
+    /// the QC handshake above already waited for D- low), the 80 ms
+    /// settle before the first ping, the line levels verified.
+    SwPromoting {
+        since: u64,
+        kind: SwKind,
+        target: u16,
+    },
+    /// r269: an FCP/SCP run - detection, the session, its keepalive and
+    /// its stop, one register transaction per tick.
+    SwActive {
+        trigger: sw::Trigger,
+        /// The setpoint the follow verdict is judging (0 = none yet).
+        judged_mv: u16,
+        follow: Option<Follow>,
+        decided: bool,
+        /// A commit for another trigger stopped this one: go to Off
+        /// (re-commit to enter) instead of the 5 V settle.
+        switching: bool,
+    },
 }
 
 fn update(
@@ -384,7 +511,10 @@ fn update(
             }
             if matches!(
                 request,
-                Request::Fixed(Voltage::V5) | Request::Afc(5000)
+                Request::Fixed(Voltage::V5)
+                    | Request::Afc(5000)
+                    | Request::Fcp(5000)
+                    | Request::Scp(5000)
             ) {
                 // 5 V is the restore request; with the lines released
                 // there is nothing to drive.
@@ -499,6 +629,35 @@ fn update(
                                 since: now,
                                 target,
                                 direct: false,
+                            }
+                        }
+                        // r269: FCP/SCP take over the same way (the QC session
+                        // is discarded; D+ stays at 0.6 V, D- released).
+                        Request::Fcp(target) | Request::Scp(target) => {
+                            let kind = if matches!(entry_request, Request::Scp(_)) {
+                                SwKind::Scp
+                            } else {
+                                SwKind::Fcp
+                            };
+                            drop(session);
+                            log_dec(
+                                if kind == SwKind::Scp {
+                                    b"[scp] promoting target="
+                                } else {
+                                    b"[fcp] promoting target="
+                                },
+                                &[u32::from(target)],
+                                &[b"mV\r\n"],
+                            );
+                            if SW_DP_SCP.load(Ordering::Relaxed) {
+                                dac::drive_mv(Line::Dp, 2800);
+                                log(b"[sw] dp=2800mV (VDP_SRC_SCP experiment)\r\n");
+                            }
+                            STATE.store(STATE_SW_DETECT, Ordering::Relaxed);
+                            State::SwPromoting {
+                                since: now,
+                                kind,
+                                target,
                             }
                         }
                         _ => dispatch(session, entry_request, now, vbus_mv),
@@ -946,6 +1105,263 @@ fn update(
                 sends,
             }
         }
+        State::SwPromoting { since, kind, target } => {
+            let dp_scp = SW_DP_SCP.load(Ordering::Relaxed);
+            if now.saturating_sub(since) < DP_SETTLE_MS {
+                return State::SwPromoting { since, kind, target };
+            }
+            // The AFC promote checks: D+ at the 0.6 V source (or the
+            // experiment's 2.6-3.0 V), D- idle-low (the charger opened the
+            // BC1.2 short) and VBUS still 5 V.
+            let dp_window = if dp_scp { 2600..=3000 } else { 500..=700 };
+            let dp_ok = dp_mv.is_some_and(|v| dp_window.contains(&v));
+            let dm_ok = dm_mv.is_some_and(|v| v <= 600);
+            if !dp_ok || !dm_ok || !ENTRY_VBUS_WINDOW.contains(&vbus_mv) {
+                log_dec(
+                    b"[sw] promote fail dp=",
+                    &[u32::from(dp_mv.unwrap_or(0)), u32::from(dm_mv.unwrap_or(0)), vbus_mv],
+                    &[b" dm=", b" vbus=", b"\r\n"],
+                );
+                FAILURE.store(4, Ordering::Relaxed);
+                STATE.store(STATE_FAILED, Ordering::Relaxed);
+                release_lines();
+                return State::Off;
+            }
+            sw_clear_published();
+            let _ = crate::afc_phy::take_envelope();
+            STATE.store(STATE_SW_DETECT, Ordering::Relaxed);
+            State::SwActive {
+                trigger: sw::Trigger::new(kind, target, sw::SCP_DEFAULT_MA, now),
+                judged_mv: 0,
+                follow: None,
+                decided: false,
+                switching: false,
+            }
+        }
+        State::SwActive {
+            mut trigger,
+            mut judged_mv,
+            mut follow,
+            mut decided,
+            mut switching,
+        } => {
+            let tag = sw_tag(&trigger);
+            if commit {
+                let own = match (trigger.requested(), request) {
+                    (SwKind::Fcp, Request::Fcp(t)) | (SwKind::Scp, Request::Scp(t)) => Some(t),
+                    _ => None,
+                };
+                match own {
+                    Some(5000) => {
+                        log_tagged(tag, b" stop requested\r\n");
+                        trigger.stop();
+                    }
+                    Some(t) => match trigger.retarget(t) {
+                        Ok(mv) => {
+                            log_tagged_mv(tag, b" retarget ", u32::from(mv));
+                        }
+                        Err(_) => log_tagged(tag, b" retarget refused (busy/not offered) - ok again\r\n"),
+                    },
+                    None => {
+                        log_tagged(tag, b" switch: stopping (re-commit to enter)\r\n");
+                        trigger.stop();
+                        switching = true;
+                    }
+                }
+            }
+            let mut phy = DmWire::new();
+            let phase = trigger.poll(&mut phy, now);
+            let (samples, _min, max, _ping) = crate::afc_phy::take_envelope();
+            if matches!(phase, SwPhase::Detecting | SwPhase::Failed(_)) && samples > 0 {
+                publish_rx_peak(max, samples);
+            }
+            sw_publish(&trigger);
+            match phase {
+                SwPhase::Failed(failure) => {
+                    let code = sw_failure_code(failure);
+                    log_tagged(tag, b" fail ");
+                    log(sw_failure_name(code));
+                    log(b"\r\n");
+                    FAILURE.store(code, Ordering::Relaxed);
+                    STATE.store(STATE_FAILED, Ordering::Relaxed);
+                    SW_SET_MV.store(0, Ordering::Relaxed);
+                    release_lines();
+                    return State::Off;
+                }
+                SwPhase::Stopped => {
+                    SW_SET_MV.store(0, Ordering::Relaxed);
+                    STATE.store(STATE_OFF, Ordering::Relaxed);
+                    if switching {
+                        release_lines_logged();
+                        return State::Off;
+                    }
+                    log_tagged(tag, b" stopped, settling\r\n");
+                    return State::Stopping(now);
+                }
+                SwPhase::Detecting => {
+                    STATE.store(STATE_SW_DETECT, Ordering::Relaxed);
+                }
+                SwPhase::Setting | SwPhase::Holding | SwPhase::Stopping => {
+                    STATE.store(STATE_SW, Ordering::Relaxed);
+                }
+            }
+            // A newly written setpoint: log it once and judge VBUS.
+            if phase == SwPhase::Holding {
+                if let Some((mv, ma)) = trigger.setpoint() {
+                    if mv != judged_mv {
+                        judged_mv = mv;
+                        log_dec(
+                            if trigger.in_use() == SwKind::Scp {
+                                b"[scp] set mV="
+                            } else {
+                                b"[fcp] set mV="
+                            },
+                            &[u32::from(mv), u32::from(ma.unwrap_or(0))],
+                            &[b" mA=", b"\r\n"],
+                        );
+                        OUTCOME.store(1, Ordering::Relaxed);
+                        follow = Some(Follow::start(
+                            now,
+                            u16::try_from(vbus_mv).unwrap_or(u16::MAX),
+                            mv,
+                        ));
+                        decided = false;
+                    }
+                }
+            }
+            if let (Some(f), false) = (follow, decided) {
+                match f.poll(now, u16::try_from(vbus_mv).unwrap_or(u16::MAX)) {
+                    Outcome::Waiting => {}
+                    Outcome::Followed => {
+                        log_tagged(tag, b" follow: output followed\r\n");
+                        OUTCOME.store(2, Ordering::Relaxed);
+                        follow = None;
+                        decided = true;
+                    }
+                    Outcome::Ignored => {
+                        log_tagged(tag, b" follow: output ignored\r\n");
+                        OUTCOME.store(3, Ordering::Relaxed);
+                        follow = None;
+                        decided = true;
+                    }
+                }
+            }
+            State::SwActive {
+                trigger,
+                judged_mv,
+                follow,
+                decided,
+                switching,
+            }
+        }
+    }
+}
+
+/// r269: the console tag of a single-wire run (the protocol in use).
+fn sw_tag(trigger: &sw::Trigger) -> &'static [u8] {
+    match trigger.in_use() {
+        SwKind::Scp => b"[scp]",
+        SwKind::Fcp if trigger.fell_back() => b"[scp->fcp]",
+        SwKind::Fcp => b"[fcp]",
+    }
+}
+
+fn log_tagged(tag: &[u8], rest: &[u8]) {
+    let mut d = [0u8; 80];
+    let n = tag.len().min(16);
+    d[..n].copy_from_slice(&tag[..n]);
+    let m = rest.len().min(d.len() - n);
+    d[n..n + m].copy_from_slice(&rest[..m]);
+    log(&d[..n + m]);
+}
+
+fn log_tagged_mv(tag: &[u8], infix: &[u8], mv: u32) {
+    let mut d = [0u8; 64];
+    let n = tag.len().min(16);
+    d[..n].copy_from_slice(&tag[..n]);
+    let mut n = n;
+    d[n..n + infix.len()].copy_from_slice(infix);
+    n += infix.len();
+    n = crate::push_dec(&mut d, n, mv);
+    d[n..n + 4].copy_from_slice(b"mV\r\n");
+    log(&d[..n + 4]);
+}
+
+/// r269: clear the published detection facts before a new run.
+fn sw_clear_published() {
+    for level in &FCP_LEVELS {
+        level.store(0, Ordering::Relaxed);
+    }
+    FCP_POWER_MW.store(0, Ordering::Relaxed);
+    SCP_MIN_MV.store(0, Ordering::Relaxed);
+    SCP_MAX_MV.store(0, Ordering::Relaxed);
+    SCP_STEP_MV.store(0, Ordering::Relaxed);
+    SCP_MAX_MA.store(0, Ordering::Relaxed);
+    SW_SET_MV.store(0, Ordering::Relaxed);
+    SW_SET_MA.store(0, Ordering::Relaxed);
+    SW_FELL_BACK.store(false, Ordering::Relaxed);
+    SW_WRITTEN.store(false, Ordering::Relaxed);
+    OUTCOME.store(0, Ordering::Relaxed);
+    FAILURE.store(0, Ordering::Relaxed);
+}
+
+/// r269: publish what the run knows for the FCP/SCP screens.
+fn sw_publish(trigger: &sw::Trigger) {
+    if let Some(adapter) = trigger.fcp_adapter() {
+        for (i, slot) in FCP_LEVELS.iter().enumerate() {
+            slot.store(adapter.levels().get(i).copied().unwrap_or(0), Ordering::Relaxed);
+        }
+        FCP_POWER_MW.store(adapter.max_power_mw.unwrap_or(0), Ordering::Relaxed);
+    }
+    if let Some((lo, hi, step)) = trigger.scp_adapter().and_then(sw::scp_range) {
+        SCP_MIN_MV.store(lo, Ordering::Relaxed);
+        SCP_MAX_MV.store(hi, Ordering::Relaxed);
+        SCP_STEP_MV.store(step, Ordering::Relaxed);
+        let ma = trigger
+            .scp_adapter()
+            .and_then(|a| a.capabilities)
+            .map_or(0, |c| c.max_ma);
+        SCP_MAX_MA.store(ma, Ordering::Relaxed);
+    }
+    SW_FELL_BACK.store(trigger.fell_back(), Ordering::Relaxed);
+    SW_WRITTEN.store(trigger.phase() == SwPhase::Holding, Ordering::Relaxed);
+    if let Some((mv, ma)) = trigger.setpoint() {
+        SW_SET_MV.store(mv, Ordering::Relaxed);
+        SW_SET_MA.store(ma.unwrap_or(0), Ordering::Relaxed);
+    }
+}
+
+/// r269: FAILURE codes for the single-wire failures (STATE_FAILED).
+fn sw_failure_code(failure: SwFailure) -> u8 {
+    match failure {
+        SwFailure::Silent => 3,
+        SwFailure::Wire => 4,
+        SwFailure::NotFcp => 8,
+        SwFailure::NotScp => 9,
+        SwFailure::NotOffered => 10,
+        SwFailure::Protection => 11,
+        SwFailure::Readback => 12,
+        SwFailure::Request => 13,
+    }
+}
+
+/// r269: the screens' and console's name of a FAILURE code (the font has
+/// no lower case and an unusable X).
+pub fn sw_failure_name(code: u8) -> &'static [u8] {
+    match code {
+        1 => b"NODCP",
+        2 => b"NOENTRY",
+        3 => b"SILENT",
+        4 => b"WIRE",
+        5 => b"NO VBUS",
+        6 => b"PD BUSY",
+        8 => b"NOT FCP",
+        9 => b"NO SCP/FCP",
+        10 => b"NOT OFFERED",
+        11 => b"PROTECT",
+        12 => b"READBACK",
+        13 => b"NO SETPOINT",
+        _ => b"",
     }
 }
 
@@ -1014,9 +1430,9 @@ fn dispatch(session: Session, request: Request, now: u64, vbus_mv: u32) -> State
     match request {
         // AFC never reaches dispatch (the wire takeover routes at the
         // handshake); this arm is the honest unreachable guard.
-        Request::Afc(_) => {
+        Request::Afc(_) | Request::Fcp(_) | Request::Scp(_) => {
             let _ = session;
-            log(b"[qc] internal: afc in dispatch\r\n");
+            log(b"[qc] internal: single-wire in dispatch\r\n");
             release_lines();
             STATE.store(STATE_OFF, Ordering::Relaxed);
             State::Off

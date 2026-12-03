@@ -279,10 +279,14 @@ next boot) — see *I²C: the dropped START*.
 Trigger commits from the host (r257/r259): `A5`/`A9`/`A12` = set the
 AFC target and commit (`A5` stops), `Q5`/`Q9`/`Q12`/`Q20` = the same
 for QC2, `C<mV>` = a QC3 continuous-mode target (e.g. `C9000`).
+r269: `F5`/`F9`/`F12` = Huawei FCP target + commit (`F5` stops),
+`S<mV>` = Huawei SCP setpoint + commit (e.g. `S9000`; `S5000` stops),
+`Fd` = toggle the FCP/SCP D+ level experiment (0.6 V default / 2.8 V).
 r261: `V<mV>` = an SPR AVS request (e.g. `V16400`; needs a PD session
 and an AVS-capable PD 3.x charger; untested on hardware). `T` = open
-the TRIGGER picker, `T0`..`T5` = open a protocol page by its picker row
-(PD PROFILES, PD PPS, PD AVS, QC 2.0, QC 3.0, AFC) — the screenshot
+the TRIGGER picker, `T0`..`T7` = open a protocol page by its picker row
+(PD PROFILES, PD PPS, PD AVS, QC 2.0, QC 3.0, AFC, HUAWEI FCP, HUAWEI
+SCP) — the screenshot
 workflow's way in, since `x` only walks the main cycle.
 `reboot` = soft reset into the app (the boot log, including
 `[accel] kxtj3 ok g0=…`, is replayed when a host connects).
@@ -348,7 +352,7 @@ main loop samples the meter and builds the reports.
 
 The trigger pages left the LEFT/RIGHT cycle: the second screen is now
 TRIGGER, one row per protocol (PD PROFILES, PD PPS, PD AVS, QC 2.0,
-QC 3.0, AFC) with OFFERED / NONE for the PD kinds the charger's caps
+QC 3.0, AFC, and since r269 HUAWEI FCP, HUAWEI SCP) with OFFERED / NONE for the PD kinds the charger's caps
 carry and ACTIVE on the protocol holding the output. OK opens the row
 cursor, LEFT/RIGHT move it, OK opens that protocol's page; on an
 unfocused protocol page BACK returns to the picker (cursor on that
@@ -367,6 +371,55 @@ cable, so a Source would refuse EPR entry). `cargo test -p
 trigger-core` checks the RDO bits, the refusals, and that the fixed /
 PPS requests and the Sink PDP are unchanged. **No AVS charger has been
 on the bench: the on-device AVS request is untested.**
+
+## Huawei FCP / SCP trigger (r269) — UNTESTED on hardware
+
+Two more TRIGGER rows, HUAWEI FCP and HUAWEI SCP, run on the AFC PHY
+(`afc_phy::DmWire`: the same D− DAC/ADC transport and DWT µs clock) and
+the vendored `single-wire-protocols` crate's SCP/FCP wire layer (160 µs
+UI, 16-UI pings, ¼-UI syncs, MSB-first bytes with odd parity, CRC-8
+poly 0x39, ACK 0x08 / NACK 0x03, three attempts per read, writes never
+retried). The trigger on top — protocol choice, SCP → FCP fallback,
+setpoint choice, the keepalive and the stop — is
+`trigger-core/src/single_wire.rs`, host-tested at the wire level in
+`trigger-core/tests/single_wire.rs` (`cargo test -p trigger-core`).
+
+- **Entry** is the QC/AFC one: lines released, D+ 0.6 V (BC1.2
+  VDP_SRC), wait for the charger to short and then release D− (low),
+  80 ms settle, then the first ping — Huawei's `sc8545_protocol.c`
+  sequence ("transmit vdp_src_BC1.2", ~1 s HVDCP wait, D− < 0.325 V,
+  ping). `Fd` switches the exchange's D+ to 2.8 V (the draft standard's
+  VDP_SRC_SCP, which kws-x1 uses) for an adapter that stays SILENT.
+- **FCP** reads 0x21 (highest level index, ≤ 2), 0x30.. (levels, 100 mV
+  units), 0x22 (power, 0.5 W units); a request (5/9/12 V rows; a listed
+  level within 600 mV serves a row, e.g. 5.2 V for 5 V) clears 0x28
+  (status), writes 0x2c (voltage), reads it back, writes 0x2b = 1
+  (output enable). A row the adapter does not list ends `NOT OFFERED`
+  before any write. The stop writes the lowest listed level.
+- **SCP** reads 0x7e (Type0) or 0x80/0x81 (legacy type B), then the
+  ratings 0x92–0x97 and 0x90 (0x9c from 6 A). A request enables
+  protocol mode in 0xa0 (D+ and temperature protection kept), a 2 s
+  watchdog in 0xa1, starts at the lowest current, writes the bounds
+  0xb2/0xb0 and the setpoint 0xb8/0xba (one-byte 0xca/0xcb at ≤ 5.5 V
+  or on LVC adapters), each read back. The setpoint is the target
+  clamped to the ratings and snapped to the adapter's step, with a 2 A
+  limit capped by the current and power ratings (`scp_output`).
+  **Keepalive**: every 500 ms the session reads 0xa0, 0xa1, 0xa3
+  (control, watchdog, faults), one per 50 ms tick, so traffic never
+  pauses near the 2 s watchdog; a mismatch is `PROTECT`. The stop
+  clears protocol mode.
+- **Fallback**: an SCP request on an adapter that is not programmable
+  SCP (or lacks ratings) runs FCP detection on the same link and takes
+  the highest listed level not above the target (`SCP>FCP` on the
+  status row, `VIA FCP` on the HELD card).
+- **Status**: DETECT, SETTING, ACTIVE (WAIT/FOLLOWED/IGNORED on VBUS),
+  FAIL with `SILENT` (no answer; plus the D− receive peak), `WIRE`,
+  `NOT FCP`, `NO SCP/FCP`, `NOT OFFERED`, `PROTECT`, `READBACK`,
+  `NO SETPOINT`, and the shared `NODCP`/`NOENTRY`/`NO VBUS`/`PD BUSY`.
+- **Not done / unverified**: SCP authentication (some adapters only
+  allow more than 10 V after it), current-limit editing (a fixed 2 A
+  request), and the D− data level (1.8 V, AFC's) and D+ level against a
+  real Huawei charger.
 
 ## QC2.0/QC3.0/AFC trigger (r189–r215, screens r230/r252)
 

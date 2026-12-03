@@ -81,7 +81,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r239";
+const BUILD: &[u8] = b"r269";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -990,6 +990,13 @@ async fn main(spawner: Spawner) {
         if ui.screen == Screen::Afc && !pd_task::BUSY.load(Ordering::Relaxed) {
             ui.draw_afc(&mut lcd).await;
         }
+        // r269: the Huawei FCP / SCP screens - same gate.
+        if ui.screen == Screen::Fcp && !pd_task::BUSY.load(Ordering::Relaxed) {
+            ui.draw_fcp(&mut lcd).await;
+        }
+        if ui.screen == Screen::Scp && !pd_task::BUSY.load(Ordering::Relaxed) {
+            ui.draw_scp(&mut lcd).await;
+        }
         // r261: the TRIGGER picker and the AVS page - same gate (the
         // picker's identity redraws on cursor/status change only).
         if ui.screen == Screen::Trigger && !pd_task::BUSY.load(Ordering::Relaxed) {
@@ -1135,6 +1142,8 @@ async fn main(spawner: Spawner) {
                     Screen::Qc => ui.draw_qc(&mut lcd).await,
                     Screen::Qc3 => ui.draw_qc3(&mut lcd).await,
                     Screen::Afc => ui.draw_afc(&mut lcd).await,
+                    Screen::Fcp => ui.draw_fcp(&mut lcd).await,
+                    Screen::Scp => ui.draw_scp(&mut lcd).await,
                     Screen::Trigger => ui.draw_trigger(&mut lcd).await,
                     Screen::Avs => ui.draw_avs(&mut lcd, &pd_task::VIEW).await,
                     Screen::Ripple => {
@@ -1258,6 +1267,12 @@ async fn main(spawner: Spawner) {
                     } else if ui.screen == Screen::Afc {
                         qc_task::commit_afc();
                         sender.push(b"[afc] commit\r\n");
+                    } else if ui.screen == Screen::Fcp {
+                        qc_task::commit_fcp();
+                        sender.push(b"[fcp] commit\r\n");
+                    } else if ui.screen == Screen::Scp {
+                        qc_task::commit_scp();
+                        sender.push(b"[scp] commit\r\n");
                     } else if ui.screen == Screen::Profiles {
                         // r229: request the previewed profile through the
                         // r173 PD-native re-request (a session re-requests
@@ -1835,6 +1850,14 @@ async fn main(spawner: Spawner) {
                         Screen::Afc => (
                             b"[afc] tgt=",
                             u32::from(qc_task::cycle_afc_target(dir)),
+                        ),
+                        Screen::Fcp => (
+                            b"[fcp] tgt=",
+                            u32::from(qc_task::cycle_fcp_target(dir)),
+                        ),
+                        Screen::Scp => (
+                            b"[scp] tgt=",
+                            u32::from(qc_task::cycle_scp_target(dir)),
                         ),
                         // r235: no fallback — the PPS page's editors are
                         // PpsVolts/PpsAmps; fixed voltages live on the
@@ -2444,13 +2467,14 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             NEXT_SCREEN.store(true, Ordering::Relaxed);
             send_direct(b"[ui] advance armed\r\n");
         }
-        // r261: 'T' opens the TRIGGER picker, 'T0'..'T5' a protocol page
-        // by its row (PD FIXED, PD PPS, PD AVS, QC 2.0, QC 3.0, AFC).
+        // r261: 'T' opens the TRIGGER picker, 'T0'..'T7' a protocol page
+        // by its row (PD FIXED, PD PPS, PD AVS, QC 2.0, QC 3.0, AFC, and
+        // r269's HUAWEI FCP, HUAWEI SCP).
         b'T' if cmd.len() == 1 => {
             OPEN_TRIGGER.store(0xFE, Ordering::Relaxed);
             send_direct(b"[ui] trigger armed\r\n");
         }
-        b'T' if cmd.len() == 2 && (b'0'..=b'5').contains(&cmd[1]) => {
+        b'T' if cmd.len() == 2 && (b'0'..=b'7').contains(&cmd[1]) => {
             OPEN_TRIGGER.store(cmd[1] - b'0', Ordering::Relaxed);
             send_direct(b"[ui] trigger page armed\r\n");
         }
@@ -2847,6 +2871,45 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             qc_task::AFC_TARGET.store(mv, Ordering::Relaxed);
             qc_task::commit_afc();
             send_direct(b"[afc] console target commit\r\n");
+        }
+        // r269: Huawei FCP target + commit (F5 = stop/5 V, F9, F12), the
+        // FCP screen's row choice and OK.
+        b'F' if cmd == b"F5" || cmd == b"F9" || cmd == b"F12" => {
+            let mv = match cmd {
+                b"F9" => 9000,
+                b"F12" => 12000,
+                _ => 5000,
+            };
+            qc_task::FCP_TARGET.store(mv, Ordering::Relaxed);
+            qc_task::commit_fcp();
+            send_direct(b"[fcp] console target commit\r\n");
+        }
+        // r269: 'Fd' toggles the FCP/SCP D+ level experiment (0.6 V
+        // BC1.2 source by default, 2.8 V VDP_SRC_SCP when on).
+        b'F' if cmd == b"Fd" => {
+            let on = !qc_task::SW_DP_SCP.load(Ordering::Relaxed);
+            qc_task::SW_DP_SCP.store(on, Ordering::Relaxed);
+            send_direct(if on {
+                b"[sw] fcp/scp d+ = 2800mV\r\n"
+            } else {
+                b"[sw] fcp/scp d+ = 600mV\r\n"
+            });
+        }
+        // r269: Huawei SCP setpoint + commit, "S<mV>" (S5000 = stop; the
+        // adapter's step and ratings snap the request, an FCP-only
+        // adapter falls back to its highest listed level not above it).
+        b'S' if cmd.len() > 1 && cmd[1..].iter().all(u8::is_ascii_digit) => {
+            let mut mv: u32 = 0;
+            for &c in &cmd[1..] {
+                mv = (mv * 10 + u32::from(c - b'0')).min(99_999);
+            }
+            let mv = mv.clamp(
+                u32::from(trigger_core::single_wire::SCP_MIN_MV),
+                u32::from(trigger_core::single_wire::SCP_MAX_MV),
+            ) as u16;
+            qc_task::SCP_TARGET.store(mv, Ordering::Relaxed);
+            qc_task::commit_scp();
+            send_direct(b"[scp] console target commit\r\n");
         }
         // r214: ping-width sweep after the next DCP entry.
         b'a' if cmd == b"ap" => {

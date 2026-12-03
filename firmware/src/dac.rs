@@ -133,6 +133,14 @@ pub fn drive_afc(line: Line, high: bool) {
     write_code(line, code);
 }
 
+/// r269: drive one line at an arbitrary level in mV (one VDDA read, so
+/// not for the timed wire paths) - the FCP/SCP experiment's D+ at the
+/// draft standard's VDP_SRC_SCP (2.6-3.0 V) instead of BC1.2's 0.6 V.
+pub fn drive_mv(line: Line, mv: u32) {
+    let vdda = crate::adc::vdda_mv().unwrap_or(3300);
+    write_code(line, code_for(mv, vdda));
+}
+
 /// Release one line: channel power-down (r194), output Hi-Z.
 pub fn release(line: Line) {
     let dac = unsafe { pac::at32f403a::DAC::steal() };

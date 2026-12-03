@@ -1,0 +1,465 @@
+//! r269: Huawei FCP and SCP triggers over the shared D- single-wire link.
+//!
+//! The wire layer (160 us UI, pings, 1/4-UI syncs, MSB-first bytes with
+//! odd parity, CRC-8/0x39, ACK/NACK replies, three attempts per read) and
+//! the register maps live in the vendored `single-wire-protocols` crate
+//! (vendor/single-wire-protocols: `wire.rs`, `fcp.rs`, `scp.rs`,
+//! `scp/control.rs`), which cites its sources:
+//!
+//! - the public draft "移动通信终端快速充电技术要求和测试方法", Appendix B
+//!   (B.2-B.5 framing and timing, B.9 command tables, Tables B.10-B.27);
+//! - Huawei's kernel drivers at Huawei-Dev/android_kernel_huawei_kirin970
+//!   f99bc558: `adapter_protocol_fcp.c` (FCP registers 0x21/0x22/0x28/
+//!   0x2b/0x2c/0x30+), `adapter_protocol_scp.c/.h` (SCP type and rating
+//!   registers 0x7e/0x80/0x81/0x90-0x9c) and `sc8545_protocol.c/.h`
+//!   (reply framing, three retries, and the entry: "transmit vdp_src_BC1.2
+//!   signal" = D+ 0.6 V, wait ~1 s for the HVDCP window, wait for
+//!   D- < 0.325 V, then ping).
+//!
+//! This module is the trigger on top: which protocol to detect, the SCP ->
+//! FCP fallback, choosing a setpoint the adapter can take, the keepalive
+//! cadence that keeps SCP's 2 s watchdog (and FCP's status) fed, and the
+//! stop. It runs AT MOST ONE wire transaction per [`Trigger::poll`] so the
+//! firmware's 50 ms task tick stays responsive. Electrical entry (BC1.2
+//! DCP short, D- release), line ownership and VBUS checks stay with the
+//! caller (firmware/src/qc_task.rs).
+
+use single_wire_protocols::control::{ControlError, RequestError};
+use single_wire_protocols::{Error, Transport, fcp, scp};
+
+/// Communication refresh period in ms while an output is held. SCP's
+/// session programs a 2 s watchdog (`scp::control`, WATCHDOG = 4 x 0.5 s);
+/// one refresh queues three reads, run one per 50 ms tick, so a 500 ms
+/// period keeps every gap well under 2 s (kws-x1's REFRESH_MS). FCP has no
+/// documented watchdog; the same status poll proves the adapter listens.
+pub const REFRESH_MS: u64 = 500;
+/// The tester's SCP setpoint envelope (adapter ratings only narrow it).
+pub const SCP_MIN_MV: u16 = 3_000;
+pub const SCP_MAX_MV: u16 = 20_000;
+pub const SCP_MAX_MA: u16 = 5_000;
+/// The current limit an SCP request asks for unless the adapter offers
+/// less (a limit, not a load: the tester draws nothing itself).
+pub const SCP_DEFAULT_MA: u16 = 2_000;
+/// An FCP request matches a listed level within this many mV: adapters
+/// list e.g. 5.2 V for the 5 V row (draft Table B.11).
+pub const FCP_MATCH_MV: u16 = 600;
+/// SCP low-voltage (LVC) adapters take one-byte setpoints up to 5.5 V.
+const LVC_MAX_MV: u16 = 5_500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Fcp,
+    Scp,
+}
+
+/// Why a trigger ended without an output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// No answer to the first register read (after its retries).
+    Silent,
+    /// The adapter answered but lists no usable FCP voltages.
+    NotFcp,
+    /// The adapter answered but is neither programmable SCP nor FCP.
+    NotScp,
+    /// FCP: the requested voltage is not among the listed ones.
+    NotOffered,
+    /// Damaged, unanswered or rejected traffic after detection began.
+    Wire,
+    /// A write did not read back as written.
+    Readback,
+    /// Fault flags, a watchdog reset or the adapter leaving SCP mode.
+    Protection,
+    /// No valid setpoint from the adapter's ratings.
+    Request,
+}
+
+/// What the trigger is doing, for the screen and the console.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Detecting,
+    /// A setpoint's writes are still queued.
+    Setting,
+    /// The last setpoint is written; keepalive refreshes run.
+    Holding,
+    Stopping,
+    Stopped,
+    Failed(Failure),
+}
+
+fn wire<E>(error: Error<E>) -> Failure {
+    match error {
+        Error::NotFcp => Failure::NotFcp,
+        Error::NotScp => Failure::NotScp,
+        _ => Failure::Wire,
+    }
+}
+
+fn control<E>(error: ControlError<E>) -> Failure {
+    match error {
+        ControlError::Wire(e) => wire(e),
+        ControlError::Request(_) => Failure::Request,
+        ControlError::Readback => Failure::Readback,
+        ControlError::Protection => Failure::Protection,
+    }
+}
+
+/// The listed FCP level closest to `target_mv`, within [`FCP_MATCH_MV`].
+pub fn fcp_level(levels: &[u16], target_mv: u16) -> Option<u16> {
+    levels
+        .iter()
+        .copied()
+        .filter(|mv| mv.abs_diff(target_mv) <= FCP_MATCH_MV)
+        .min_by_key(|mv| mv.abs_diff(target_mv))
+}
+
+/// The SCP -> FCP fallback's level: the highest listed level not above
+/// the target (with the match tolerance), else the lowest.
+pub fn fcp_fallback_level(levels: &[u16], target_mv: u16) -> Option<u16> {
+    levels
+        .iter()
+        .copied()
+        .filter(|mv| *mv <= target_mv.saturating_add(FCP_MATCH_MV))
+        .max()
+        .or_else(|| levels.first().copied())
+}
+
+/// The SCP voltage range the tester can request from `adapter`:
+/// `(min_mv, max_mv, step_mv)`, or `None` without complete ratings.
+pub fn scp_range(adapter: scp::Adapter) -> Option<(u16, u16, u16)> {
+    let cap = adapter.capabilities?;
+    let step = cap.vstep_mv.filter(|s| *s > 0)?;
+    cap.istep_ma.filter(|s| *s > 0)?;
+    cap.max_power_dw?;
+    let mut hi = cap.max_mv.min(SCP_MAX_MV);
+    if adapter.modes == scp::Modes::LowVoltage {
+        hi = hi.min(LVC_MAX_MV);
+    }
+    // The lowest whole step at or above the tester's floor.
+    let mut lo = cap.min_mv;
+    while lo < SCP_MIN_MV {
+        lo = lo.checked_add(step)?;
+    }
+    (lo <= hi).then_some((lo, hi, step))
+}
+
+/// A setpoint `adapter` accepts for `target_mv`: the voltage clamped to
+/// [`scp_range`] and snapped down to the advertised step, the current
+/// limit `preferred_ma` capped by the ratings and the rated power, both in
+/// whole steps. Unrepresentable voltages (the LVC one-byte encoding) are
+/// skipped downward, then upward.
+pub fn scp_output(
+    adapter: scp::Adapter,
+    target_mv: u16,
+    preferred_ma: u16,
+) -> Option<scp::control::Output> {
+    let (lo, hi, step) = scp_range(adapter)?;
+    let target = target_mv.clamp(lo, hi);
+    let snapped = lo + (target - lo) / step * step;
+    let mut mv = snapped;
+    loop {
+        if let Some(output) = scp_at(adapter, mv, preferred_ma) {
+            return Some(output);
+        }
+        if mv < lo + step {
+            break;
+        }
+        mv -= step;
+    }
+    let mut mv = snapped;
+    while let Some(next) = mv.checked_add(step).filter(|v| *v <= hi) {
+        mv = next;
+        if let Some(output) = scp_at(adapter, mv, preferred_ma) {
+            return Some(output);
+        }
+    }
+    None
+}
+
+fn scp_at(adapter: scp::Adapter, mv: u16, preferred_ma: u16) -> Option<scp::control::Output> {
+    let cap = adapter.capabilities?;
+    let step = cap.istep_ma.filter(|s| *s > 0)?;
+    let power_ma = u32::from(cap.max_power_dw?) * 100_000 / u32::from(mv.max(1));
+    let max = cap
+        .max_ma
+        .min(SCP_MAX_MA)
+        .min(u16::try_from(power_ma).unwrap_or(u16::MAX));
+    let preferred = preferred_ma.min(max);
+    if preferred < cap.min_ma {
+        return None;
+    }
+    let mut ma = preferred - (preferred - cap.min_ma) % step;
+    while ma > 0 && ma >= cap.min_ma {
+        if let Ok(output) = scp::control::Output::new(adapter, mv, ma) {
+            return Some(output);
+        }
+        ma = ma.checked_sub(step)?;
+    }
+    None
+}
+
+enum State {
+    DetectScp(scp::Detection),
+    DetectFcp(fcp::Detection),
+    Scp(scp::control::Session),
+    Fcp(fcp::Session),
+    /// The stop's transactions (SCP: leave protocol mode; FCP: write the
+    /// lowest level), one per poll.
+    ClosingScp(scp::control::Session),
+    ClosingFcp(fcp::Session),
+    Stopped,
+    Failed(Failure),
+}
+
+/// One FCP or SCP trigger run, from detection (after the caller's DCP
+/// entry) to a held output and its stop.
+pub struct Trigger {
+    requested: Kind,
+    target_mv: u16,
+    preferred_ma: u16,
+    state: State,
+    fell_back: bool,
+    fcp: Option<fcp::Adapter>,
+    scp: Option<scp::Adapter>,
+    /// The last transaction's time (the keepalive reference).
+    last_ms: u64,
+    /// The current setpoint's writes have all completed.
+    written: bool,
+}
+
+impl Trigger {
+    /// Start detection for `requested`. SCP requests fall back to FCP
+    /// when the adapter is not programmable SCP or lacks ratings.
+    pub fn new(requested: Kind, target_mv: u16, preferred_ma: u16, now_ms: u64) -> Self {
+        Self {
+            requested,
+            target_mv,
+            preferred_ma,
+            state: match requested {
+                Kind::Scp => State::DetectScp(scp::Detection::new()),
+                Kind::Fcp => State::DetectFcp(fcp::Detection::new()),
+            },
+            fell_back: false,
+            fcp: None,
+            scp: None,
+            last_ms: now_ms,
+            written: false,
+        }
+    }
+
+    pub fn requested(&self) -> Kind {
+        self.requested
+    }
+
+    /// The protocol carrying the output (FCP after an SCP fallback).
+    pub fn in_use(&self) -> Kind {
+        if self.fell_back {
+            Kind::Fcp
+        } else {
+            self.requested
+        }
+    }
+
+    pub fn fell_back(&self) -> bool {
+        self.fell_back
+    }
+
+    pub fn fcp_adapter(&self) -> Option<fcp::Adapter> {
+        self.fcp
+    }
+
+    pub fn scp_adapter(&self) -> Option<scp::Adapter> {
+        self.scp
+    }
+
+    pub fn phase(&self) -> Phase {
+        match &self.state {
+            State::DetectScp(_) | State::DetectFcp(_) => Phase::Detecting,
+            State::Scp(_) | State::Fcp(_) if !self.written => Phase::Setting,
+            State::Scp(_) | State::Fcp(_) => Phase::Holding,
+            State::ClosingScp(_) | State::ClosingFcp(_) => Phase::Stopping,
+            State::Stopped => Phase::Stopped,
+            State::Failed(f) => Phase::Failed(*f),
+        }
+    }
+
+    /// The setpoint requested from the adapter, `(mV, Some(mA) for SCP)`,
+    /// once a session runs (written or still being written).
+    pub fn setpoint(&self) -> Option<(u16, Option<u16>)> {
+        match &self.state {
+            State::Scp(s) => Some((s.output().millivolts(), Some(s.output().milliamps()))),
+            State::Fcp(s) => Some((s.output().millivolts(), None)),
+            _ => None,
+        }
+    }
+
+    /// A finished run (stopped or failed): the caller releases the lines.
+    pub fn done(&self) -> bool {
+        matches!(self.state, State::Stopped | State::Failed(_))
+    }
+
+    /// Run at most one wire transaction. Detection reads one register per
+    /// call; a session runs its queued writes, then refreshes every
+    /// [`REFRESH_MS`].
+    pub fn poll<T: Transport>(&mut self, phy: &mut T, now_ms: u64) -> Phase {
+        let state = core::mem::replace(&mut self.state, State::Stopped);
+        self.state = self.step(state, phy, now_ms);
+        self.phase()
+    }
+
+    fn step<T: Transport>(&mut self, state: State, phy: &mut T, now_ms: u64) -> State {
+        match state {
+            State::DetectScp(mut detection) => {
+                self.last_ms = now_ms;
+                match detection.poll(phy) {
+                    Ok(None) => State::DetectScp(detection),
+                    Ok(Some(adapter)) => {
+                        self.scp = Some(adapter);
+                        match scp_output(adapter, self.target_mv, self.preferred_ma)
+                            .map(|output| scp::control::Session::start(adapter, output))
+                        {
+                            Some(Ok(session)) => {
+                                self.written = false;
+                                State::Scp(session)
+                            }
+                            // Identified but without usable ratings: many
+                            // SCP adapters also speak FCP.
+                            _ => self.fall_back(),
+                        }
+                    }
+                    Err(Error::NotScp) => self.fall_back(),
+                    Err(Error::Timeout) if !detection.answered() => State::Failed(Failure::Silent),
+                    Err(error) => State::Failed(wire(error)),
+                }
+            }
+            State::DetectFcp(mut detection) => {
+                self.last_ms = now_ms;
+                match detection.poll(phy) {
+                    Ok(None) => State::DetectFcp(detection),
+                    Ok(Some(adapter)) => {
+                        self.fcp = Some(adapter);
+                        let level = if self.fell_back {
+                            fcp_fallback_level(adapter.levels(), self.target_mv)
+                        } else {
+                            fcp_level(adapter.levels(), self.target_mv)
+                        };
+                        let Some(level) = level else {
+                            return State::Failed(Failure::NotOffered);
+                        };
+                        match fcp::Output::new(adapter, level)
+                            .and_then(|output| fcp::Session::start(adapter, output))
+                        {
+                            Ok(session) => {
+                                self.written = false;
+                                State::Fcp(session)
+                            }
+                            Err(_) => State::Failed(Failure::Request),
+                        }
+                    }
+                    Err(Error::NotFcp) if self.fell_back => State::Failed(Failure::NotScp),
+                    Err(Error::Timeout) if !detection.answered() && !self.fell_back => {
+                        State::Failed(Failure::Silent)
+                    }
+                    Err(error) => State::Failed(wire(error)),
+                }
+            }
+            State::Scp(mut session) => {
+                if !session.busy() && now_ms.saturating_sub(self.last_ms) >= REFRESH_MS {
+                    session.refresh();
+                }
+                if !session.busy() {
+                    return State::Scp(session);
+                }
+                self.last_ms = now_ms;
+                match session.poll(phy) {
+                    Ok(()) => {
+                        self.written |= !session.busy();
+                        State::Scp(session)
+                    }
+                    Err(error) => State::Failed(control(error)),
+                }
+            }
+            State::Fcp(mut session) => {
+                if !session.busy() && now_ms.saturating_sub(self.last_ms) >= REFRESH_MS {
+                    session.refresh();
+                }
+                if !session.busy() {
+                    return State::Fcp(session);
+                }
+                self.last_ms = now_ms;
+                match session.poll(phy) {
+                    Ok(()) => {
+                        self.written |= !session.busy();
+                        State::Fcp(session)
+                    }
+                    Err(error) => State::Failed(control(error)),
+                }
+            }
+            // A failed stop transaction ends the stop: the caller releases
+            // D+, and SCP's watchdog / D+ protection restore 5 V.
+            State::ClosingScp(mut session) => match session.poll(phy) {
+                Ok(()) if session.busy() => State::ClosingScp(session),
+                _ => State::Stopped,
+            },
+            State::ClosingFcp(mut session) => match session.poll(phy) {
+                Ok(()) if session.busy() => State::ClosingFcp(session),
+                _ => State::Stopped,
+            },
+            done @ (State::Stopped | State::Failed(_)) => done,
+        }
+    }
+
+    fn fall_back(&mut self) -> State {
+        self.fell_back = true;
+        State::DetectFcp(fcp::Detection::new())
+    }
+
+    /// Request a new voltage for the running session. FCP takes a listed
+    /// level ([`fcp_level`], or the fallback rule after an SCP fallback);
+    /// SCP the nearest valid setpoint ([`scp_output`]). Refused while the
+    /// previous procedure still runs (`Busy`) or with no session.
+    pub fn retarget(&mut self, target_mv: u16) -> Result<u16, RequestError> {
+        match &mut self.state {
+            State::Scp(session) => {
+                let adapter = self.scp.ok_or(RequestError::MissingRatings)?;
+                let output = scp_output(adapter, target_mv, self.preferred_ma)
+                    .ok_or(RequestError::Range)?;
+                session.set(output)?;
+                self.target_mv = target_mv;
+                self.written = false;
+                Ok(output.millivolts())
+            }
+            State::Fcp(session) => {
+                let adapter = self.fcp.ok_or(RequestError::MissingRatings)?;
+                let level = if self.fell_back {
+                    fcp_fallback_level(adapter.levels(), target_mv)
+                } else {
+                    fcp_level(adapter.levels(), target_mv)
+                }
+                .ok_or(RequestError::Range)?;
+                session.set(session.request(level)?)?;
+                self.target_mv = target_mv;
+                self.written = false;
+                Ok(level)
+            }
+            _ => Err(RequestError::Busy),
+        }
+    }
+
+    /// Stop: a running session queues its protocol's stop (replacing any
+    /// queued work); detection just ends. Poll until [`Trigger::done`].
+    pub fn stop(&mut self) {
+        self.state = match core::mem::replace(&mut self.state, State::Stopped) {
+            State::Scp(mut session) => {
+                session.stop();
+                State::ClosingScp(session)
+            }
+            State::Fcp(mut session) => {
+                session.stop();
+                State::ClosingFcp(session)
+            }
+            closing @ (State::ClosingScp(_) | State::ClosingFcp(_)) => closing,
+            State::Failed(f) => State::Failed(f),
+            _ => State::Stopped,
+        };
+    }
+}
