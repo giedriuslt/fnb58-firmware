@@ -3,7 +3,8 @@
 Open firmware for the **FNIRSI FNB58** USB tester (Artery AT32F403A),
 built on [`embassy-at32`](../at32f403a-embassy-rs) and ported from
 [kws-x1-standalone-rs](https://github.com/kralonur/kws-x1-standalone-rs).
-Status: **r259 app on the bl10 bootloader** (2026-12-02) — working USB
+Status: **r268 app on the bl10 bootloader** (2026-12-03; the tracked
+binaries are still r259, see *Build and flash*) — working USB
 CDC console, 320x240 UI with an absolute accelerometer-driven 180°
 screen flip (r256) and click feedback (buzzer), live V/A/W meter, an
 auto-contracting PD sink flow on the vendored `fusb302-pd` stack (the
@@ -11,7 +12,8 @@ boot session completes the contract on its own), QC2/QC3 and AFC
 triggers (AFC verified on a Samsung EP-TA200 since r258, all three
 drivable from the console since r259), the ripple scope, the settings
 store with calibration, the energy journal and the offline recorder.
-The PD passthrough sniffer is **not working** (see its section below).
+The PD passthrough sniffer works since r268 (bench-verified 2026-12-03,
+see its section below).
 
 > **Flash layout changed (bl9/bl10).** The bootloader is 16 KiB and the
 > app is linked at **0x08004000**. Every app image built before bl9
@@ -782,39 +784,78 @@ the screenshot capture sees every primitive:
   padded trailing spaces were opaque black cells that erased the
   cards' right borders every redraw (the flicker).
 
-## PD passthrough sniffer (r226–r239) — NOT WORKING
+## PD passthrough sniffer (r226–r268)
 
-The settings store carries a **PD PASS** row (SET screen) that is
-meant to select kws-x1's receive-only passthrough sniffer at boot:
-the meter releases its CC pull-downs (Rd), listens on the charger's
-CC line without ever transmitting or acknowledging (auto-CRC off),
-and the SNIFF screen renders the heard PD traffic (kws-x1's
-`pd_sniff` describe()). The mode is boot-chosen — the flag applies at
-the next boot.
+The settings store carries a **PD PASS** row (SET screen) that selects
+kws-x1's receive-only passthrough sniffer at boot: the meter releases
+its CC pull-downs (Rd), listens on the CC line it shares with the
+downstream device without ever transmitting or acknowledging (auto-CRC
+off, no TX, no resets), and the SNIFF screen renders the heard PD
+traffic (kws-x1's `pd_sniff` describe()). The flag applies at the next
+boot.
 
-**It does not work on this hardware.** As of r239g a pass=ON boot
-still runs the normal sink session: the boot dispatch reads the
-setting before the flash scan applies it, so it always sees OFF. The
-r240–r241 attempts were reverted by user order after bench testing —
-the sniffer still never ran with the full chain (charger + downstream
-device) attached, and repeated power cycles did not change it. Facts
-recorded for any retry:
+How a pass=ON boot runs (`pd_task.rs` sniff_task/sniff/sniff_attempt):
 
-- The FNB58 is **VBUS-powered** (kws-x1 is battery powered): an
-  unconditional Rd release with no downstream device attached makes
-  the charger cut VBUS and the whole meter power-cycles — kws-x1's
-  release-first boot does not transfer.
-- The vendored sniffer's orientation picks a CC only when exactly one
-  CC carries an Rd-loaded Rp (the downstream device's Rd through the
-  shared CC path); with no device it refuses (the observed
-  `err=O` starts).
-- The FUSB302's I2C toward 0x22 degraded in this mode on the bench
-  (timeouts writing SWITCHES0) while the TPA626 at 0x40 kept
-  answering — the r239f wedge profile.
+- **Dispatch after `settings::open`** (r264). Before, the PD task was
+  spawned while the flag still read its OFF default, so every boot ran
+  the sink session.
+- **Rd released first** (r267, kws-x1's order): the power-on
+  configuration with SWITCHES0 = 00 is written and verified, then the
+  vendored sniffer starts from it (both CCs sampled, the one carrying an
+  Rd-loaded Rp is selected, FIFO flushed, RX on, the 11 config bytes
+  verified; a 1 s read-only drift check while listening).
+- **Waiting with Rd off** (r267): no Rp on either CC (nothing plugged
+  in, the meter on PC/external power) or a source without a device and
+  without VBUS keeps Rd off and retries every 100 ms, the I2C bus
+  released in between. SNIFF shows **SNIFF WAIT SOURCE** / **SNIFF WAIT
+  DEVICE**; the console logs `[pd] sniff wait: ...` once and `[pd]
+  sniff wait end`.
+- **Sink fallback** (r264): any other start refusal — above all a
+  source with VBUS on and no device Rd, the charger-only VBUS-powered
+  case where a released Rd makes the charger cut the meter's own power
+  — restores Rd at once and runs the normal sink session for this boot.
+  SNIFF then shows **SNIFFER IDLE**. The full refusal is logged
+  (r266): `[pd] sniff start FAIL e=<O|B|V|I|F|D|R|S> cc=<STATUS0 CC1>,<CC2>
+  r=<reg> v=<val> u=<0|1>`.
+- **Escape hatch** (r264): holding **BACK** while plugging in skips
+  passthrough for that boot (`[pd] BACK held: passthrough skipped`); the
+  held button is muted until released (r265).
+- **Runtime stop**: any error while listening parks the sniffer for
+  good with Rd still off (kws-x1's semantics); SNIFF keeps the log and
+  shows **SNIFFER STOPPED - REBOOT** (r265). The I2C lease is released
+  first (r264), so the meter and accelerometer keep running.
+- **SNIFF screen**: head `SNIFF CC<n> RP<level> M:<count>`, then the last
+  seven messages. PROFILES and CABLE show `PASSTHROUGH: SINK OFF` while
+  the sniffer runs or waits.
+- **r268 crash fix**: a 24-character message row (any fixed request of
+  10 V or more, e.g. `SNK RQ1 FIX 15.00V 3.00A`) has no NUL, and the old
+  copy wrote index 24 — a bounds panic that froze the meter exactly as
+  the downstream sink requested its voltage. Rows are now drawn straight
+  from their 24 bytes, and the row lock is not held across the draw.
 
-The code is reverted to r239g (the device runs it); the passthrough
-remains a stock-firmware feature only until someone picks this up
-with hardware in hand.
+**Known limit:** on external power with the charger already attached at
+boot and no device, the FUSB302's power-on Rd has already made the
+charger turn VBUS on; that is indistinguishable from the VBUS-powered
+charger-only case, so the boot falls back to the sink. Attach the
+device first, or the charger after boot.
+
+**Bench verification (2026-12-03, r268)**: PC-powered boot with PD PASS
+ON logged `[pd] passthrough: listen only`, `[pd] sniff start FAIL e=O
+cc=00,00 u=1` and `[pd] sniff wait: no source, Rd off`; with the charger
+and a downstream USB tester (acting as PD sink/trigger) attached, the
+SNIFF screen showed `SNIFF CC1 RP3.0A M:27` and the exchanges oldest
+first — `SNK RQ3 FIX 15.00V 2.00A`, `SRC ACCEPT`, `SRC PS_RDY`, then
+`SNK RQ2 FIX 9.00V 3.00A`, `SRC ACCEPT`, `SRC PS_RDY`; a later 20 V
+contract showed on the meter's own VBUS reading (`vb=19977`). No
+freeze, no stall-watch dump and no I2C errors in the console. Screenshot: `shot-r268-sniff.png` (untracked).
+
+Facts kept from the earlier attempts (r226–r241): the FNB58 is
+**VBUS-powered** (kws-x1 is battery powered), so kws-x1's unconditional
+release-first boot does not transfer as is; the vendored orientation
+picks a CC only when exactly one CC carries an Rd-loaded Rp (the
+downstream device's Rd through the shared CC path); and the FUSB302's
+I2C toward 0x22 degraded on the bench in this mode once (timeouts
+writing SWITCHES0, the r239f wedge profile) — not seen with r268.
 
 ## Energy journal (r226)
 
@@ -931,10 +972,9 @@ SWD pins (PA13/PA14) are not needed and both images disable SWJ
 
 ## Roadmap
 
-1. PD passthrough sniffer: **not working** (see its section) — needs a
-   boot dispatch that honors the stored flag plus a release strategy
-   that keeps the VBUS-powered meter alive without a downstream
-   device.
+1. ~~PD passthrough sniffer~~ — working since r268 (see its section);
+   open: tell external power from VBUS power so a charger attached at
+   boot without a device can wait instead of falling back to the sink.
 2. ~~PD: the charger acknowledges Get_Source_Cap but never the
    Request~~ — resolved (the boot session completes contracts,
    r138–r179). ~~PD profiles screen / PPS~~ — shipped (r228–r237).
