@@ -570,6 +570,10 @@ pub struct Ui {
     /// r275: the PROTOCOL badge as last drawn (text + color); it redraws
     /// only on change (see draw_power).
     power_badge: Option<([u8; 24], u16)>,
+    /// r279: the x the POWER value and its MAX line were last drawn at
+    /// (they follow the voltage's first digit, see draw_power); 0 = not
+    /// drawn since the chrome.
+    power_x: u16,
     /// r242: the energy screen's structural gate (the cards + labels are
     /// static; the totals redraw live in place).
     energy_struct: u16,
@@ -907,6 +911,7 @@ impl Ui {
             cal_live: (0, 0, false),
             power_struct: u16::MAX,
             power_badge: None,
+            power_x: 0,
             energy_struct: u16::MAX,
             energy_note: (u16::MAX, false),
         }
@@ -1427,6 +1432,7 @@ impl Ui {
         // r242: the overview's and the energy screen's card chrome too.
         self.power_struct = u16::MAX;
         self.power_badge = None;
+        self.power_x = 0;
         self.energy_struct = u16::MAX;
         self.energy_note = (u16::MAX, false);
     }
@@ -3824,17 +3830,19 @@ impl Ui {
             card(lcd, 4, OV_V_Y, 315, OV_V_Y + 44, b"VOLTAGE", YELLOW).await;
             card(lcd, 4, OV_I_Y, 315, OV_I_Y + 44, b"CURRENT", CYAN).await;
             card(lcd, 4, OV_P_Y, 174, OV_P_Y + 48, b"POWER", GREEN).await;
-            card(lcd, 182, OV_P_Y, 315, OV_P_Y + 48, b"D+ D-", WHITE).await;
+            // r279: the D+/D- card without a label (its rows name it).
+            lcd.rounded_outline(182, OV_P_Y, 315, OV_P_Y + 48, 5, WHITE).await;
             card(lcd, 4, OV_S_Y, 315, OV_S_Y + 22, b"PROTOCOL", color).await;
             // The static captions: MAX beside each peak, the D+/D- row
-            // names.
+            // names (r279: centred in the unlabelled card, 8 px margins).
+            // The POWER card's MAX moves with its value (below).
             text(lcd, OV_PEAK_X, OV_V_Y + 9, b"MAX", 1, MAGENTA).await;
             text(lcd, OV_PEAK_X, OV_I_Y + 9, b"MAX", 1, MAGENTA).await;
-            text(lcd, 12, OV_P_Y + 35, b"MAX", 1, MAGENTA).await;
-            text(lcd, 192, OV_P_Y + 10, b"D+", 2, YELLOW).await;
-            text(lcd, 192, OV_P_Y + 28, b"D-", 2, CYAN).await;
+            text(lcd, 192, OV_P_Y + 8, b"D+", 2, YELLOW).await;
+            text(lcd, 192, OV_P_Y + 26, b"D-", 2, CYAN).await;
             self.power_struct = color;
             self.power_badge = None;
+            self.power_x = 0;
         }
         let peak_mv = crate::qc_task::PEAK_MV.load(Ordering::Relaxed);
         let peak_ua = crate::qc_task::PEAK_UA.load(Ordering::Relaxed);
@@ -3853,13 +3861,33 @@ impl Ui {
         // The peaks: scale 2, x 226..310 (7 x 12 px), under their MAX.
         field(lcd, OV_PEAK_X, OV_V_Y + 21, reading(peak_mv, b"V").bytes(), 7, true, 2, YELLOW).await;
         field(lcd, OV_PEAK_X, OV_I_Y + 21, reading(peak_ua, b"A").bytes(), 7, true, 2, CYAN).await;
-        // The power: scale 3, x 12..156 (8 x 18 px); its peak on the
-        // caption row below at scale 1 (x 36..90).
-        field(lcd, 12, OV_P_Y + 10, reading(mw.unsigned_abs(), b"W").bytes(), 8, true, 3, GREEN).await;
-        field(lcd, 36, OV_P_Y + 35, reading(peak_mw, b"W").bytes(), 9, true, 1, GREEN).await;
+        // r279: the power LEFT-aligned at the voltage's first digit — the
+        // voltage is right-aligned in 7 x 24 px cells from x 12, so its
+        // first digit sits at x 36 below 10 V ("5.000V") and at x 12 from
+        // 10 V ("20.000V"). Scale 3 (18 px cells): 7 cells from x 36
+        // (..162) or 8 from x 12 (..156), both inside the card (..174);
+        // an 8-character power ("100.000W") always starts at x 12. The
+        // MAX caption + the peak (scale 1) start at the same x on the row
+        // below. A change of x (the two grids don't overlap cell for
+        // cell) blanks the value band once first; otherwise the padded
+        // fields erase in place.
+        let pw = reading(mw.unsigned_abs(), b"W");
+        let px = if mv >= 10_000 || pw.bytes().len() > 7 {
+            12
+        } else {
+            36
+        };
+        if self.power_x != px {
+            lcd.fill_window(8, OV_P_Y + 10, 170, OV_P_Y + 44, BLACK).await;
+            text(lcd, px, OV_P_Y + 35, b"MAX", 1, MAGENTA).await;
+            self.power_x = px;
+        }
+        let cells = if px == 12 { 8 } else { 7 };
+        field(lcd, px, OV_P_Y + 10, pw.bytes(), cells, false, 3, GREEN).await;
+        field(lcd, px + 24, OV_P_Y + 35, reading(peak_mw, b"W").bytes(), 9, false, 1, GREEN).await;
         // The D+/D- taps (the QC task's 20 Hz reads): scale 2, x 226..298.
-        field(lcd, 226, OV_P_Y + 10, reading(dp, b"V").bytes(), 6, true, 2, YELLOW).await;
-        field(lcd, 226, OV_P_Y + 28, reading(dm, b"V").bytes(), 6, true, 2, CYAN).await;
+        field(lcd, 226, OV_P_Y + 8, reading(dp, b"V").bytes(), 6, true, 2, YELLOW).await;
+        field(lcd, 226, OV_P_Y + 26, reading(dm, b"V").bytes(), 6, true, 2, CYAN).await;
         // The badge text + the heartbeat square (kws-x1's STRIP_DOT).
         // r275: redrawn only when the badge (text or color) changes, as a
         // 23-cell field (x 12..150, inside the strip): the r242 erase +
