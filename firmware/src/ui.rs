@@ -592,6 +592,36 @@ async fn text(lcd: &mut Lcd, x: u16, y: u16, s: &[u8], scale: u8, color: u16) {
     lcd.draw_text(x, y, &buf, scale, color, BLACK).await;
 }
 
+/// r276: a text FIELD — `s` (up to a NUL) drawn as exactly `cells`
+/// opaque cells starting at `x`, left-aligned or right-aligned inside
+/// the field, so ONE draw both shows the new text and erases whatever
+/// a longer (or differently placed) previous string left there: the
+/// ripple screen's "< HOLD >" -> "< RUN >" left the old " >" behind
+/// (the double arrows). No fill_window first, so nothing blinks; the
+/// field must cover every position its text can take (`cells` >= the
+/// longest string; a longer `s` is drawn whole and widens the field).
+/// The field keeps a fixed 6*scale px grid from `x`, so stale glyphs
+/// always sit in cells the blanks repaint (draw_char leaves the gap
+/// column between cells untouched).
+async fn field(
+    lcd: &mut Lcd,
+    x: u16,
+    y: u16,
+    s: &[u8],
+    cells: usize,
+    right: bool,
+    scale: u8,
+    color: u16,
+) {
+    let mut buf = [b' '; 33];
+    let n = s.iter().position(|&c| c == 0).unwrap_or(s.len()).min(32);
+    let cells = cells.clamp(n, 32);
+    let at = if right { cells - n } else { 0 };
+    buf[at..at + n].copy_from_slice(&s[..n]);
+    buf[cells] = 0;
+    lcd.draw_text(x, y, &buf, scale, color, BLACK).await;
+}
+
 /// r224: kws-x1's labelled_outline — a 1 px rounded outline in `color`
 /// with `label` sitting ON the top edge, the edge cut away under it.
 async fn card(lcd: &mut Lcd, x0: u16, y0: u16, x1: u16, y1: u16, label: &[u8], color: u16) {
@@ -1545,8 +1575,9 @@ impl Ui {
     /// row is erased first — only the drawn glyphs repaint their cells,
     /// so a SHORTER hint left the previous one's tail (the 'rund' ghost
     /// class).
+    /// r276: one padded 26-cell field instead of the blank row followed by
+    /// the hint (the erase + redraw blinked the hint on every call).
     pub async fn draw_hint(&self, lcd: &mut Lcd) {
-        lcd.draw_text(8, 216, &[b' '; 26], 2, GRAY, BLACK).await;
         let hint: &[u8] = match self.screen {
             // r224: the overview's gestures (LR navigates, OK resets the
             // session peaks — kws-x1's hold-OK reset without long-press).
@@ -1619,7 +1650,7 @@ impl Ui {
             },
             _ => b"OK:TGT",
         };
-        lcd.draw_text(8, 216, hint, 2, GRAY, BLACK).await;
+        field(lcd, 8, 216, hint, 26, false, 2, GRAY).await;
     }
 
     /// r189: the QC screen — state, target, the measured line taps and
@@ -2333,7 +2364,10 @@ impl Ui {
             n += 1;
         }
         line[n] = 0;
-        text(lcd, 8, 34, &line, 3, YELLOW).await;
+        // r276: a fixed 12-cell field (8..224 at scale 3: "65535 mV p-p"
+        // is the longest) so a shorter value ("--", fewer digits) erases
+        // the old tail.
+        field(lcd, 8, 34, &line[..n], 12, false, 3, YELLOW).await;
 
         // RMS right-aligned on the same row (kws-x1's tenths format).
         let mut line = [0u8; 24];
@@ -2360,7 +2394,10 @@ impl Ui {
             n += 1;
         }
         line[n] = 0;
-        text(lcd, PLOT_RIGHT - 2 - n as u16 * 6, 40, &line, 1, WHITE).await;
+        // r276: right-aligned in a fixed 12-cell field ending at x=313
+        // ("RMS 6553.5mV" is the longest): the left padding erases a
+        // longer previous value's head (it used to move left and stay).
+        field(lcd, PLOT_RIGHT - 2 - 12 * 6, 40, &line[..n], 12, true, 1, WHITE).await;
 
         // r262: the plot is composed one pixel column at a time (grid,
         // spectrum bar, peak labels, envelope trace) and each column is
@@ -2573,8 +2610,10 @@ impl Ui {
         } else {
             lv.push(b"--.---V");
         }
-        lv.pad();
-        lcd.draw_text(8, BUS_Y, lv.bytes(), 2, WHITE, BLACK).await;
+        // r276: 8 cells (x 8..104), not Line12's 12: the 12-cell pad ran
+        // to x=152 and blanked the A value (drawn from x=104) on every
+        // redraw, which the A draw then restored (a blink).
+        field(lcd, 8, BUS_Y, lv.bytes(), 8, false, 2, WHITE).await;
         let mut la = Line12::new();
         if bus_fresh {
             let ua = cal.milliamps(cur_raw);
@@ -2584,8 +2623,10 @@ impl Ui {
         } else {
             la.push(b"--.---A");
         }
-        la.pad();
-        lcd.draw_text(104, BUS_Y, la.bytes(), 2, WHITE, BLACK).await;
+        // r276: 8 cells (x 104..200, "-10.000A" is the longest), clear
+        // of the scale field at x>=205 (the 12-cell pad reached x=248 and
+        // blanked the scale label's head every redraw).
+        field(lcd, 104, BUS_Y, la.bytes(), 8, false, 2, WHITE).await;
         let mut scratch = [0u8; 20];
         let mut n = 0;
         let auto = self.ripple_scale == Scale::Auto;
@@ -2635,11 +2676,16 @@ impl Ui {
         let focused = self.ripple_focus == Some(RippleFocus::Scale);
         let mut span = [0u8; 24];
         let sl = framed(&mut span, &scratch[..n], focused);
-        text(
+        // r276: right-aligned in a fixed 18-cell field (x 205..313;
+        // "< LOCK 500mV/div >" is the longest): a shorter label (focus
+        // off, AUTO -> RAW AUTO) used to leave the old "< " head behind.
+        field(
             lcd,
-            PLOT_RIGHT - 2 - sl as u16 * 6,
+            PLOT_RIGHT - 2 - 18 * 6,
             BUS_Y + 6,
-            &span,
+            &span[..sl],
+            18,
+            true,
             1,
             if focused { YELLOW } else { GRAY },
         )
@@ -2652,11 +2698,19 @@ impl Ui {
         let focused = self.ripple_focus == Some(RippleFocus::Capture);
         let mut span = [0u8; 24];
         let hl = framed(&mut span, hold_label, focused);
-        text(
+        // r276: the run/hold label, its 2-cell gap and the status share
+        // one fixed 21-cell band (x 8..134: "< HOLD >" 8 + 2 + the
+        // status's 11). The label draws with its gap as trailing blanks
+        // and the status fills the rest, so "< HOLD >" -> "< RUN >" no
+        // longer leaves the old " >" in the gap (the double arrows the
+        // user saw) and a status that moves left erases its old place.
+        field(
             lcd,
             8,
             STATUS_Y,
-            &span,
+            &span[..hl],
+            hl + 2,
+            false,
             1,
             if focused {
                 YELLOW
@@ -2677,13 +2731,13 @@ impl Ui {
             Some(r) if r.triggered => b"T",
             Some(_) => b" ",
         };
-        let mut cell = [b' '; 11];
-        cell[..status.len()].copy_from_slice(status);
-        text(
+        field(
             lcd,
             8 + hl as u16 * 6 + 12,
             STATUS_Y,
-            &cell,
+            status,
+            21 - (hl + 2).min(10),
+            false,
             1,
             if clipped || limited { ORANGE } else { GRAY },
         )
@@ -2707,11 +2761,16 @@ impl Ui {
         }
         let focused = self.ripple_focus == Some(RippleFocus::Time);
         let tl = framed(&mut span, &scratch[..n], focused);
-        text(
+        // r276: right-aligned in a fixed 14-cell field (x 229..313;
+        // "< ~500us/div >" is the longest): unfocusing used to leave the
+        // old "< " head.
+        field(
             lcd,
-            PLOT_RIGHT - 2 - tl as u16 * 6,
+            PLOT_RIGHT - 2 - 14 * 6,
             STATUS_Y,
-            &span,
+            &span[..tl],
+            14,
+            true,
             1,
             if focused { YELLOW } else { GRAY },
         )
@@ -3084,9 +3143,11 @@ impl Ui {
                 GREEN,
             ),
         ];
-        // Spread with equal gaps (kws-x1's widths/gap computation).
-        let mut x = 10u16;
-        for (now, mx, unit, color) in pairs {
+        // r276: three FIXED 12-cell slots (x 10, 112, 214). The old
+        // spread placed each pair after the previous one's text width,
+        // so a value growing or shrinking by a digit moved the next pairs
+        // and left their old glyphs in the 6 px past the 12-cell pad.
+        for (i, (now, mx, unit, color)) in pairs.into_iter().enumerate() {
             let mut l = Line12::new();
             for half in [now, mx] {
                 match half {
@@ -3095,10 +3156,7 @@ impl Ui {
                 }
             }
             l.push(unit);
-            let w = l.len as u16 * 6;
-            l.pad();
-            lcd.draw_text(x, 52, l.bytes(), 1, color, BLACK).await;
-            x += w + 12;
+            field(lcd, 10 + i as u16 * 102, 52, l.bytes(), 12, false, 1, color).await;
         }
 
         // The plot: y 84..204, x 4..315.
@@ -3128,20 +3186,32 @@ impl Ui {
             n += 1;
         }
         label[n] = 0;
+        // r276: the labels are drawn as padded opaque fields (no
+        // fill_window + text: the fill only covered the NEW label's box,
+        // so a shorter label left the old one's tail, and the fill blinked
+        // the label once a second). The scale label pads to 6 cells; the
+        // trace and window labels together always cover x 175..313: the
+        // window label exactly, the trace label right-aligned in the rest
+        // with the 2-cell gap as trailing blanks ("< VOLTAGE >" + gap +
+        // "2 MIN" is the widest pair). The PlotLabels spans stay the
+        // text's own boxes, so the columns repaint the blank padding.
         let sx = left + 2;
-        lcd.fill_window(sx, label_y, sx + n as u16 * 6 - 1, label_y + 6, BLACK).await;
-        text(lcd, sx, label_y, &label, 1, GRAY).await;
+        field(lcd, sx, label_y, &label[..n], 6, false, 1, GRAY).await;
         let mut span = [0u8; 24];
         let focused_window = self.graph_focus == Some(GraphFocus::Window);
         let focused_trace = self.graph_focus == Some(GraphFocus::Trace);
         let wl = framed(&mut span, self.graph_window.label().as_bytes(), focused_window);
         let wx = right - 2 - wl as u16 * 6;
-        lcd.fill_window(wx, label_y, wx + wl as u16 * 6 - 1, label_y + 6, BLACK).await;
-        text(lcd, wx, label_y, &span, 1, if focused_window { CYAN } else { GRAY }).await;
+        field(lcd, wx, label_y, &span[..wl], wl, false, 1, if focused_window { CYAN } else { GRAY })
+            .await;
         let tl = framed(&mut span, self.graph_trace.label().as_bytes(), focused_trace);
         let tx = wx - 12 - tl as u16 * 6;
-        lcd.fill_window(tx, label_y, tx + tl as u16 * 6 - 1, label_y + 6, BLACK).await;
-        text(lcd, tx, label_y, &span, 1, if focused_trace { color } else { GRAY }).await;
+        span[tl] = b' ';
+        span[tl + 1] = b' ';
+        let band = (23usize.saturating_sub(wl)).max(tl + 2);
+        let bx = wx - band as u16 * 6;
+        field(lcd, bx, label_y, &span[..tl + 2], band, true, 1, if focused_trace { color } else { GRAY })
+            .await;
         let labels = PlotLabels {
             y0: label_y,
             y1: label_y + 6,
@@ -3305,10 +3375,10 @@ impl Ui {
                     note = line;
                 }
             }
-            // The note's width varies (RAM ONLY / CHECKPOINT …) — the
-            // band is erased first so a shorter note leaves no tail.
-            lcd.fill_window(8, 202, 170, 212, BLACK).await;
-            lcd.draw_text(12, 220 - 16, &note, 1, GRAY, BLACK).await;
+            // The note's width varies (RAM ONLY / CHECKPOINT …). r276: a
+            // fixed 26-cell field (x 12..168, inside the old 8..170 erase
+            // band) instead of the band erase + draw.
+            field(lcd, 12, 220 - 16, &note, 26, false, 1, GRAY).await;
         }
     }
 
