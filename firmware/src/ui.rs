@@ -570,6 +570,9 @@ pub struct Ui {
     /// cards are static). force_repaint's u16::MAX forces the cards back
     /// after a screen entry or a shot.
     power_struct: u16,
+    /// r275: the PROTOCOL badge as last drawn (text + color); it redraws
+    /// only on change (see draw_power).
+    power_badge: Option<([u8; 24], u16)>,
     /// r242: the energy screen's structural gate (the cards + labels are
     /// static; the totals redraw live in place).
     energy_struct: u16,
@@ -855,6 +858,7 @@ impl Ui {
             cal_ident: u32::MAX,
             cal_live: (0, 0, false),
             power_struct: u16::MAX,
+            power_badge: None,
             energy_struct: u16::MAX,
             lines_struct: u16::MAX,
             energy_note: (u16::MAX, false),
@@ -914,7 +918,11 @@ impl Ui {
         // its row highlighted and the cursor open (one OK re-opens it, LR
         // walks to another protocol). Each page's own focused BACK is
         // handled above/below first, so this only sees unfocused pages.
-        if i == buttons::BACK
+        // r275: LEFT/RIGHT on an unfocused protocol page close it the same
+        // way (they used to fall through to next_screen and jump to the
+        // full screen beside TRIGGER). A focused page keeps its LR for its
+        // editor (page_focused gates this arm).
+        if matches!(i, buttons::BACK | buttons::LEFT | buttons::RIGHT)
             && let Some(protocol) = protocol_of(self.screen)
             && !self.page_focused()
         {
@@ -1371,6 +1379,7 @@ impl Ui {
         self.rec_live = (u32::MAX, u16::MAX);
         // r242: the overview's and the energy screen's card chrome too.
         self.power_struct = u16::MAX;
+        self.power_badge = None;
         self.energy_struct = u16::MAX;
         self.lines_struct = u16::MAX;
         self.energy_note = (u16::MAX, false);
@@ -3738,6 +3747,7 @@ impl Ui {
             // The protocol strip's chrome (kws-x1's protocol badge).
             card(lcd, 4, 162, 315, 188, b"PROTOCOL", color).await;
             self.power_struct = color;
+            self.power_badge = None;
         }
         // Live, in place: the three values (the padded opaque cells
         // erase their own band).
@@ -3753,23 +3763,35 @@ impl Ui {
         ];
         for (i, (v, unit, color)) in peaks.iter().enumerate() {
             // Right-aligned rows, clear of the label (kws-x1's PEAKS_*).
-            // r227: erase the row band INSIDE the card first — the old
-            // pad-to-12 pushed black cells past the right border.
+            // r275: left-padded to a fixed 9 cells ending at x=310
+            // (inside the card) and drawn opaque, with no band erase
+            // first (the r227 erase + redraw blinked the peaks on every
+            // meter sample).
             let y = 100 + i as u16 * 14;
-            lcd.fill_window(252, y, 310, y + 6, BLACK).await;
             let mut l = Line12::new();
             l.num_u32(*v, 3);
             l.push(*unit);
-            let w = l.len as u16 * 6;
-            lcd.draw_text(310 - w, y, l.bytes(), 1, *color, BLACK).await;
+            let n = l.len.min(9);
+            let mut row = [b' '; 10];
+            row[9 - n..9].copy_from_slice(&l.buf[..n]);
+            row[9] = 0;
+            lcd.draw_text(310 - 9 * 6, y, &row, 1, *color, BLACK).await;
         }
         // The badge text + the heartbeat square (kws-x1's STRIP_DOT).
-        // r242: the badge band is erased first — its width varies, and a
-        // shorter badge (USB after a PD contract) left the longer one's
-        // tail.
-        lcd.fill_window(8, 166, 170, 180, BLACK).await;
-        text(lcd, 12, 170, &badge, 1, color).await;
-        lcd.rounded_fill(300, 170, 308, 178, 2, color).await;
+        // r275: redrawn only when the badge (text or color) changes, and
+        // padded to 23 opaque cells (x 12..150, inside the strip) instead
+        // of erasing the band first. The r242 fill_window + text ran on
+        // EVERY meter sample, so the badge blanked and reappeared each
+        // tick: the overview's protocol/profile text flicker.
+        if self.power_badge != Some((badge, color)) {
+            let mut cells = [b' '; 24];
+            let n = badge.iter().position(|&c| c == 0).unwrap_or(23).min(23);
+            cells[..n].copy_from_slice(&badge[..n]);
+            cells[23] = 0;
+            lcd.draw_text(12, 170, &cells, 1, color, BLACK).await;
+            lcd.rounded_fill(300, 170, 308, 178, 2, color).await;
+            self.power_badge = Some((badge, color));
+        }
     }
 
     /// PD screen: the engine view (vendored fusb302-pd session). Redrawn
