@@ -1470,16 +1470,21 @@ impl Ui {
         };
         text(lcd, 8, 2, title, 3, accent).await;
         // r242: the four group pills are GONE (the user's request — the
-        // screens aren't grouped, they were pure decoration). The three
-        // page dots stay (the first is the screen's accent on its page).
-        let dots: [u16; 3] = if title.len() >= 10 {
-            [292, 303, 314]
-        } else {
-            [290, 302, 314]
-        };
-        for (i, &d) in dots.iter().enumerate() {
-            lcd.dot(d, 12, 5, if i == 0 && screen == Screen::Power { CYAN } else { RULE })
-                .await;
+        // screens aren't grouped, they were pure decoration).
+        // r288: the three decorative page dots are gone too (user
+        // request). SETTINGS uses that top-right slot for the firmware
+        // build tag (main.rs BUILD), right-aligned to the rule's end;
+        // every other screen leaves it empty.
+        // The font has no lowercase r, so the tag is shown upper-cased
+        // ("FW R288").
+        if screen == Screen::Settings {
+            let mut b = [0u8; 16];
+            let mut n = 0;
+            for &c in b"FW ".iter().chain(crate::BUILD.iter()).take(15) {
+                b[n] = c.to_ascii_uppercase();
+                n += 1;
+            }
+            text(lcd, 316 - n as u16 * 12, 6, &b[..n], 2, GRAY).await;
         }
         lcd.fill_window(4, 27, 315, 27, RULE).await;
         lcd.fill_window(8, 25, 8 + title.len() as u16 * 18 + 4, 27, accent).await;

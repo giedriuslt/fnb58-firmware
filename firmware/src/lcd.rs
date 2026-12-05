@@ -277,21 +277,6 @@ impl Lcd {
         }
     }
 
-    /// r224: a filled circle via row spans (the header's page dots).
-    pub async fn dot(&mut self, cx: u16, cy: u16, r: u16, color: u16) {
-        for dy in 0..=r {
-            let half = Self::isqrt(
-                u32::from(r) * u32::from(r) - u32::from(dy) * u32::from(dy),
-            ) as u16;
-            self.fill_window(cx - half, cy + dy, cx + half, cy + dy, color)
-                .await;
-            if dy > 0 {
-                self.fill_window(cx - half, cy - dy, cx + half, cy - dy, color)
-                    .await;
-            }
-        }
-    }
-
     /// One command byte (D/C low), CS toggled around it.
     async fn cmd(&mut self, cmd: u8) {
         let _ = self.spi.flush().await;
