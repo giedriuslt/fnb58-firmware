@@ -1415,6 +1415,12 @@ async fn main(spawner: Spawner) {
                     }
                     sender.push(&d[..n]);
                 }
+                Press::CalSkip => {
+                    // r273: RIGHT on a zero step — keep the applied zero
+                    // and go to the gain entry (gain-only recalibration).
+                    ui.cal_wizard.skip(cal_average.mean());
+                    sender.push(b"[cal] zero skipped\r\n");
+                }
                 Press::CalOk => {
                     // r221: the wizard's OK — take the zero, confirm the
                     // entry, or (the last step) apply and save the
@@ -1434,7 +1440,9 @@ async fn main(spawner: Spawner) {
                             settings::TONE_MUTED.load(Ordering::Relaxed),
                             cal,
                         );
-                        ui.enter(&mut lcd, Screen::Settings).await;
+                        // r273: back to the CAL landing (its cards show
+                        // the saved fields; the other page is one OK away).
+                        ui.enter(&mut lcd, Screen::Cal).await;
                     } else {
                         // Every outcome logs (no silent branches): the
                         // refusal's own message, or the step advance.
@@ -2570,7 +2578,7 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             let bus = qc_task::METER_BUS_RAW.load(Ordering::Relaxed);
             let cur = qc_task::METER_CUR_RAW.load(Ordering::Relaxed);
             let fresh = qc_task::METER_FRESH.load(Ordering::Relaxed);
-            let mut d = [0u8; 64];
+            let mut d = [0u8; 80];
             let mut n = 0;
             for &b in b"[cal] z=" {
                 d[n] = b;
@@ -2599,6 +2607,16 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 n += 1;
             }
             n = push_dec(&mut d, n, cal.voltage_ppm.unsigned_abs() as u32);
+            // r273: the voltage zero (µV).
+            for &b in b" zv=" {
+                d[n] = b;
+                n += 1;
+            }
+            if cal.zero_uv < 0 {
+                d[n] = b'-';
+                n += 1;
+            }
+            n = push_dec(&mut d, n, cal.zero_uv.unsigned_abs() as u32);
             for &b in b" raw=" {
                 d[n] = b;
                 n += 1;

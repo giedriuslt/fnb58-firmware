@@ -83,8 +83,9 @@ pub enum Screen {
     /// shown value, OK saves it to the external-flash store).
     Settings,
     /// r221: the calibration wizard (kws-x1's Calibration page as a
-    /// screen of its own — zero current, then the current and voltage
-    /// entries; OK walks the steps, leaving abandons the wizard).
+    /// screen of its own). r273: two subpages, VOLTAGE (zero with the
+    /// input shorted, then the gain entry) and CURRENT (zero with no
+    /// load, then the gain entry); OK picks one, leaving abandons it.
     Cal,
 }
 
@@ -214,6 +215,9 @@ pub enum Press {
     /// r221: the calibration screen's OK — take the zero / confirm the
     /// entry / apply the finished calibration.
     CalOk,
+    /// r273: RIGHT on a calibration zero step — skip it (keep the
+    /// applied zero) and go to the gain entry.
+    CalSkip,
     /// r226: the settings page's row cursor (Idle -> Row mode).
     SetRow(i16),
     /// r227: the graph's focused value (trace, or the time window).
@@ -546,6 +550,11 @@ pub struct Ui {
     /// the screen is the landing (LEFT/RIGHT navigate, OK enters).
     pub cal_wizard: Wizard,
     pub cal_active: bool,
+    /// r273: the landing's subpage picker — `cal_picking` while LR
+    /// chooses between the VOLTAGE and CURRENT cards, `cal_pick` the
+    /// highlighted one (kept while its wizard runs: BACK returns to it).
+    cal_picking: bool,
+    cal_pick: Quantity,
     /// r221: the calibration body's identity (step + entry + refusal —
     /// a change redraws the body) and the last-drawn live register pair
     /// (a change updates the zero box / NOW row in place).
@@ -588,6 +597,14 @@ async fn card(lcd: &mut Lcd, x0: u16, y0: u16, x1: u16, y1: u16, label: &[u8], c
     let lx = x0 + 8;
     lcd.fill_window(lx - 3, y0, lx + lw + 2, y0, BLACK).await;
     text(lcd, lx, y0 - 3, label, 1, color).await;
+}
+
+/// r273: the CAL landing's card tops: VOLTAGE above, CURRENT below.
+fn cal_card_y(quantity: Quantity) -> u16 {
+    match quantity {
+        Quantity::Voltage => 38,
+        Quantity::Current => 126,
+    }
 }
 
 /// r224: a card's value — the number with 3 decimals and the unit glued
@@ -831,8 +848,10 @@ impl Ui {
             set_row: 0,
             set_energy: 0,
             set_passthrough: false,
-            cal_wizard: Wizard::new(Calibration::default()),
+            cal_wizard: Wizard::new(Calibration::default(), Quantity::Voltage),
             cal_active: false,
+            cal_picking: false,
+            cal_pick: Quantity::Voltage,
             cal_ident: u32::MAX,
             cal_live: (0, 0, false),
             power_struct: u16::MAX,
@@ -980,23 +999,47 @@ impl Ui {
         // RUNNING — OK enters the wizard (kws-x1's settings-row OK),
         // then LR adjusts, OK takes the zero/confirms/finishes, and
         // BACK cancels back to the landing.
+        // r273: OK on the landing opens the subpage picker (LR moves
+        // between the VOLTAGE and CURRENT cards, OK starts that page,
+        // BACK leaves); in a page RIGHT on the zero step skips it, BACK
+        // returns to the picker.
         if self.screen == Screen::Cal {
             match i {
+                buttons::RIGHT if self.cal_active && self.cal_wizard.step == Step::Zero => {
+                    return Press::CalSkip;
+                }
                 buttons::LEFT | buttons::RIGHT if self.cal_active => {
                     return Press::CalAdjust(if i == buttons::RIGHT { 1 } else { -1 });
+                }
+                buttons::LEFT | buttons::RIGHT if self.cal_picking => {
+                    self.cal_pick = match self.cal_pick {
+                        Quantity::Voltage => Quantity::Current,
+                        Quantity::Current => Quantity::Voltage,
+                    };
+                    return Press::Hint;
                 }
                 buttons::OK => {
                     if self.cal_active {
                         return Press::CalOk;
                     }
-                    self.cal_active = true;
-                    self.cal_wizard = Wizard::new(crate::settings::applied());
-                    self.cal_ident = u32::MAX;
+                    if self.cal_picking {
+                        self.cal_active = true;
+                        self.cal_wizard =
+                            Wizard::new(crate::settings::applied(), self.cal_pick);
+                        self.cal_ident = u32::MAX;
+                    } else {
+                        self.cal_picking = true;
+                        self.cal_pick = Quantity::Voltage;
+                    }
                     return Press::Hint;
                 }
                 buttons::BACK if self.cal_active => {
                     self.cal_active = false;
                     self.cal_ident = u32::MAX;
+                    return Press::Hint;
+                }
+                buttons::BACK if self.cal_picking => {
+                    self.cal_picking = false;
                     return Press::Hint;
                 }
                 _ => {}
@@ -1475,6 +1518,7 @@ impl Ui {
         self.screen = screen;
         self.selecting = false;
         self.cal_active = false;
+        self.cal_picking = false;
         // Force the next screen-specific redraw.
         self.force_repaint();
         crate::ripple::LIVE.store(
@@ -1547,17 +1591,11 @@ impl Ui {
             // r221: the calibration steps' gesture lines (kws-x1's
             // hints; the FNB58 font has no '<'/'>' so LR:ADJ stands in
             // for the angle brackets). r226: the landing's OK enters.
+            Screen::Cal if self.cal_picking && !self.cal_active => b"LR:PICK OK:GO BK:X",
             Screen::Cal if !self.cal_active => b"OK:CAL",
             Screen::Cal => match self.cal_wizard.step {
-                Step::Zero => b"OK:0 BK:X",
-                Step::Entry {
-                    quantity: Quantity::Current,
-                    ..
-                } => b"LR:ADJ OK:SET BK:X",
-                Step::Entry {
-                    quantity: Quantity::Voltage,
-                    ..
-                } => b"LR:ADJ OK:SAVE BK:X",
+                Step::Zero => b"OK:ZERO R:SKIP BK:X",
+                Step::Entry { .. } => b"LR:ADJ OK:SAVE BK:X",
             },
             Screen::Ripple => match self.ripple_focus {
                 None => b"OK:SET",
@@ -2774,79 +2812,103 @@ impl Ui {
     /// the applied calibration's three fields in a card, OK enters.
     pub async fn draw_cal(&mut self, lcd: &mut Lcd) {
         use core::sync::atomic::Ordering;
-        if !self.cal_active {
-            if self.cal_ident != 0 {
-                self.cal_ident = 0;
-                lcd.fill_window(0, 32, 319, 210, BLACK).await;
-                let cal = crate::settings::applied();
-                card(lcd, 4, 34, 315, 134, b"APPLIED", CYAN).await;
-                let rows: [(i32, &[u8]); 3] = [
-                    (cal.zero_ua, b"0 CUR"),
-                    (cal.current_ppm, b"CUR PPM"),
-                    (cal.voltage_ppm, b"V PPM"),
-                ];
-                for (i, (v, label)) in rows.iter().enumerate() {
-                    let y = 50 + i as u16 * 26;
-                    let mut l = Line12::new();
-                    l.push(*label);
-                    l.pad();
-                    lcd.draw_text(12, y, l.bytes(), 2, GRAY, BLACK).await;
-                    let mut v2 = Line12::new();
-                    v2.sign(*v < 0);
-                    v2.num_u32(v.unsigned_abs(), 0);
-                    // r227: the cell bound keeps the erase band inside the
-                    // card (the pad-to-12 overshot its right border).
-                    while v2.len < 9 {
-                        v2.push(b" ");
-                    }
-                    lcd.draw_text(200, y, v2.bytes(), 2, WHITE, BLACK).await;
-                }
-                self.draw_hint(lcd).await;
-            }
-            return;
-        }
         let bus = crate::qc_task::METER_BUS_RAW.load(Ordering::Relaxed);
         let cur = crate::qc_task::METER_CUR_RAW.load(Ordering::Relaxed);
         let fresh = crate::qc_task::METER_FRESH.load(Ordering::Relaxed);
+        if !self.cal_active {
+            // r273: the landing — a VOLTAGE and a CURRENT card, each with
+            // its applied zero and gain and the live calibrated reading;
+            // the picked card is yellow while the picker runs.
+            let ident = 0x8000_0000
+                | u32::from(self.cal_picking) << 1
+                | u32::from(self.cal_pick == Quantity::Current);
+            if ident != self.cal_ident {
+                self.cal_ident = ident;
+                lcd.fill_window(0, 32, 319, 210, BLACK).await;
+                let cal = crate::settings::applied();
+                for quantity in [Quantity::Voltage, Quantity::Current] {
+                    let y0 = cal_card_y(quantity);
+                    let color = if self.cal_picking && self.cal_pick == quantity {
+                        YELLOW
+                    } else {
+                        CYAN
+                    };
+                    let (label, zero_label, zero, gain): (&[u8], &[u8], i32, i32) =
+                        match quantity {
+                            Quantity::Voltage => {
+                                (b"VOLTAGE", b"ZERO MV", cal.zero_uv, cal.voltage_ppm)
+                            }
+                            Quantity::Current => {
+                                (b"CURRENT", b"ZERO MA", cal.zero_ua, cal.current_ppm)
+                            }
+                        };
+                    card(lcd, 4, y0, 315, y0 + 82, label, color).await;
+                    let rows: [(&[u8], i32, usize); 2] =
+                        [(zero_label, zero, 3), (b"GAIN PPM", gain, 0)];
+                    for (k, (label, v, dec)) in rows.iter().enumerate() {
+                        let y = y0 + 10 + k as u16 * 22;
+                        text(lcd, 12, y, label, 2, GRAY).await;
+                        let mut l = Line12::new();
+                        l.sign(*v < 0);
+                        l.num_u32(v.unsigned_abs(), *dec);
+                        // The cell bound keeps the erase band inside the card.
+                        while l.len < 9 {
+                            l.push(b" ");
+                        }
+                        lcd.draw_text(200, y, l.bytes(), 2, WHITE, BLACK).await;
+                    }
+                    text(lcd, 12, y0 + 54, b"NOW", 2, GRAY).await;
+                }
+                self.draw_cal_landing_now(lcd, bus, cur, fresh).await;
+                self.draw_hint(lcd).await;
+            } else if (bus, cur, fresh) != self.cal_live {
+                self.draw_cal_landing_now(lcd, bus, cur, fresh).await;
+            }
+            return;
+        }
         let wizard = self.cal_wizard;
         let entered = wizard.step.entered();
-        // Identity fields: the step in 0..8, the entry value in 8..26
-        // (a bus reading reaches 81919 mV — 17 bits), the refusal above
-        // bit 26 (no aliasing: 81919 << 8 < 2^25 <= 1 << 26).
-        let ident = match wizard.step {
-            Step::Zero => 0u32,
-            Step::Entry {
-                quantity: Quantity::Current,
-                ..
-            } => 1u32,
-            Step::Entry {
-                quantity: Quantity::Voltage,
-                ..
-            } => 2u32,
-        } | (entered.unwrap_or(0xFFFF)) << 8
+        // Identity fields: the page and step in 0..8, the entry value in
+        // 8..26 (a bus reading reaches 81919 mV — 17 bits), the refusal
+        // above bit 26 (no aliasing: 81919 << 8 < 2^25 <= 1 << 26).
+        let zero = wizard.step == Step::Zero;
+        let voltage = wizard.quantity == Quantity::Voltage;
+        let ident = u32::from(!zero) | u32::from(!voltage) << 1
+            | (entered.unwrap_or(0xFFFF)) << 8
             | (wizard.refusal.map(|r| r as u32 + 1).unwrap_or(0)) << 26;
         let live_changed = (bus, cur, fresh) != self.cal_live;
-        let zero = wizard.step == Step::Zero;
-        let voltage = matches!(
-            wizard.step,
-            Step::Entry {
-                quantity: Quantity::Voltage,
-                ..
-            }
-        );
         if ident != self.cal_ident {
             self.cal_ident = ident;
             self.cal_live = (bus, cur, fresh);
             lcd.fill_window(0, 32, 319, 210, BLACK).await;
-            let (title, detail): (&[u8], &[u8]) = if zero {
-                (b"1/3 0 CURRENT", b"UNPLUG LOAD KEEP PWR")
-            } else if voltage {
-                (b"3/3 VOLTAGE", b"ENTER METER VOLTS")
-            } else {
-                (b"2/3 CURRENT", b"STEADY LOAD: METER A")
+            // Title, what to do, and (scale 1) the condition the step
+            // needs — the voltage gain wants little load: a current
+            // through the shunt/traces drops the sensed bus voltage.
+            let (title, detail, note): (&[u8], &[u8], &[u8]) = match (voltage, zero) {
+                (true, true) => (
+                    b"V 1/2 ZERO",
+                    b"SHORT INPUT  EXT PWR",
+                    b"POWER THE METER FROM ITS OWN USB-C PORT",
+                ),
+                (true, false) => (
+                    b"V 2/2 GAIN",
+                    b"ENTER METER VOLTS",
+                    b"4V OR MORE  LOAD UNDER 0.1A",
+                ),
+                (false, true) => (
+                    b"A 1/2 ZERO",
+                    b"UNPLUG LOAD KEEP PWR",
+                    b"INPUT AT ITS USUAL VOLTAGE  NO LOAD",
+                ),
+                (false, false) => (
+                    b"A 2/2 GAIN",
+                    b"STEADY LOAD: METER A",
+                    b"0.5A OR MORE",
+                ),
             };
             text(lcd, 8, 48, title, 2, YELLOW).await;
             text(lcd, 8, 78, detail, 2, WHITE).await;
+            text(lcd, 8, 98, note, 1, GRAY).await;
             text(lcd, 8, 112, if zero { b"THIS METER" } else { b"YOUR METER" }, 1, GRAY).await;
             if let Some(refusal) = wizard.refusal {
                 text(lcd, 8, 192, refusal.message().as_bytes(), 2, ORANGE).await;
@@ -2870,6 +2932,33 @@ impl Ui {
         }
     }
 
+    /// r273: the landing cards' NOW rows — the live reading through the
+    /// applied calibration at 0.1 mV / 0.1 mA (the zero's effect shows:
+    /// a shorted input reads 0.0000 V once zeroed). Fixed-width overdraw.
+    async fn draw_cal_landing_now(&mut self, lcd: &mut Lcd, bus: u16, cur: u16, fresh: bool) {
+        self.cal_live = (bus, cur, fresh);
+        let cal = crate::settings::applied();
+        for quantity in [Quantity::Voltage, Quantity::Current] {
+            let mut l = Line12::new();
+            if fresh {
+                let (value, unit): (i64, &[u8]) = match quantity {
+                    Quantity::Voltage => (cal.microvolts(bus), b" V"),
+                    Quantity::Current => (cal.microamps(cur), b" A"),
+                };
+                l.sign(value < 0);
+                l.num_u32((value.unsigned_abs() / 100) as u32, 4);
+                l.push(unit);
+            } else {
+                l.push(if quantity == Quantity::Voltage { b"-.---- V" } else { b"-.---- A" });
+            }
+            while l.len < 9 {
+                l.push(b" ");
+            }
+            lcd.draw_text(200, cal_card_y(quantity) + 54, l.bytes(), 2, WHITE, BLACK)
+                .await;
+        }
+    }
+
     /// The calibration value box (y=126, scale 3): the zero step's live
     /// current or the entry's entered value, "X.XXX A/V"; "-.---" when
     /// nothing to show. Fixed-width overdraw (Line12::pad).
@@ -2882,25 +2971,24 @@ impl Ui {
         cur: u16,
         fresh: bool,
     ) {
-        let voltage = matches!(
-            wizard.step,
-            Step::Entry {
-                quantity: Quantity::Voltage,
-                ..
-            }
-        );
+        let voltage = wizard.quantity == Quantity::Voltage;
         let unit: &[u8] = if voltage { b" V" } else { b" A" };
         let mut line = Line12::new();
         if let Some(value) = entered {
             line.num_u32(value, 3);
             line.push(unit);
         } else if wizard.step == Step::Zero {
-            // This meter's live current through the pending calibration.
-            if fresh {
+            // This meter's live reading through the pending calibration:
+            // r273 — the voltage zero in mV with µV digits (the offset
+            // is a few 1.25 mV register steps).
+            if !fresh {
+                line.push(if voltage { &b"-.--- MV"[..] } else { &b"-.--- A"[..] });
+            } else if voltage {
+                line.num_u32(wizard.pending.microvolts(_bus) as u32, 3);
+                line.push(b" MV");
+            } else {
                 line.num_u32(wizard.pending.milliamps(cur).unsigned_abs(), 3);
                 line.push(b" A");
-            } else {
-                line.push(b"-.--- A");
             }
         } else {
             line.push(b"-.---");
@@ -2915,13 +3003,7 @@ impl Ui {
     /// the user can see the entry and the meter at once (kws-x1's
     /// "This meter now" line). Fixed-width overdraw.
     async fn draw_cal_now(&self, lcd: &mut Lcd, wizard: Wizard, bus: u16, cur: u16, fresh: bool) {
-        let voltage = matches!(
-            wizard.step,
-            Step::Entry {
-                quantity: Quantity::Voltage,
-                ..
-            }
-        );
+        let voltage = wizard.quantity == Quantity::Voltage;
         let mut line = Line12::new();
         line.push(b"NOW ");
         if fresh {

@@ -379,6 +379,7 @@ mod tests {
             zero_ua: -2_500,
             current_ppm: 8_000,
             voltage_ppm: -1_000,
+            zero_uv: 3_750,
         };
         let records: Vec<(u32, u32)> = cal
             .records()
@@ -387,7 +388,7 @@ mod tests {
             .chain([(dim, !dim)])
             .collect();
         let (state, _) =
-            scan_records(records.into_iter(), ScanState::default(), FIRST + 4 * RECORD);
+            scan_records(records.into_iter(), ScanState::default(), FIRST + 5 * RECORD);
         assert_eq!(state.dim, Some(5));
         assert_eq!(state.cal.calibration(), cal);
         // A newer (later-scanned) calibration record overrides.
@@ -402,7 +403,7 @@ mod tests {
             .chain(newer.records().iter().map(|&w| (w, !w)))
             .collect();
         let (state, _) =
-            scan_records(records.into_iter(), ScanState::default(), FIRST + 6 * RECORD);
+            scan_records(records.into_iter(), ScanState::default(), FIRST + 8 * RECORD);
         assert_eq!(state.cal.calibration(), newer);
         // Carried across sectors: a later scan merges over the earlier
         // findings (the zero field only in the older sector survives).

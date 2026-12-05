@@ -22,6 +22,15 @@
 //!   user-confirmed 10 mOhm (2x20 mOhm parallel), the register maps the
 //!   shunt register 1:1, and the span is ±8.19 A — the full range with
 //!   margin. CAL=2560 (200 µA) was rejected: it clips at 6.55 A;
+//! - r273: a bus-voltage zero as well. The FNB58 runs from its own
+//!   USB-C power port, so the measured input can be shorted to 0 V
+//!   while the meter keeps reading: the Bus Voltage register's offset
+//!   (the user's shorted input read 3 counts = 3.75 mV) is measured
+//!   and subtracted like the current zero. The calibration is split in
+//!   two independent pages, voltage (zero, gain) and current (zero,
+//!   gain) — the INA226's bus and shunt channels share no correction:
+//!   the CAL register scales only the current/power registers, and this
+//!   firmware derives power from the two calibrated readings;
 //! - kws-x1's zero step is a HELD OK with a plain OK skipping it; the
 //!   FNB58 has no long-press support (r199), so [`Wizard::ok`] on the
 //!   zero step takes the zero directly and stays on refusal.
@@ -43,6 +52,11 @@ pub const MAX_CORRECTION_PPM: i64 = 50_000;
 /// offset across this board's 10 mOhm shunt (1 mA), rounded up to
 /// kws-x1's 20 mA — more current than this is a load, not an offset.
 pub const MAX_ZERO_UA: i64 = 20_000;
+/// r273: largest bus-voltage zero: 20 mV = 16 register counts, a few
+/// times the INA226's specified bus offset — more than this on a
+/// shorted input is a voltage, not an offset (or the input is not
+/// shorted).
+pub const MAX_ZERO_UV: i64 = 20_000;
 /// Least current a current correction is taken at: 0.5 A, where one
 /// 0.05 mA register step is 0.01%.
 pub const MIN_LOAD_UA: i64 = 500_000;
@@ -62,6 +76,9 @@ pub struct Calibration {
     /// Current and bus voltage gain corrections, in ppm.
     pub current_ppm: i32,
     pub voltage_ppm: i32,
+    /// r273: bus voltage read with the input shorted, in µV, subtracted
+    /// first (before the voltage gain); readings never go below 0 V.
+    pub zero_uv: i32,
 }
 
 /// `value` scaled by `ppm`, no unit change (the µV/µA-level variant the
@@ -92,9 +109,16 @@ fn correction(measured: i64, target: i64) -> Result<i32, Refusal> {
 }
 
 impl Calibration {
+    /// The bus reading in µV less the zero, never below 0 V (the Bus
+    /// Voltage register is unsigned: a zero above the reading means no
+    /// voltage, not a negative one).
+    fn bus_uv(self, uv: i64) -> i64 {
+        (uv - i64::from(self.zero_uv)).max(0)
+    }
+
     /// Bus voltage in mV from the Bus Voltage register.
     pub fn millivolts(self, raw: u16) -> u32 {
-        scaled_milli(i64::from(raw) * BUS_LSB_UV, self.voltage_ppm) as u32
+        scaled_milli(self.bus_uv(i64::from(raw) * BUS_LSB_UV), self.voltage_ppm) as u32
     }
 
     /// Current in mA from the two's complement Current register (INA
@@ -108,7 +132,7 @@ impl Calibration {
     /// (the OpenFNB58 report path; the display's mV truncates 1.25 mV
     /// register steps to 1 mV).
     pub fn microvolts(self, raw: u16) -> i64 {
-        scaled(i64::from(raw) * BUS_LSB_UV, self.voltage_ppm)
+        scaled(self.bus_uv(i64::from(raw) * BUS_LSB_UV), self.voltage_ppm)
     }
 
     /// Current in µA, calibrated at the register's native resolution.
@@ -126,7 +150,13 @@ impl Calibration {
 
     /// The averaged bus voltage in mV, as this calibration shows it.
     pub fn mean_millivolts(self, mean: Mean) -> u32 {
-        scaled_milli(mean.uv, self.voltage_ppm) as u32
+        scaled_milli(self.bus_uv(mean.uv), self.voltage_ppm) as u32
+    }
+
+    /// r273: the averaged bus voltage in µV, as this calibration shows
+    /// it (the voltage zero step's live value — sub-mV detail).
+    pub fn mean_microvolts(self, mean: Mean) -> u32 {
+        scaled(self.bus_uv(mean.uv), self.voltage_ppm) as u32
     }
 
     /// Take `mean`, read with nothing drawing current, as the zero.
@@ -136,6 +166,17 @@ impl Calibration {
         }
         Ok(Self {
             zero_ua: mean.ua as i32,
+            ..self
+        })
+    }
+
+    /// r273: take `mean`, read with the input shorted, as the voltage zero.
+    pub fn voltage_zeroed(self, mean: Mean) -> Result<Self, Refusal> {
+        if mean.uv > MAX_ZERO_UV {
+            return Err(Refusal::Voltage);
+        }
+        Ok(Self {
+            zero_uv: mean.uv as i32,
             ..self
         })
     }
@@ -154,18 +195,19 @@ impl Calibration {
 
     /// Correct the bus voltage so `mean` shows as `target_mv`.
     pub fn voltage_matched(self, mean: Mean, target_mv: u32) -> Result<Self, Refusal> {
-        if mean.uv < MIN_BUS_UV {
+        let measured = self.bus_uv(mean.uv);
+        if measured < MIN_BUS_UV {
             return Err(Refusal::NoVoltage);
         }
         Ok(Self {
-            voltage_ppm: correction(mean.uv, i64::from(target_mv) * 1000)?,
+            voltage_ppm: correction(measured, i64::from(target_mv) * 1000)?,
             ..self
         })
     }
 
     /// One settings record per field, see [`Found::read`].
     pub fn records(self) -> [u32; FIELDS] {
-        let values = [self.zero_ua, self.current_ppm, self.voltage_ppm];
+        let values = [self.zero_ua, self.current_ppm, self.voltage_ppm, self.zero_uv];
         core::array::from_fn(|field| {
             RECORD_TAG << 24 | (field as u32) << FIELD_SHIFT | values[field] as u32 & VALUE_MASK
         })
@@ -182,6 +224,8 @@ pub enum Refusal {
     NoReading,
     /// Zero: more current flows than an offset explains.
     Load,
+    /// r273: voltage zero: more on the bus than an offset explains.
+    Voltage,
     /// Current: too little flows to correct it precisely.
     NoLoad,
     /// Voltage: too little on the bus to correct it precisely.
@@ -197,6 +241,7 @@ impl Refusal {
         match self {
             Self::NoReading => "NO STEADY READ YET",
             Self::Load => "CURRENT FLOWS: UNPLUG",
+            Self::Voltage => "VOLTS ON INPUT: SHORT",
             Self::NoLoad => "NEEDS 0.5A OR MORE",
             Self::NoVoltage => "NEEDS 4V OR MORE",
             Self::OutOfRange => "OVER 5 OUT OF RANGE",
@@ -253,8 +298,10 @@ impl Average {
     }
 }
 
-/// Calibration fields, each its own record: zero, current, voltage.
-pub const FIELDS: usize = 3;
+/// Calibration fields, each its own record: zero, current, voltage, and
+/// (r273) the voltage zero — field 3, the last the 2-bit index holds.
+/// Pre-r273 firmware skips its record (field >= their FIELDS).
+pub const FIELDS: usize = 4;
 /// Record tag in the top byte, distinct from the settings word's, so
 /// firmware without calibration skips these records.
 const RECORD_TAG: u32 = 0xca;
@@ -291,11 +338,12 @@ impl Found {
     }
 
     pub fn calibration(self) -> Calibration {
-        let [zero_ua, current_ppm, voltage_ppm] = self.0.map(|field| field.unwrap_or(0));
+        let [zero_ua, current_ppm, voltage_ppm, zero_uv] = self.0.map(|field| field.unwrap_or(0));
         Calibration {
             zero_ua,
             current_ppm,
             voltage_ppm,
+            zero_uv,
         }
     }
 }
@@ -307,10 +355,11 @@ pub enum Quantity {
     Voltage,
 }
 
-/// A calibration step, in order; each can be skipped.
+/// A calibration page's step, in order: the zero, then the gain entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// OK with nothing drawing current.
+    /// OK with nothing drawing current (the current page) or with the
+    /// input shorted (the voltage page); RIGHT skips it.
     Zero,
     /// Left/Right move this meter's averaged reading at the step's start
     /// (`None` without one) by `adjust`, in mA or mV, to the reference
@@ -342,11 +391,15 @@ impl Step {
 const ENTRY_STEP: i32 = 1;
 const ENTRY_REPEAT: i32 = 10;
 
-/// The calibration steps in progress: nothing is applied until the last
-/// OK (kws-x1's Wizard; the FNB58's zero step folds the hold-OK into a
-/// plain OK — no long-press support, r199).
+/// One calibration page in progress — r273 splits kws-x1's single
+/// zero/current/voltage wizard into a voltage page and a current page,
+/// each a zero step then a gain entry, touching only its own two
+/// fields (the INA226's bus and shunt channels share no correction).
+/// Nothing is applied until the entry's OK.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Wizard {
+    /// Which page: the fields it changes.
+    pub quantity: Quantity,
     pub step: Step,
     /// The calibration so far, applied once the steps finish.
     pub pending: Calibration,
@@ -355,25 +408,25 @@ pub struct Wizard {
 }
 
 impl Wizard {
-    pub fn new(calibration: Calibration) -> Self {
+    pub fn new(calibration: Calibration, quantity: Quantity) -> Self {
         Self {
+            quantity,
             step: Step::Zero,
             pending: calibration,
             refusal: None,
         }
     }
 
-    /// OK. On the zero step, take the zero (kws-x1's hold-OK; their
-    /// plain-OK skip has no FNB58 gesture) and go on — a refusal stays
-    /// on the step with its message. On an entry step: keep an unchanged
-    /// value, else take the entered one, and go on. Returns the
-    /// calibration once the last step is done.
+    /// OK. On the zero step, take the zero and go on — a refusal stays
+    /// on the step with its message. On the entry step: keep an
+    /// unchanged value, else take the entered one, and finish. Returns
+    /// the calibration once the page is done.
     pub fn ok(&mut self, mean: Option<Mean>) -> Option<Calibration> {
         if self.step == Step::Zero {
-            match mean
-                .ok_or(Refusal::NoReading)
-                .and_then(|mean| self.pending.zeroed(mean))
-            {
+            match mean.ok_or(Refusal::NoReading).and_then(|mean| match self.quantity {
+                Quantity::Current => self.pending.zeroed(mean),
+                Quantity::Voltage => self.pending.voltage_zeroed(mean),
+            }) {
                 Ok(zeroed) => {
                     self.pending = zeroed;
                     self.next(mean);
@@ -382,10 +435,7 @@ impl Wizard {
             }
             return None;
         }
-        let Step::Entry {
-            quantity, adjust, ..
-        } = self.step
-        else {
+        let Step::Entry { adjust, .. } = self.step else {
             // Unreachable by construction (Zero is handled above); refuse
             // to panic on-device (panic = abort = a dead screen).
             return None;
@@ -393,7 +443,7 @@ impl Wizard {
         if let Some(target) = self.step.entered().filter(|_| adjust != 0) {
             let matched = mean
                 .ok_or(Refusal::NoReading)
-                .and_then(|mean| match quantity {
+                .and_then(|mean| match self.quantity {
                     Quantity::Current => self.pending.current_matched(mean, target),
                     Quantity::Voltage => self.pending.voltage_matched(mean, target),
                 });
@@ -405,11 +455,15 @@ impl Wizard {
                 }
             }
         }
-        if quantity == Quantity::Voltage {
-            return Some(self.pending);
+        Some(self.pending)
+    }
+
+    /// r273: skip the zero step, keeping the applied zero (a gain-only
+    /// recalibration needs no short / unplugged load). No-op elsewhere.
+    pub fn skip(&mut self, mean: Option<Mean>) {
+        if self.step == Step::Zero {
+            self.next(mean);
         }
-        self.next(mean);
-        None
     }
 
     /// Left (`forward` false) or Right; `repeat` for the held-button
@@ -428,13 +482,11 @@ impl Wizard {
         }
     }
 
-    /// The following step, starting from this meter's averaged reading.
+    /// The entry step, starting from this meter's averaged reading
+    /// through the pending (just-zeroed) calibration.
     fn next(&mut self, mean: Option<Mean>) {
         let pending = self.pending;
-        let quantity = match self.step {
-            Step::Zero => Quantity::Current,
-            Step::Entry { .. } => Quantity::Voltage,
-        };
+        let quantity = self.quantity;
         self.refusal = None;
         self.step = Step::Entry {
             quantity,
@@ -471,6 +523,7 @@ mod tests {
             zero_ua: -2_500,
             current_ppm: 8_000,
             voltage_ppm: -1_000,
+            zero_uv: 3_750,
         };
         for raw in [0u16, 1, 4001, 16000, 0x7fff, 0xfffe] {
             assert_eq!(
@@ -486,86 +539,130 @@ mod tests {
     }
 
     #[test]
-    fn steps_correct_a_reading_and_keep_skipped_ones() {
+    fn current_page_zeroes_then_corrects() {
         // 1.000 A and 20.000 V averaged, with a 1.5 mA offset. The µA
         // means are raw counts x 250 (the CAL=2048 register step,
-        // main.rs): raw 4006 = 1.0015 A, raw 6 = 1.5 mA — all inside
-        // the register's +/-8.19 A span (r46's CAL=10240 capped it at
-        // 1.638 A, fixed r221b).
+        // main.rs): raw 4006 = 1.0015 A, raw 6 = 1.5 mA.
         let loaded = Mean {
             uv: 20_000_000,
             ua: 1_001_500,
         };
-        let mut wizard = Wizard::new(Calibration::default());
+        let applied = Calibration {
+            voltage_ppm: 1_234,
+            zero_uv: 2_500,
+            ..Calibration::default()
+        };
+        let mut wizard = Wizard::new(applied, Quantity::Current);
         // The zero step: an idle mean with a 1.5 mA offset reads as the zero.
-        wizard.ok(Some(Mean {
-            uv: 20_000_000,
-            ua: 1_500,
-        }));
+        assert_eq!(wizard.ok(Some(Mean { uv: 20_000_000, ua: 1_500 })), None);
         assert_eq!(wizard.pending.zero_ua, 1_500);
-        // The current step starts at the reading without the offset.
+        // The entry starts at the reading without the offset.
         wizard.step = Step::Entry {
             quantity: Quantity::Current,
             start: Some(wizard.pending.mean_milliamps(loaded)),
             adjust: 0,
         };
         assert_eq!(wizard.step.entered(), Some(1_000));
-        // The meter reads 1.0015 A; the user walks +20 (two repeats).
+        // The user walks +20 (two repeats); the entry's OK finishes.
         for _ in 0..2 {
             wizard.step(true, true);
         }
         assert_eq!(wizard.step.entered(), Some(1_020));
-        assert_eq!(wizard.ok(Some(loaded)), None);
-        // Voltage left as it was: the steps finish without a voltage change.
-        let calibration = wizard.ok(Some(loaded)).unwrap_or_default();
-        assert_eq!(calibration.voltage_ppm, 0);
-        // 4006 raw = 4006 x 250 uA = 1.0015 A; the +1.02 A entry (+2%)
-        // reads back as 1020 mA.
+        let calibration = wizard.ok(Some(loaded)).unwrap();
         assert_eq!(calibration.milliamps(4006), 1_020);
-        assert_eq!(calibration.millivolts(16000), 20_000);
+        // The voltage fields are untouched by the current page.
+        assert_eq!(calibration.voltage_ppm, 1_234);
+        assert_eq!(calibration.zero_uv, 2_500);
+    }
+
+    /// r273: the voltage page — the shorted input's 3 counts (the
+    /// user's bench reading) become the zero, the gain entry starts
+    /// from the zeroed reading, and the current fields stay.
+    #[test]
+    fn voltage_page_zeroes_then_corrects() {
+        let applied = Calibration {
+            zero_ua: 765,
+            current_ppm: 30_629,
+            ..Calibration::default()
+        };
+        let shorted = Mean { uv: 3_750, ua: 1_000 };
+        // Before: the shorted input reads 3 mV.
+        assert_eq!(applied.millivolts(3), 3);
+        let mut wizard = Wizard::new(applied, Quantity::Voltage);
+        assert_eq!(wizard.ok(Some(shorted)), None);
+        assert_eq!(wizard.pending.zero_uv, 3_750);
+        assert_eq!(wizard.refusal, None);
+        // After: 0 V, and never below (raw 2 < the zero).
+        assert_eq!(wizard.pending.millivolts(3), 0);
+        assert_eq!(wizard.pending.millivolts(2), 0);
+        assert_eq!(wizard.pending.microvolts(0), 0);
+        // 5.0 V raw (4000 counts) reads 4996.25 mV zeroed; the user
+        // walks the entry to the reference's 5000 mV.
+        let five = Mean { uv: 5_000_000, ua: 0 };
+        wizard.step = Step::Entry {
+            quantity: Quantity::Voltage,
+            start: Some(wizard.pending.mean_millivolts(five)),
+            adjust: 0,
+        };
+        assert_eq!(wizard.step.entered(), Some(4_996));
+        for _ in 0..4 {
+            wizard.step(true, false);
+        }
+        let calibration = wizard.ok(Some(five)).unwrap();
+        assert_eq!(calibration.millivolts(4000), 5_000);
+        assert_eq!(calibration.millivolts(3), 0);
+        assert_eq!(calibration.zero_ua, 765);
+        assert_eq!(calibration.current_ppm, 30_629);
     }
 
     #[test]
-    fn zero_refusal_stays_and_entry_refusals_keep_the_step() {
-        let calibration = Calibration::default();
+    fn zero_refusals_stay_and_skip_keeps_the_zero() {
+        let calibration = Calibration {
+            zero_ua: 700,
+            zero_uv: 1_250,
+            ..Calibration::default()
+        };
         let idle = Mean {
             uv: 5_000_000,
             ua: 100_000,
         };
         assert_eq!(calibration.zeroed(idle), Err(Refusal::Load));
+        assert_eq!(calibration.voltage_zeroed(idle), Err(Refusal::Voltage));
         assert_eq!(calibration.current_matched(idle, 101), Err(Refusal::NoLoad));
         assert_eq!(
             calibration.voltage_matched(idle, 5_300),
             Err(Refusal::OutOfRange)
         );
-        // A zero-step OK under load stays on the zero step with the
-        // refusal (the FNB58 has no skip gesture — unplug and retry).
-        let mut wizard = Wizard::new(calibration);
+        // A voltage-zero OK with volts on the input stays on the step.
+        let mut wizard = Wizard::new(calibration, Quantity::Voltage);
+        wizard.ok(Some(idle));
+        assert_eq!(wizard.step, Step::Zero);
+        assert_eq!(wizard.refusal, Some(Refusal::Voltage));
+        assert_eq!(wizard.pending.zero_uv, 1_250);
+        // RIGHT skips it, keeping the applied zero; the entry starts at
+        // the reading through it.
+        wizard.skip(Some(idle));
+        assert_eq!(wizard.refusal, None);
+        assert_eq!(wizard.pending.zero_uv, 1_250);
+        assert_eq!(wizard.step.entered(), Some(4_998));
+        // An unadjusted entry OK finishes with nothing changed.
+        assert_eq!(wizard.ok(Some(idle)), Some(calibration));
+        // A current-zero OK under load stays with the refusal; unplugged,
+        // the retry takes it.
+        let mut wizard = Wizard::new(calibration, Quantity::Current);
         wizard.ok(Some(idle));
         assert_eq!(wizard.step, Step::Zero);
         assert_eq!(wizard.refusal, Some(Refusal::Load));
-        assert_eq!(wizard.pending.zero_ua, 0);
-        // Unplugged, the retry takes the zero and moves on.
         wizard.ok(Some(Mean { uv: 0, ua: 500 }));
         assert_eq!(wizard.pending.zero_ua, 500);
-        assert!(matches!(wizard.step, Step::Entry { .. }));
-        // A no-reading current step refuses and keeps the entry.
+        assert!(matches!(wizard.step, Step::Entry { quantity: Quantity::Current, .. }));
+        // A no-reading entry refuses and keeps the entry.
         wizard.step(true, false);
         assert_eq!(wizard.ok(None), None);
         assert_eq!(wizard.refusal, Some(Refusal::NoReading));
-        // An unadjusted current-step OK skips to the voltage step; the
-        // voltage entry starts at this meter's own reading, so walking
-        // it past ±5% is what refuses: 5.000 V -> 5.300 V is 6% off.
-        let mut wizard = Wizard::new(calibration);
-        wizard.ok(Some(Mean { uv: 0, ua: 0 }));
-        wizard.ok(Some(idle));
-        assert!(matches!(
-            wizard.step,
-            Step::Entry {
-                quantity: Quantity::Voltage,
-                ..
-            }
-        ));
+        // Walking a voltage entry past 5% refuses: 5.000 V -> 5.300 V.
+        let mut wizard = Wizard::new(Calibration::default(), Quantity::Voltage);
+        wizard.skip(Some(idle));
         for _ in 0..30 {
             wizard.step(true, true);
         }
@@ -580,6 +677,7 @@ mod tests {
             zero_ua: -2_500,
             current_ppm: 8_000,
             voltage_ppm: -1_000,
+            zero_uv: 3_750,
         };
         let mut found = Found::default();
         for word in calibration.records() {

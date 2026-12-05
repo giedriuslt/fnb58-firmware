@@ -70,6 +70,8 @@ pub static DIM_MINUTES: core::sync::atomic::AtomicU32 =
 pub static CAL_ZERO_UA: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 pub static CAL_CURRENT_PPM: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 pub static CAL_VOLTAGE_PPM: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+/// r273: the voltage zero (µV), the shorted-input bus offset.
+pub static CAL_ZERO_UV: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
 /// r226: the applied energy checkpoint interval, as the EnergyMemory
 /// index (settings-core's ALL order: 0 = Off, then 5/10/30/60 s).
@@ -165,6 +167,7 @@ pub fn applied() -> Calibration {
         zero_ua: CAL_ZERO_UA.load(Relaxed),
         current_ppm: CAL_CURRENT_PPM.load(Relaxed),
         voltage_ppm: CAL_VOLTAGE_PPM.load(Relaxed),
+        zero_uv: CAL_ZERO_UV.load(Relaxed),
     }
 }
 
@@ -174,6 +177,7 @@ pub fn store_cal(cal: Calibration) {
     CAL_ZERO_UA.store(cal.zero_ua, Relaxed);
     CAL_CURRENT_PPM.store(cal.current_ppm, Relaxed);
     CAL_VOLTAGE_PPM.store(cal.voltage_ppm, Relaxed);
+    CAL_ZERO_UV.store(cal.zero_uv, Relaxed);
 }
 
 /// The Settings screen's cycle order (r218: 1-2-5-10-Never, user spec).
@@ -452,6 +456,7 @@ fn log_cal(prefix: &[u8], cal: Calibration) {
         (&b" z="[..], i64::from(cal.zero_ua)),
         (&b" c="[..], i64::from(cal.current_ppm)),
         (&b" v="[..], i64::from(cal.voltage_ppm)),
+        (&b" zv="[..], i64::from(cal.zero_uv)),
     ] {
         for &b in label {
             d[n] = b;
