@@ -3510,9 +3510,13 @@ impl Ui {
         }
         // The section position, kws-x1's page dots as a count.
         let mut l = Line12::new();
-        l.num_u32(u32::from(page) + 1, 0);
+        // r271: counted over the sections with something on them (blank
+        // reserved continuations are skipped by the page flip).
+        let (shown, count) =
+            crate::cable_page::position(&data, page, &crate::pd_task::CABLE_SVID_STORE);
+        l.num_u32(shown, 0);
         l.push(b"/");
-        l.num_u32(u32::from(sections), 0);
+        l.num_u32(count, 0);
         let x = 300 - l.len as u16 * 6;
         lcd.draw_text(x, 190, l.bytes(), 1, GRAY, BLACK).await;
         self.draw_hint(lcd).await;

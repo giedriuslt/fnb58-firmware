@@ -82,6 +82,51 @@ pub fn svid_index(data: &CableData, page: u32) -> Option<u16> {
         .then(|| ((page - start) / 2) as u16)
 }
 
+/// r271: a section that would draw nothing at all — a reserved
+/// continuation the cable's data left empty (the summary's second section,
+/// the SVID reply's second, a mode's second). Browsing skips these. Mode
+/// sections are judged with their own SVID, as the read for the section on
+/// view uses it.
+fn blank(data: &CableData, page: u32, svids: &dyn pd_protocol::pd_svids::Store) -> bool {
+    let svid = svid_index(data, page).and_then(|index| svids.at(index));
+    lines(data, page, svid, svids)
+        .iter()
+        .all(|row| row.iter().all(|&byte| byte == b' '))
+}
+
+/// The next section with something on it from `page` in direction `dir`
+/// (+1/-1), wrapping; `page` itself when every other one is blank.
+pub fn step(data: &CableData, page: u32, dir: i32, svids: &dyn pd_protocol::pd_svids::Store) -> u32 {
+    let count = sections(data).max(1);
+    let page = page.min(count - 1);
+    let mut next = page;
+    for _ in 0..count {
+        next = (i64::from(next) + i64::from(dir)).rem_euclid(i64::from(count)) as u32;
+        if next == page || !blank(data, next, svids) {
+            return next;
+        }
+    }
+    page
+}
+
+/// `page`'s 1-based position among the sections with something on them,
+/// and how many there are: the screen's "n/m".
+pub fn position(data: &CableData, page: u32, svids: &dyn pd_protocol::pd_svids::Store) -> (u32, u32) {
+    let count = sections(data).max(1);
+    let mut before = 0;
+    let mut shown = 0;
+    for section in 0..count {
+        if !blank(data, section, svids) {
+            shown += 1;
+            if section < page {
+                before += 1;
+            }
+        }
+    }
+    let shown = shown.max(1);
+    ((before + 1).min(shown), shown)
+}
+
 /// Section `page` of [`sections`]: readable summary, raw identity, latest
 /// SVID reply and selected mode, plus decoded identity fields. Encoded
 /// values use hexadecimal. A section that continues the previous one has

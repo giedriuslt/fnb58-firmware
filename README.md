@@ -948,6 +948,13 @@ line.
   are G gate timeout, M/C Port Partner traffic and Q stale-SinkTxNG send.
   Then comes `[cable] report s=<0 id,1 nak,2 busy,3 timeout,4 deferred> n= rev=
   sync=<0 not sent,1 no GoodCRC,2 no Accept,3 accepted>`.
+- **Blank sections skipped (r272)**: some sections are reserved room that a
+  cable may leave empty: the summary's second section, the SVID reply's
+  second, and each mode's second. LEFT/RIGHT now skip a section that would
+  draw nothing, and the `n/m` counter counts only the sections shown. The log
+  line is `[cable] page <n>/<m> s=<raw section>`. Console `Kp` prints the
+  section map (`#` shown, `.` skipped). On the bench e-marker it prints
+  `#.######.###`, so 10 of the 12 sections are shown.
 - **Bench (r271)**: on a 5/9/15/20 V + PPS charger through the bench cable (no
   e-marker answered), the read now ends at `s=3 sync=1` (`CABLE NO GOODCRC`), with Rd
   kept (`st0=13`) and the contract held. A read of a real e-marker is not

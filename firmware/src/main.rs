@@ -81,7 +81,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r271";
+const BUILD: &[u8] = b"r272";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -1586,26 +1586,42 @@ async fn main(spawner: Spawner) {
                     // scroll-driven MODES read (kws-x1's
                     // control_cable_selection, armed on its next pass).
                     let data = pd_task::CABLE.lock(|cell| *cell.borrow());
-                    let sections = crate::cable_page::sections(&data).max(1);
-                    ui.cable_page = ((ui.cable_page as i16 + dir).rem_euclid(sections as i16))
-                        as u16;
+                    // r271: sections that would draw nothing are skipped.
+                    ui.cable_page = crate::cable_page::step(
+                        &data,
+                        u32::from(ui.cable_page),
+                        i32::from(dir),
+                        &pd_task::CABLE_SVID_STORE,
+                    )
+                    .min(u32::from(u16::MAX)) as u16;
                     pd_task::CABLE_SECTION.store(
                         ui.cable_page.min(254) as u8 + 1,
                         Ordering::Relaxed,
                     );
                     ui.cable_ident = None; // force redraw
-                    let mut d = [0u8; 24];
+                    // "[cable] page <shown n>/<shown count> s=<section+1>".
+                    let (shown, count) = crate::cable_page::position(
+                        &data,
+                        u32::from(ui.cable_page),
+                        &pd_task::CABLE_SVID_STORE,
+                    );
+                    let mut d = [0u8; 48];
                     let mut n = 0;
                     for &b in b"[cable] page " {
                         d[n] = b;
                         n += 1;
                     }
-                    n = push_dec(&mut d, n, u32::from(ui.cable_page) + 1);
+                    n = push_dec(&mut d, n, shown);
                     for &b in b"/" {
                         d[n] = b;
                         n += 1;
                     }
-                    n = push_dec(&mut d, n, u32::from(sections));
+                    n = push_dec(&mut d, n, count);
+                    for &b in b" s=" {
+                        d[n] = b;
+                        n += 1;
+                    }
+                    n = push_dec(&mut d, n, u32::from(ui.cable_page) + 1);
                     for &b in b"\r\n" {
                         d[n] = b;
                         n += 1;
@@ -2851,6 +2867,43 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
         }
         // r271: the CABLE screen's ask from the console ("K"), as
         // Press::CableAsk does it (bench repro of the e-marker read).
+        // r272: the cable page's section map, "Kp": the raw section count
+        // and the sections LEFT/RIGHT stop on ('#' shown, '.' skipped).
+        b'K' if cmd == b"Kp" => {
+            let data = pd_task::CABLE.lock(|cell| *cell.borrow());
+            let sections = crate::cable_page::sections(&data).max(1);
+            let mut d = [0u8; 96];
+            let mut n = 0;
+            for &b in b"[cable] sections " {
+                d[n] = b;
+                n += 1;
+            }
+            let mut page = 0;
+            loop {
+                if n >= d.len() - 2 {
+                    break;
+                }
+                let next =
+                    crate::cable_page::step(&data, page, 1, &pd_task::CABLE_SVID_STORE);
+                d[n] = b'#';
+                n += 1;
+                // Every raw section between this shown one and the next
+                // is a skipped one.
+                let mut skipped = page + 1;
+                while skipped < sections && skipped != next && n < d.len() - 2 {
+                    d[n] = b'.';
+                    n += 1;
+                    skipped += 1;
+                }
+                if next <= page {
+                    break;
+                }
+                page = next;
+            }
+            d[n] = b'\r';
+            d[n + 1] = b'\n';
+            send_direct(&d[..n + 2]);
+        }
         b'K' if cmd == b"K" => {
             pd_task::ask_cable();
             if pd_task::SESSION_ACTIVE.load(Ordering::Relaxed) {
