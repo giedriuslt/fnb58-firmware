@@ -1594,7 +1594,7 @@ impl Ui {
             Screen::Cal if self.cal_picking && !self.cal_active => b"LR:PICK OK:GO BK:X",
             Screen::Cal if !self.cal_active => b"OK:CAL",
             Screen::Cal => match self.cal_wizard.step {
-                Step::Zero => b"OK:ZERO R:SKIP BK:X",
+                Step::Zero => b"OK:SET R:SKIP BK:X",
                 Step::Entry { .. } => b"LR:ADJ OK:SAVE BK:X",
             },
             Screen::Ripple => match self.ripple_focus {
@@ -2836,10 +2836,10 @@ impl Ui {
                     let (label, zero_label, zero, gain): (&[u8], &[u8], i32, i32) =
                         match quantity {
                             Quantity::Voltage => {
-                                (b"VOLTAGE", b"ZERO MV", cal.zero_uv, cal.voltage_ppm)
+                                (b"VOLTAGE", b"OFFS MV", cal.zero_uv, cal.voltage_ppm)
                             }
                             Quantity::Current => {
-                                (b"CURRENT", b"ZERO MA", cal.zero_ua, cal.current_ppm)
+                                (b"CURRENT", b"OFFS MA", cal.zero_ua, cal.current_ppm)
                             }
                         };
                     card(lcd, 4, y0, 315, y0 + 82, label, color).await;
@@ -2886,7 +2886,7 @@ impl Ui {
             // through the shunt/traces drops the sensed bus voltage.
             let (title, detail, note): (&[u8], &[u8], &[u8]) = match (voltage, zero) {
                 (true, true) => (
-                    b"V 1/2 ZERO",
+                    b"V 1/2 OFFSET",
                     b"SHORT INPUT  EXT PWR",
                     b"POWER THE METER FROM ITS OWN USB-C PORT",
                 ),
@@ -2896,7 +2896,7 @@ impl Ui {
                     b"4V OR MORE  LOAD UNDER 0.1A",
                 ),
                 (false, true) => (
-                    b"A 1/2 ZERO",
+                    b"A 1/2 OFFSET",
                     b"UNPLUG LOAD KEEP PWR",
                     b"INPUT AT ITS USUAL VOLTAGE  NO LOAD",
                 ),
