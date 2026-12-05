@@ -6,7 +6,7 @@ exclude = ["pd-protocol-debug"]
 [workspace.dependencies]
 cortex-m = "0.7.10"
 cortex-m-rt = "0.7.7"
-embassy-at32 = { path = "../at32f403a-embassy-rs/embassy", features = ["rt", "critical-section-single-core"] }
+embassy-at32 = { git = "https://github.com/giedriuslt/at32f403a-embassy-rs", rev = "5d59d7b9ff80640213f543f2c3ff715f786a0da9", features = ["rt", "critical-section-single-core"] }
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
 embassy-time = { version = "0.5.1", features = ["tick-hz-1_000"] }
 embassy-sync = "0.8.0"

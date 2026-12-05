@@ -1,0 +1,58 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  TARGET: thumbv7em-none-eabihf
+  CARGO_TERM_COLOR: always
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, ${{ env.TARGET }}, llvm-tools)
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET" --component llvm-tools
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (release)
+        run: cargo build --release --target "$TARGET"
+
+      # Same steps as make-bin.sh: objcopy, size guards, pad the
+      # bootloader to 16 KiB, then tools/mkfull.py for the install image.
+      - name: Make binaries
+        run: |
+          set -e
+          SHA="${GITHUB_SHA::7}"
+          echo "SHORT_SHA=$SHA" >> "$GITHUB_ENV"
+          OBJCOPY="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-objcopy"
+          ELF=target/$TARGET/release
+          "$OBJCOPY" -O binary "$ELF/fnb58-bootloader" "fnb58-bl-$SHA.bin"
+          "$OBJCOPY" -O binary "$ELF/fnb58-firmware" "fnb58-app-$SHA.bin"
+          BL_LIMIT=16384
+          APP_LIMIT=$((0xFB800))
+          BL_SIZE=$(stat -c %s "fnb58-bl-$SHA.bin")
+          APP_SIZE=$(stat -c %s "fnb58-app-$SHA.bin")
+          [ "$BL_SIZE" -le "$BL_LIMIT" ] || { echo "FATAL: bootloader is $BL_SIZE bytes, limit $BL_LIMIT"; exit 1; }
+          [ "$APP_SIZE" -le "$APP_LIMIT" ] || { echo "FATAL: app is $APP_SIZE bytes, limit $APP_LIMIT"; exit 1; }
+          head -c $((BL_LIMIT - BL_SIZE)) /dev/zero | tr '\000' '\377' >> "fnb58-bl-$SHA.bin"
+          python3 -I tools/mkfull.py "$SHA"
+          echo "bootloader: $BL_SIZE bytes, app: $APP_SIZE bytes"
+          md5sum fnb58-*-"$SHA".bin
+          mkdir -p out
+          mv fnb58-*-"$SHA".bin out/
+          cp "$ELF/fnb58-bootloader" "out/fnb58-bootloader-$SHA.elf"
+          cp "$ELF/fnb58-firmware" "out/fnb58-firmware-$SHA.elf"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fnb58-firmware-${{ env.SHORT_SHA }}
+          path: out/
+          if-no-files-found: error
