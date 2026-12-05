@@ -1240,8 +1240,369 @@ async fn sniff() {
     }
 }
 
+// --- r282: the boot offer listener (kws-x1's "remember the offer") -------
+// The meter no longer contracts at boot. It keeps the power-on Rd on both
+// CCs (the charger sees a sink and keeps VBUS at 5 V), powers the FUSB302's
+// receiver on the CC that carries the charger's Rp, and records the
+// Source_Capabilities it hears — WITHOUT acknowledging them (AUTO_CRC stays
+// off, nothing is ever transmitted). A source whose caps go unacknowledged
+// retries them and then gives PD up for this attach (PE_SRC_Discovery ->
+// nCapsCount -> Disabled, USB PD 3.x 8.3.3.2) — it stays a plain 5 V USB
+// port with no contract, so the D+/D- protocols (QC/AFC/FCP/SCP) can still
+// be triggered over the same cable. The remembered offer feeds the PD
+// PROFILES/PPS/AVS pages and the TRIGGER picker; OK on one of those starts
+// the sink session, whose first pass Hard-Resets the charger (the r147
+// restart flow) so it re-announces and the engine contracts the chosen
+// target.
+//
+// The listener keeps running after boot: a charger plugged into the C
+// input later (the meter on PC power) is detected by its Rp, the receiver
+// moves to that CC and the offer is recorded the same way; an unplug
+// (Rp gone) clears nothing but re-arms the wait, and the next attach's
+// caps replace the offer.
+
+/// r282: the boot listener is running (Rd on, RX on, never transmits).
+pub static LISTENING: AtomicBool = AtomicBool::new(false);
+/// r282: the listener has a source attached (Rp seen on a CC).
+pub static LISTEN_ATTACHED: AtomicBool = AtomicBool::new(false);
+/// r282: Source_Capabilities heard since the current attach.
+pub static OFFER_HEARD: AtomicBool = AtomicBool::new(false);
+
+/// The power-on configuration (Rd on both CCs): the listener's start set.
+const POWER_ON: [u8; 11] = <crate::pd_phy::FnbPlatform as fusb302_pd::phy::Platform>::BASELINE;
+
+/// A source attached at listener start but silent for this long (its
+/// announce window already over — the meter rebooted under an attached
+/// charger, or the charger sat on the cable before the PC-powered meter
+/// started listening) gets ONE wake per attach: Rd off for
+/// [`WAKE_RELEASE_MS`] (a detach to the charger), then Rd back (a fresh
+/// attach: VBUS cycle, caps again). Only on PC power: on charger-only
+/// power the charger's VBUS cut would power the meter off.
+const DEAD_LINE_MS: u64 = 3_000;
+const WAKE_RELEASE_MS: u64 = 400;
+/// Rp gone (quiet BC_LVL 0 on the listened CC) for this long = unplugged.
+const DETACH_MS: u64 = 300;
+
+enum Listen {
+    Started(fusb302_pd::sniffer::ActiveSniffer),
+    /// No Rp on either CC (or an ambiguous pair): keep waiting.
+    NoSource([u8; 2]),
+    Fail,
+}
+
+/// One listener start from the power-on set, under one bus lease.
+async fn listen_attempt(log_fail: bool) -> Listen {
+    let mut guard = BUS.lock().await;
+    let Some(bus) = guard.0.as_mut() else {
+        if log_fail {
+            crate::pd_log(b"[pd] listen: no bus\r\n");
+        }
+        return Listen::Fail;
+    };
+    // Rd stays on: the power-on set is rewritten (receiver off, flags
+    // drained) so the start's baseline gate sees exactly POWER_ON.
+    if restore_baseline(bus).await.is_err() {
+        if log_fail {
+            crate::pd_log(b"[pd] listen: baseline FAIL\r\n");
+        }
+        return Listen::Fail;
+    }
+    let snapshot = match fusb302_pd::snapshot::snapshot(bus).await {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            if log_fail {
+                crate::pd_log(b"[pd] listen: snapshot FAIL\r\n");
+            }
+            return Listen::Fail;
+        }
+    };
+    let mut delay = embassy_time::Delay;
+    match fusb302_pd::sniffer::Sniffer::once(POWER_ON, MEASURE)
+        .start(bus, &mut delay, snapshot)
+        .await
+    {
+        Ok(sniffer) => Listen::Started(sniffer),
+        Err(failure) => match (&failure.error, failure.cc_status) {
+            (fusb302_pd::sniffer::Error::Orientation(_), Some(cc)) => {
+                // The start left the measure/receiver bits written; put
+                // the power-on set back (Rd was on throughout).
+                let _ = restore_baseline(bus).await;
+                Listen::NoSource(cc)
+            }
+            _ => {
+                if log_fail {
+                    log_start_failure(&failure);
+                }
+                let _ = restore_baseline(bus).await;
+                Listen::Fail
+            }
+        },
+    }
+}
+
+/// "[pd] offer p1=5000mV3000mA p2=c8dc213c ..." — the fixed objects
+/// parsed, the rest raw (the 'q' dump has every word too).
+fn log_offer(caps: &pd_protocol::pd_rx::Advertisements) {
+    let mut d = [0u8; 160];
+    let mut n = 0;
+    for &b in b"[pd] offer" {
+        d[n] = b;
+        n += 1;
+    }
+    for (i, object) in caps.objects.iter().take(usize::from(caps.count)).enumerate() {
+        if n + 24 > d.len() {
+            break;
+        }
+        for &b in b" p" {
+            d[n] = b;
+            n += 1;
+        }
+        n = crate::push_dec(&mut d, n, i as u32 + 1);
+        d[n] = b'=';
+        n += 1;
+        if let Some((mv, ma)) = object.fixed {
+            n = crate::push_dec(&mut d, n, u32::from(mv));
+            for &b in b"mV" {
+                d[n] = b;
+                n += 1;
+            }
+            n = crate::push_dec(&mut d, n, u32::from(ma));
+            for &b in b"mA" {
+                d[n] = b;
+                n += 1;
+            }
+        } else {
+            for shift in [24u32, 16, 8, 0] {
+                n = crate::push_hex8(&mut d, n, (object.raw >> shift) & 0xFF);
+            }
+        }
+    }
+    d[n] = b'\r';
+    d[n + 1] = b'\n';
+    crate::pd_log(&d[..n + 2]);
+}
+
+fn usb_host() -> bool {
+    unsafe { crate::console::fnb58_usb_configured() == 1 }
+}
+
+/// r282: listen until a PD page asks for a contract (OK -> request_restart).
+/// Returns with the power-on configuration restored (Rd on both CCs) and
+/// RESTART still set, so the session's first pass runs the Hard Reset.
+async fn listen() {
+    crate::pd_log(b"[pd] boot: listen for the offer, no contract\r\n");
+    STAGE.store(2, Ordering::Relaxed);
+    SESSION_ACTIVE.store(false, Ordering::Relaxed);
+    BUSY.store(false, Ordering::Relaxed);
+    LISTENING.store(true, Ordering::Relaxed);
+    VIEW.phase.store(phase_code(Phase::Waiting), Ordering::Relaxed);
+    // The dead-line wake is for a source that was already on the cable
+    // when listening began: never after a wait for a source.
+    let mut wake_candidate = true;
+    let mut last_wait: Option<[u8; 2]> = None;
+    let mut failing = false;
+    'attach: loop {
+        LISTEN_ATTACHED.store(false, Ordering::Relaxed);
+        // --- wait for a source's Rp, Rd on ---
+        let mut sniffer = loop {
+            if restart_requested() {
+                break 'attach;
+            }
+            match listen_attempt(!failing).await {
+                Listen::Started(sniffer) => {
+                    failing = false;
+                    break sniffer;
+                }
+                Listen::NoSource(cc) => {
+                    failing = false;
+                    wake_candidate = false;
+                    if last_wait.is_none() {
+                        let mut d = [0u8; 48];
+                        let mut n = 0;
+                        for &b in b"[pd] listen: wait for source cc=" {
+                            d[n] = b;
+                            n += 1;
+                        }
+                        n = crate::push_hex8(&mut d, n, u32::from(cc[0]));
+                        d[n] = b',';
+                        n += 1;
+                        n = crate::push_hex8(&mut d, n, u32::from(cc[1]));
+                        d[n] = b'\r';
+                        d[n + 1] = b'\n';
+                        crate::pd_log(&d[..n + 2]);
+                    }
+                    last_wait = Some(cc);
+                    Timer::after_millis(100).await;
+                }
+                Listen::Fail => {
+                    failing = true;
+                    Timer::after_millis(500).await;
+                }
+            }
+        };
+        last_wait = None;
+        let attach_at = embassy_time::Instant::now();
+        LISTEN_ATTACHED.store(true, Ordering::Relaxed);
+        OFFER_HEARD.store(false, Ordering::Relaxed);
+        VIEW.phase.store(phase_code(Phase::Receiving), Ordering::Relaxed);
+        {
+            let mut d = [0u8; 48];
+            let mut n = 0;
+            for &b in b"[pd] listen: source on CC" {
+                d[n] = b;
+                n += 1;
+            }
+            d[n] = b'0' + sniffer.selected();
+            n += 1;
+            for &b in b" t=" {
+                d[n] = b;
+                n += 1;
+            }
+            n = crate::push_dec(&mut d, n, attach_at.as_millis().min(9_999_999) as u32);
+            for &b in b"ms\r\n" {
+                d[n] = b;
+                n += 1;
+            }
+            crate::pd_log(&d[..n]);
+        }
+        // A source already there when listening began is the dead-line
+        // wake's candidate (a later plug-in announces into a live
+        // receiver and needs no wake).
+        let mut wake_armed = wake_candidate;
+        wake_candidate = false;
+        let mut last_caps = [0u32; 7];
+        let mut last_count = 0u8;
+        let mut heard = false;
+        let mut gone_since: Option<embassy_time::Instant> = None;
+        let mut next_check = attach_at + embassy_time::Duration::from_secs(1);
+        let mut next_poll = attach_at;
+        loop {
+            Timer::after_millis(1).await;
+            if restart_requested() {
+                break 'attach;
+            }
+            let now = embassy_time::Instant::now();
+            if wake_armed
+                && !heard
+                && now.saturating_duration_since(attach_at).as_millis() >= DEAD_LINE_MS
+            {
+                wake_armed = false;
+                if usb_host() {
+                    crate::pd_log(b"[pd] listen: silent source, Rd wake\r\n");
+                    {
+                        let mut guard = BUS.lock().await;
+                        if let Some(bus) = guard.0.as_mut()
+                            && write_config(bus, PASSIVE).await.is_err()
+                        {
+                            crate::pd_log(b"[pd] listen: Rd release FAIL\r\n");
+                        }
+                    }
+                    Timer::after_millis(WAKE_RELEASE_MS).await;
+                    // The re-attach starts the listener again from the
+                    // power-on set (Rd back on); the wake is spent.
+                    continue 'attach;
+                }
+                // Charger-only power: a detach would cut the meter's own
+                // supply. Keep listening; OK on a PD page still contracts.
+                crate::pd_log(b"[pd] listen: silent source (no PC, no wake)\r\n");
+                VIEW.phase.store(phase_code(Phase::NoCapabilities), Ordering::Relaxed);
+            }
+            let mut guard = BUS.lock().await;
+            let Some(bus) = guard.0.as_mut() else {
+                continue;
+            };
+            let result = if now >= next_check {
+                next_check += embassy_time::Duration::from_secs(1);
+                sniffer.check(bus).await.map(|()| None)
+            } else {
+                let due = if now >= next_poll {
+                    Ok(true)
+                } else {
+                    sniffer.pending(bus).await
+                };
+                match due {
+                    Ok(true) => {
+                        next_poll = now + embassy_time::Duration::from_millis(10);
+                        sniffer.poll(bus).await.map(Some)
+                    }
+                    Ok(false) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            };
+            drop(guard);
+            match result {
+                Ok(Some((outcome, status0))) => {
+                    if fusb302_pd::pd_sniff::quiet(status0) {
+                        if fusb302_pd::pd_sniff::rp(status0).is_some() {
+                            gone_since = None;
+                        } else if gone_since.is_none() {
+                            gone_since = Some(now);
+                        }
+                    }
+                    if let fusb302_pd::service::Outcome::Packet(packet) = outcome {
+                        let frame = packet.frame();
+                        if frame.header() & fusb302_pd::header::EXTENDED == 0
+                            && let Ok(caps) = frame.advertisements()
+                        {
+                            heard = true;
+                            if !OFFER_HEARD.swap(true, Ordering::Relaxed) {
+                                VIEW.phase
+                                    .store(phase_code(Phase::Captured), Ordering::Relaxed);
+                            }
+                            let mut raws = [0u32; 7];
+                            for (slot, object) in raws.iter_mut().zip(caps.objects.iter()) {
+                                *slot = object.raw;
+                            }
+                            // The source repeats unacknowledged caps: store
+                            // and log only a changed offer.
+                            if caps.count != last_count || raws != last_caps {
+                                last_caps = raws;
+                                last_count = caps.count;
+                                store_caps(&caps);
+                                log_offer(&caps);
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    // A Hard Reset from the source, a PHY fault, a config
+                    // drift: start over from the power-on set (Rd on).
+                    crate::pd_log(b"[pd] listen: rx stop, restart\r\n");
+                    Timer::after_millis(100).await;
+                    continue 'attach;
+                }
+            }
+            if gone_since.is_some_and(|since| {
+                now.saturating_duration_since(since).as_millis() >= DETACH_MS
+            }) {
+                crate::pd_log(b"[pd] listen: source gone\r\n");
+                VIEW.phase.store(phase_code(Phase::Waiting), Ordering::Relaxed);
+                continue 'attach;
+            }
+        }
+    }
+    // A PD page's OK: hand the port to the sink session.
+    LISTENING.store(false, Ordering::Relaxed);
+    LISTEN_ATTACHED.store(false, Ordering::Relaxed);
+    {
+        let mut guard = BUS.lock().await;
+        if let Some(bus) = guard.0.as_mut()
+            && restore_baseline(bus).await.is_err()
+        {
+            crate::pd_log(b"[pd] listen: baseline restore FAIL\r\n");
+        }
+    }
+    // The session's first pass runs at once (first = true); a stale START
+    // must not start a second attempt after it.
+    START.reset();
+    crate::pd_log(b"[pd] listen end: session for the chosen target\r\n");
+}
+
 #[embassy_executor::task]
 pub async fn run() {
+    // r282: no boot contract — listen for the offer until a PD page asks.
+    listen().await;
     session().await;
 }
 
@@ -1823,15 +2184,25 @@ async fn session() {
                     },
                     Ordering::Relaxed,
                 );
-                let commit = COMMIT.swap(false, Ordering::Relaxed);
+                // r282: a commit made BEFORE any contract (a PD page's OK
+                // while the boot listener ran) waits latched until the
+                // engine has the fresh caps and the arm succeeds; with a
+                // contract it is consumed at once, as before.
+                let commit = if established.is_none() {
+                    COMMIT.load(Ordering::Relaxed)
+                } else {
+                    COMMIT.swap(false, Ordering::Relaxed)
+                };
+                let pre_contract = established.is_none();
                 let desired = DESIRED_MV.load(Ordering::Relaxed);
                 let desired_ma = DESIRED_MA.load(Ordering::Relaxed);
                 let pps = DESIRED_PPS.load(Ordering::Relaxed);
                 let avs = DESIRED_AVS.load(Ordering::Relaxed);
                 let due = match established {
                     // boot: arm the fixed default before any contract
-                    // (a PPS or AVS request only ever comes from a screen).
-                    None => !pps && !avs,
+                    // (a PPS or AVS request only ever comes from a screen —
+                    // r282: including one committed while listening).
+                    None => (!pps && !avs) || commit,
                     Some(current) => {
                         commit
                             && (current.mv != desired
@@ -1864,7 +2235,11 @@ async fn session() {
                         }
                     }
                     let Some(target) = found else {
-                        crate::pd_log(b"[pd] avs: no range holds mv\r\n");
+                        // Pre-contract the engine may not hold the caps
+                        // yet: retry silently on the next poll.
+                        if !pre_contract {
+                            crate::pd_log(b"[pd] avs: no range holds mv\r\n");
+                        }
                         return;
                     };
                     target
@@ -1879,7 +2254,9 @@ async fn session() {
                         }
                     }
                     let Some(object) = range else {
-                        crate::pd_log(b"[pd] pps: no range holds mv\r\n");
+                        if !pre_contract {
+                            crate::pd_log(b"[pd] pps: no range holds mv\r\n");
+                        }
                         return;
                     };
                     pd_spr::Target {
@@ -1899,7 +2276,7 @@ async fn session() {
                         }
                     }
                     let Some(target) = match_ else {
-                        if commit {
+                        if commit && !pre_contract {
                             crate::pd_log(b"[pd] arm: not offered\r\n");
                         }
                         return;
@@ -1907,6 +2284,7 @@ async fn session() {
                     target
                 };
                 if selection.preview(target) && selection.confirm() {
+                    COMMIT.store(false, Ordering::Relaxed);
                     // r176: the exchange window opens HERE, not at session
                     // start: the answer wait (Request -> Accept -> PS_RDY,
                     // or Get_Source_Cap -> caps -> Request -> ...) must run

@@ -7,8 +7,11 @@ Status: **r268 app on the bl10 bootloader** (2026-12-03; the tracked
 binaries are still r259, see *Build and flash*) — working USB
 CDC console, 320x240 UI with an absolute accelerometer-driven 180°
 screen flip (r256) and click feedback (buzzer), live V/A/W meter, an
-auto-contracting PD sink flow on the vendored `fusb302-pd` stack (the
-boot session completes the contract on its own), QC2/QC3 and AFC
+PD sink flow on the vendored `fusb302-pd` stack (since r282 the boot
+does NOT contract: it listens with Rd on and records the charger's
+Source_Capabilities without acknowledging them, so QC/AFC/FCP/SCP stay
+triggerable over the same USB-C cable; OK on a PD page starts the sink
+session for the chosen target), QC2/QC3 and AFC
 triggers (AFC verified on a Samsung EP-TA200 since r258, all three
 drivable from the console since r259), the ripple scope, the settings
 store with calibration, the energy journal and the offline recorder.

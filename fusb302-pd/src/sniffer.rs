@@ -1,5 +1,7 @@
 //! Receive-only passthrough sniffer (`docs/SAFETY.md`). Starts only from the
 //! verified passive release (SWITCHES0=00, `pd_cc::Passive`).
+//! fnb58 r282: or from the power-on set with Rd on (SWITCHES0=PDWN1|PDWN2),
+//! the boot offer listener; the pull-downs then stay on in every write.
 //!
 //! Write allowlist: POWER 07/09, SWITCHES0 04/08 (measure CC1/CC2; no Rd, Rp or
 //! VCONN), one CONTROL1 RX_FLUSH. SWITCHES1 (AUTO_CRC, TXCC), CONTROL0
@@ -32,15 +34,26 @@ pub enum Error<E> {
     Rx(pd_service::Error<E>),
 }
 
+/// fnb58 r282: the Rd pull-downs the start configuration carries in
+/// SWITCHES0 (index 1). The passthrough sniffer starts from the released
+/// set (00: none); the boot offer listener starts from the power-on set
+/// (PDWN1|PDWN2) and keeps both Rd on throughout, so the charger keeps
+/// seeing a sink and VBUS stays up. Either way nothing is ever transmitted
+/// or acknowledged (SWITCHES1/AUTO_CRC is never written).
+pub const fn pulldowns(baseline: [u8; 11]) -> u8 {
+    baseline[1] & (switches0::PDWN1 | switches0::PDWN2)
+}
+
 /// Configuration while listening: passive values plus measure/receiver power.
 pub const fn listening(baseline: [u8; 11], cc: u8) -> [u8; 11] {
     let mut values = baseline;
     // Indices follow `snapshot::REGISTERS`: 1 is SWITCHES0, 7 is POWER.
-    values[1] = if cc == 1 {
-        switches0::MEAS_CC1
-    } else {
-        switches0::MEAS_CC2
-    };
+    values[1] = pulldowns(baseline)
+        | if cc == 1 {
+            switches0::MEAS_CC1
+        } else {
+            switches0::MEAS_CC2
+        };
     values[7] = power::BANDGAP_WAKE | power::RECEIVER | power::MEASURE;
     values
 }
@@ -177,7 +190,11 @@ impl Sniffer {
             .enumerate()
         {
             evidence
-                .write(bus, ConfigRegister::Switches0, switches)
+                .write(
+                    bus,
+                    ConfigRegister::Switches0,
+                    pulldowns(self.baseline) | switches,
+                )
                 .await?;
             delay.delay_ms(10).await; // nominal settling; comparator levels only
             cc[i] = read(bus, STATUS0).await?;
@@ -219,11 +236,12 @@ impl Sniffer {
             .write(
                 bus,
                 ConfigRegister::Switches0,
-                if selected == 1 {
-                    switches0::MEAS_CC1
-                } else {
-                    switches0::MEAS_CC2
-                },
+                pulldowns(self.baseline)
+                    | if selected == 1 {
+                        switches0::MEAS_CC1
+                    } else {
+                        switches0::MEAS_CC2
+                    },
             )
             .await?;
         evidence

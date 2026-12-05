@@ -81,7 +81,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r281";
+const BUILD: &[u8] = b"r282";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -1286,6 +1286,9 @@ async fn main(spawner: Spawner) {
                             sender.push(b"[pd] profile re-request
 ");
                         } else {
+                            // r282: fixed kind, latched for the fresh
+                            // session (the listener's remembered offer).
+                            pd_task::commit_desired();
                             sender.push(b"[pd] session start
 ");
                             pd_task::request_restart();
@@ -1343,7 +1346,11 @@ async fn main(spawner: Spawner) {
                             }
                             sender.push(&d[..n]);
                         } else {
-                            sender.push(b"[pd] avs: no session\r\n");
+                            // r282: no session yet (the boot listener):
+                            // latch the AVS target, start the session.
+                            pd_task::commit_avs(ui.avs_mv);
+                            sender.push(b"[pd] avs: session start\r\n");
+                            pd_task::request_restart();
                         }
                     } else if ui.screen == Screen::Pd {
                         // r235: the PPS request (the amps editor's OK).
@@ -1367,15 +1374,18 @@ async fn main(spawner: Spawner) {
                             }
                             sender.push(&d[..n]);
                         } else {
-                            // A PPS request needs the live session's
-                            // Selection (the fresh-session boot arm is
-                            // fixed-only); loud, not silent.
-                            sender.push(b"[pd] pps: no session\r\n");
+                            // r282: no session yet (the boot listener):
+                            // latch the PPS target, the fresh session's
+                            // pre-contract arm requests it.
+                            pd_task::commit_pps(ui.pps_mv, ui.pps_ma);
+                            sender.push(b"[pd] pps: session start\r\n");
+                            pd_task::request_restart();
                         }
                     } else if pd_task::SESSION_ACTIVE.load(Ordering::Relaxed) {
                         pd_task::commit_desired();
                         sender.push(b"[pd] commit\r\n");
                     } else {
+                        pd_task::commit_desired();
                         sender.push(b"[pd] session start\r\n");
                         pd_task::request_restart();
                     }
@@ -2510,7 +2520,10 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 pd_task::commit_avs(mv);
                 send_direct(b"[pd] console avs commit\r\n");
             } else {
-                send_direct(b"[pd] avs: no session\r\n");
+                // r282: from the boot listener: latch + start the session.
+                pd_task::commit_avs(mv);
+                send_direct(b"[pd] console avs: session start\r\n");
+                pd_task::request_restart();
             }
         }
         // r263: a FIXED PD request from the console, "P<mV>" (the PD
@@ -2533,7 +2546,10 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 pd_task::commit_desired();
                 send_direct(b"[pd] console fixed commit\r\n");
             } else {
-                send_direct(b"[pd] fixed: no session\r\n");
+                pd_task::DESIRED_MV.store(mv as u16, Ordering::Relaxed);
+                pd_task::commit_desired();
+                send_direct(b"[pd] console fixed: session start\r\n");
+                pd_task::request_restart();
             }
         }
         // r225: arm one screen advance (consumed by the main loop's
