@@ -2584,6 +2584,11 @@ impl Ui {
                 let bar_top = span - i32::from(bar[x]);
                 for (row, pixel) in pixels.iter_mut().enumerate() {
                     let r = row as i32;
+                    // r280: the frame (outer grid rows/columns) is drawn
+                    // on top of everything below; the bars and the trace
+                    // used to paint over its bottom row and side columns,
+                    // so they looked to spill out of the box.
+                    let frame = x == 0 || x == COLS - 1 || row == 0 || row == ROWS - 1;
                     let mut color = if grid_col || grid_row[row] { RULE } else { BLACK };
                     if bar[x] > 0 && r >= bar_top {
                         color = SPECTRUM;
@@ -2598,6 +2603,9 @@ impl Ui {
                         if let Some(c) = label.pixel(x as i32, r) {
                             color = c;
                         }
+                    }
+                    if frame {
+                        color = RULE;
                     }
                     *pixel = color;
                 }
@@ -3325,7 +3333,9 @@ impl Ui {
             *previous = None;
             return;
         };
-        lcd.fill_window(lx, py, x1, bottom, tint).await;
+        // r280: the tint stops above the bottom rule (it used to paint
+        // over it, so under a trace the plot lost its bottom edge).
+        lcd.fill_window(lx, py, x1, bottom - 1, tint).await;
         let point = ((lx + x1) / 2, py);
         let (px, py2) = previous.unwrap_or(point);
         lcd.line(px, py2, point.0, point.1, color).await;

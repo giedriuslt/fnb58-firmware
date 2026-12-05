@@ -263,8 +263,13 @@ impl Lcd {
         for x in x0..=x1 {
             // The line's y over this column's 1-px x interval: y at the
             // left and right edges, spanned (kws-x1's stroke, no gaps).
-            let ya = (i32::from(x) - i32::from(x0)) as i64 * dy as i64 / dx as i64;
-            let yb = (i32::from(x) + 1 - i32::from(x0)) as i64 * dy as i64 / dx as i64;
+            // r280: the right edge stops at the end point — the last
+            // column used to span to y(x1 + 1), one whole dy/dx step PAST
+            // the end, so a steep segment (the graph's 0 -> full jump over
+            // 2 px) shot up to ~60 px out of the plot.
+            let t = i32::from(x) - i32::from(x0);
+            let ya = t as i64 * dy as i64 / dx as i64;
+            let yb = (t + 1).min(dx) as i64 * dy as i64 / dx as i64;
             let (ya, yb) = (ya.min(yb), ya.max(yb));
             let a = (i64::from(y0) + ya).max(0).min(239) as u16;
             let b = (i64::from(y0) + yb).max(0).min(239) as u16;
