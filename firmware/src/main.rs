@@ -81,7 +81,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r270";
+const BUILD: &[u8] = b"r271";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -2848,6 +2848,17 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             qc_task::M3_TARGET.store(mv, Ordering::Relaxed);
             qc_task::commit_continuous();
             send_direct(b"[qc] console qc3 commit\r\n");
+        }
+        // r271: the CABLE screen's ask from the console ("K"), as
+        // Press::CableAsk does it (bench repro of the e-marker read).
+        b'K' if cmd == b"K" => {
+            pd_task::ask_cable();
+            if pd_task::SESSION_ACTIVE.load(Ordering::Relaxed) {
+                send_direct(b"[cable] console ask\r\n");
+            } else {
+                send_direct(b"[cable] console ask: session start\r\n");
+                pd_task::request_restart();
+            }
         }
         // r257: AFC target + commit from the console (A5 = stop/5 V,
         // A9, A12), the AFC screen's row choice and OK.

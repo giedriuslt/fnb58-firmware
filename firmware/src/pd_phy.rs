@@ -54,8 +54,16 @@ impl fusb302_pd::phy::Platform for FnbPlatform {
     const MEASURE: u8 = MEASURE;
     const INSPECTION_CC: u8 = 1;
     // VCONN on CC2 while the measure block watches CC1 (DS Table 18).
-    const INSPECTION_SWITCHES0: u8 =
-        fusb302_pd::register::switches0::VCONN_CC2 | fusb302_pd::register::switches0::MEAS_CC1;
+    // r271: Rd stays on CC1 (PDWN1). kws-x1's value (VCONN_CC2 | MEAS_CC1)
+    // dropped BOTH pull-downs, so for the whole inspection the charger saw
+    // an open CC — a detach: STATUS0 read 33h (COMP set, open Rp) instead
+    // of the attached 13h, the SinkTxOK gate never passed (CHARGER BUSY,
+    // cause G), and a charger that acts on the detach within that window
+    // cuts VBUS, which powers the meter off (the CABLE-ask reboot). Only
+    // CC2's Rd yields to VCONN.
+    const INSPECTION_SWITCHES0: u8 = fusb302_pd::register::switches0::PDWN1
+        | fusb302_pd::register::switches0::VCONN_CC2
+        | fusb302_pd::register::switches0::MEAS_CC1;
     const ALLOW_STALE_SINK_TX_NG: bool = true;
     // The tester's plug sits in the Source's receptacle, so it answers SOP'
     // Discover Identity as a 5 A passive cable so the charger offers its 5 A

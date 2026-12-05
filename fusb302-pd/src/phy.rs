@@ -84,6 +84,10 @@ pub static LAST_TX_REFUSAL: core::sync::atomic::AtomicU8 =
 /// diffs against its session start; both are the PdClock's base.
 pub static TX_ENTER_MS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
+/// r271 diagnostic: STATUS0 of the last SinkTxOK gate sample (the CC the
+/// transmitter uses: BC_LVL, COMP, ACTIVITY), 0 = none since boot.
+pub static LAST_GATE_STATUS0: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
 pub static PRE_TX_MS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 /// Existing user stop gesture, in ms: hold Back for one second. A navigation
@@ -1895,6 +1899,7 @@ impl<'a, B: GatedBus, D: Waiter, C: Clock, P: Platform> Session<'a, B, D, C, P> 
                         source,
                     }
                 })?;
+            LAST_GATE_STATUS0.store(samples[0], core::sync::atomic::Ordering::Relaxed);
             let now = self.clock.now_ms();
             if sent {
                 self.register = Some(register::FIFOS);

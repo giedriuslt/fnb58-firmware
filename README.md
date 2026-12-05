@@ -927,6 +927,32 @@ downstream device's Rd through the shared CC path); and the FUSB302's
 I2C toward 0x22 degraded on the bench in this mode once (timeouts
 writing SWITCHES0, the r239f wedge profile) — not seen with r268.
 
+## CABLE e-marker read (r238, fixed r271)
+
+On the CABLE screen, OK asks for the e-marker read (console: `K`). It needs a
+PD 3.0 charger. Above 5 V the meter drops to fixed 5 V first and asks after
+300 ms. VCONN goes only to CC2, so the read runs only while CC1 is the talking
+line.
+
+- **r271 fix**: the inspection routing (kws-x1's `VCONN_CC2 | MEAS_CC1`)
+  cleared **both** pull-downs. For the whole read the charger saw an open CC,
+  which looks like a detach. The bench log showed STATUS0 `33h` (COMP set,
+  open line) instead of the attached `13h`. Because of this the SinkTxOK gate
+  never passed (`CABLE: CHARGER BUSY`, cause `G`), and a charger that acts on
+  the detach cuts VBUS, which powers the meter off (the reboot on OK). Rd now
+  stays on CC1 (`PDWN1 | VCONN_CC2 | MEAS_CC1`); only CC2's Rd gives way to
+  VCONN.
+- **Log**: `[cable] step=<n> c=<cause> vc=<vconn> st0=<STATUS0>` for each
+  breadcrumb. The steps are 10 VCONN on, odd 11–25 a SOP'/SOP'' request,
+  even its reply, 27 returned, 28 VCONN off, 30/31 Ready again. The causes
+  are G gate timeout, M/C Port Partner traffic and Q stale-SinkTxNG send.
+  Then comes `[cable] report s=<0 id,1 nak,2 busy,3 timeout,4 deferred> n= rev=
+  sync=<0 not sent,1 no GoodCRC,2 no Accept,3 accepted>`.
+- **Bench (r271)**: on a 5/9/15/20 V + PPS charger through the bench cable (no
+  e-marker answered), the read now ends at `s=3 sync=1` (`CABLE NO GOODCRC`), with Rd
+  kept (`st0=13`) and the contract held. A read of a real e-marker is not
+  bench-verified yet.
+
 ## Energy journal (r226)
 
 The energy totals checkpoint to a two-sector journal (kws-x1's

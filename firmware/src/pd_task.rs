@@ -412,6 +412,8 @@ fn phase_code(phase: Phase) -> u8 {
 /// instead of once per attempt (the r178 log: the 9 V re-contract was
 /// console-silent because the boot 5 V had consumed the once-flag).
 static LAST_PSRDY_MV: AtomicU16 = AtomicU16::new(0);
+/// r271: the last cable breadcrumb logged (0 = none yet).
+static LAST_CABLE_STEP: AtomicU8 = AtomicU8::new(0);
 
 /// r234/r236: store the advertised caps for the PD PROFILES and PPS
 /// screens — fixed profiles (object.fixed) and SPR PPS APDOs (decoded
@@ -501,6 +503,49 @@ fn publish(observation: Observation) {
                 d[n + 1] = b'\n';
                 crate::pd_log(&d[..n + 2]);
             }
+        }
+    }
+    // r271: every cable breadcrumb (10 VCONN on, odd 11-25 a SOP'/SOP''
+    // request sent, even its reply, 27 inspection returned, 28 VCONN off)
+    // to the console, with the SinkTxOK gate's last cause (G gate timed
+    // out, M/C Port Partner traffic, Q stale-SinkTxNG send) and STATUS0
+    // of the gate's last sample — the step a reset cut off is the last
+    // one printed.
+    {
+        let step = observation.cable_step;
+        if step != 0 && LAST_CABLE_STEP.swap(step, Ordering::Relaxed) != step {
+            let mut d = [0u8; 48];
+            let mut n = 0;
+            for &b in b"[cable] step=" {
+                d[n] = b;
+                n += 1;
+            }
+            n = crate::push_dec(&mut d, n, u32::from(step));
+            for &b in b" c=" {
+                d[n] = b;
+                n += 1;
+            }
+            let cause = spr.map_or(0, |spr| spr.sink_tx_cause);
+            d[n] = if cause.is_ascii_alphabetic() { cause } else { b'-' };
+            n += 1;
+            for &b in b" vc=" {
+                d[n] = b;
+                n += 1;
+            }
+            d[n] = b'0' + u8::from(spr.is_some_and(|spr| spr.vconn_on));
+            n += 1;
+            for &b in b" st0=" {
+                d[n] = b;
+                n += 1;
+            }
+            n = crate::push_hex8(
+                &mut d,
+                n,
+                u32::from(fusb302_pd::phy::LAST_GATE_STATUS0.load(Ordering::Relaxed)),
+            );
+            d[n] = b'\r';
+            d[n + 1] = b'\n';
+            crate::pd_log(&d[..n + 2]);
         }
     }
     VIEW.boot_step.store(observation.boot_step, Ordering::Relaxed);
@@ -1585,7 +1630,7 @@ async fn session() {
                                 u32::from(report.revision),
                             )
                         });
-                    let mut d = [0u8; 40];
+                    let mut d = [0u8; 48];
                     let mut n = 0;
                     for &b in b"[cable] report s=" {
                         d[n] = b;
@@ -1602,6 +1647,22 @@ async fn session() {
                         n += 1;
                     }
                     n = crate::push_dec(&mut d, n, rev);
+                    // r271: the SOP' Soft_Reset outcome — 0 not sent, 1 no
+                    // GoodCRC (no e-marker answered), 2 no Accept, 3 accepted.
+                    for &b in b" sync=" {
+                        d[n] = b;
+                        n += 1;
+                    }
+                    n = crate::push_dec(
+                        &mut d,
+                        n,
+                        observation.spr.map_or(0, |spr| match spr.cable_modes.sync {
+                            pd_protocol::pd_cable_modes::Sync::NotSent => 0,
+                            pd_protocol::pd_cable_modes::Sync::NoGoodCrc => 1,
+                            pd_protocol::pd_cable_modes::Sync::NoAccept => 2,
+                            pd_protocol::pd_cable_modes::Sync::Accepted => 3,
+                        }),
+                    );
                     for &b in b"\r\n" {
                         d[n] = b;
                         n += 1;
