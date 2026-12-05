@@ -81,7 +81,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r283";
+const BUILD: &[u8] = b"r284";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -519,6 +519,9 @@ async fn main(spawner: Spawner) {
     // before it PASSTHROUGH always read its OFF default. Holding BACK
     // while plugging in skips passthrough for this boot (the escape if
     // the sniffer ever leaves the VBUS-powered meter power-cycling).
+    // r284: a sink boot for a stored target opens that target's page
+    // (the page whose OK armed it), not POWER.
+    let mut boot_screen: Option<(Screen, u16)> = None;
     {
         let btns = buttons::Buttons::new();
         Timer::after_millis(2).await; // internal pull-up settle
@@ -561,6 +564,14 @@ async fn main(spawner: Spawner) {
                     n += 1;
                 }
                 say(&d[..n]);
+                boot_screen = Some((
+                    match kind {
+                        1 => Screen::Pd,
+                        2 => Screen::Avs,
+                        _ => Screen::Profiles,
+                    },
+                    mv,
+                ));
                 spawner.spawn(pd_task::sink_boot().expect("one pd task"));
             } else {
                 spawner.spawn(pd_task::run().expect("one pd task"));
@@ -737,7 +748,19 @@ async fn main(spawner: Spawner) {
     if boot_flipped {
         lcd.set_inverted(true).await;
     }
-    ui.enter(&mut lcd, Screen::Power).await;
+    match boot_screen {
+        Some((screen, mv)) => {
+            ui.enter(&mut lcd, screen).await;
+            // The page's own editor value is the stored target (enter()
+            // seeds from caps, which this early boot has not heard yet).
+            match screen {
+                Screen::Pd => ui.pps_mv = mv,
+                Screen::Avs => ui.avs_mv = mv,
+                _ => {}
+            }
+        }
+        None => ui.enter(&mut lcd, Screen::Power).await,
+    }
 
     // r102: EXINT lines. Buttons keep their pull-ups (Buttons::new) and
     // gain edge interrupts (both edges — the loop level-debounces as
