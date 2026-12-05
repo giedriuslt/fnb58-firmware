@@ -529,8 +529,9 @@ fn update(
                 return State::Off;
             }
             let in_window = ENTRY_VBUS_WINDOW.contains(&vbus_mv);
-            let pd_idle = !crate::pd_task::SESSION_ACTIVE.load(Ordering::Relaxed)
-                && !crate::pd_task::BUSY.load(Ordering::Relaxed);
+            // r289: the same gate the UI checks before it offers the
+            // PD-ACTIVE reboot instead of a commit (pd_task::blocks_legacy).
+            let pd_idle = !crate::pd_task::blocks_legacy();
             if !in_window || !pd_idle {
                 // Loud, with the reason: no silent refusal.
                 log_dec(

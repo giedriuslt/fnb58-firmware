@@ -173,12 +173,38 @@ pub fn boot_bits(kind: u8, mv: u16) -> u32 {
     BOOT_ARMED | (u32::from(kind & 0b11) << 17) | ((u32::from(mv) / 20 & 0x7FF) << 19)
 }
 
-/// Decode a record word's boot target: `(kind, mv)` when armed.
+/// Decode a record word's boot target: `(kind, mv)` when armed with a
+/// PD kind (0..2). r289: kind 3 is the TRIGGER-page boot
+/// ([`boot_trigger_from_record`]), never a PD target.
 pub fn boot_from_record(word: u32) -> Option<(u8, u16)> {
-    if word & BOOT_ARMED == 0 {
+    if word & BOOT_ARMED == 0 || word >> 17 & 0b11 == BOOT_KIND_TRIGGER {
         return None;
     }
     Some(((word >> 17 & 0b11) as u8, ((word >> 19 & 0x7FF) * 20) as u16))
+}
+
+/// r289: the boot field's fourth kind: "open a TRIGGER protocol page" —
+/// stored by the PD-ACTIVE modal's OK before the reboot that drops the
+/// PD contract, so the meter comes back listening (no contract) on the
+/// legacy page the user was on. Bits 19..21 the picker row, bits 22..29
+/// the page's target in 100 mV units (every legacy target is a 100 mV
+/// multiple <= 20 V). Bits 30..31 stay clear (no calibration tag).
+pub const BOOT_KIND_TRIGGER: u32 = 3;
+
+/// r289: pack a TRIGGER-page boot (`row` = the picker row 0..7).
+pub fn boot_trigger_bits(row: u8, mv: u16) -> u32 {
+    BOOT_ARMED
+        | (BOOT_KIND_TRIGGER << 17)
+        | (u32::from(row & 0b111) << 19)
+        | ((u32::from(mv) / 100 & 0xFF) << 22)
+}
+
+/// r289: decode a TRIGGER-page boot: `(row, mv)` when armed with kind 3.
+pub fn boot_trigger_from_record(word: u32) -> Option<(u8, u16)> {
+    if word & BOOT_ARMED == 0 || word >> 17 & 0b11 != BOOT_KIND_TRIGGER {
+        return None;
+    }
+    Some(((word >> 19 & 0b111) as u8, ((word >> 22 & 0xFF) * 100) as u16))
 }
 
 /// The scan fold's carried findings: the newest dim minutes, the newest
@@ -268,6 +294,20 @@ mod tests {
             assert_eq!(dim_minutes_from_record(word), Some(1));
         }
         assert_eq!(boot_from_record(settings_word(1, 0, true, 3, true)), None);
+    }
+
+    #[test]
+    fn trigger_boot_roundtrips_and_is_never_a_pd_target() {
+        for (row, mv) in [(3u8, 9_000u16), (4, 20_000), (5, 12_000), (7, 3_000), (0, 5_000)] {
+            let word = settings_word(5, 2, true, 1, true) | boot_trigger_bits(row, mv);
+            assert_eq!(boot_trigger_from_record(word), Some((row, mv)));
+            assert_eq!(boot_from_record(word), None);
+            assert_ne!(word >> 24, 0xca);
+            assert_eq!(word & 0x3FFF_0000, boot_trigger_bits(row, mv));
+            assert_eq!(dim_minutes_from_record(word), Some(5));
+        }
+        let pd = settings_word(1, 0, false, 0, false) | boot_bits(1, 9_000);
+        assert_eq!(boot_trigger_from_record(pd), None);
     }
 
     #[test]

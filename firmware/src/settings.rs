@@ -104,6 +104,12 @@ pub fn boot_target() -> Option<(u8, u16)> {
     settings_core::boot_from_record(BOOT.load(core::sync::atomic::Ordering::Relaxed))
 }
 
+/// r289: the armed TRIGGER-page boot, `(picker row, target mV)` — the
+/// PD-ACTIVE modal's OK stored it before rebooting out of the contract.
+pub fn boot_trigger() -> Option<(u8, u16)> {
+    settings_core::boot_trigger_from_record(BOOT.load(core::sync::atomic::Ordering::Relaxed))
+}
+
 /// r283: store `bits` (settings_core::boot_bits, or 0 to clear) with the
 /// current settings — one settings record append.
 pub fn save_boot(flash: &mut Flash, store: &mut Store, bits: u32) {

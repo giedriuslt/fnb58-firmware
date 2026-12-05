@@ -798,6 +798,33 @@ fn restart_requested() -> bool {
     RESTART.load(Ordering::Relaxed)
 }
 
+/// r289: the PD-ACTIVE modal's OK — leave the contract and reboot into
+/// the boot listener (no contract), so a legacy D+/D- trigger can run.
+/// The main task stores the TRIGGER-page boot target first; this rides
+/// the OK restart (engine stop + Hard Reset: the charger drops back to
+/// its 5 V default) and resets the MCU straight after it instead of the
+/// rerun. On charger-only power the Hard Reset's VBUS drop usually
+/// powers the meter off first, which ends in the same boot.
+static REBOOT: AtomicBool = AtomicBool::new(false);
+
+pub fn request_reboot() {
+    REBOOT.store(true, Ordering::Relaxed);
+    request_restart();
+}
+
+/// r289: a PD session holds the port (a contract, or a negotiation in
+/// flight) — the legacy triggers' entry refusal (qc_task's pd_idle) in
+/// one place, so the UI can offer the reboot instead of a FAIL.
+pub fn blocks_legacy() -> bool {
+    SESSION_ACTIVE.load(Ordering::Relaxed) || BUSY.load(Ordering::Relaxed)
+}
+
+fn reboot_now() -> ! {
+    crate::pd_log(b"[pd] reboot to listen (legacy trigger)\r\n");
+    cortex_m::asm::delay(192_000 * 50); // ~50 ms: the log line drains
+    cortex_m::peripheral::SCB::sys_reset();
+}
+
 // r233: the passthrough publish — the SNIFF screen's head line ("SNIFF
 // CC1 RP3.0A M:9") and the message rows (pd_protocol's describe() renders
 // each entry to 24 chars), plus the message count the screen's redraw
@@ -2583,6 +2610,12 @@ async fn session() {
                     START.reset();
                 }
             }
+            // r289: the PD-ACTIVE modal's reboot: the contract is gone
+            // (or never answered) — boot into the listener now, not a
+            // rerun that would contract again.
+            if REBOOT.load(Ordering::Relaxed) {
+                reboot_now();
+            }
         } else if error.is_none() {
             let trace = RefCell::new(pd_spr::MaintainedTrace::default());
             let mut trial = pd_spr::Trial::maintained();
@@ -2961,6 +2994,11 @@ async fn session() {
         // and unlike r146 it is never silent.
         if restart_requested() && error.is_some() {
             crate::pd_log(b"[pd] restart FAIL\r\n");
+            // r289: the modal's reboot still happens (main.rs also has a
+            // fallback deadline for a session that never gets here).
+            if REBOOT.load(Ordering::Relaxed) {
+                reboot_now();
+            }
             RESTART.store(false, Ordering::Relaxed);
             START.reset();
         }

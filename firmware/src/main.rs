@@ -87,7 +87,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r288";
+const BUILD: &[u8] = b"r289";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -532,6 +532,37 @@ async fn main(spawner: Spawner) {
         let btns = buttons::Buttons::new();
         Timer::after_millis(2).await; // internal pull-up settle
         let skip = btns.held(buttons::BACK);
+        // r289: the PD-ACTIVE modal's OK stored a TRIGGER-page boot just
+        // before it rebooted out of the PD contract: clear it FIRST (a
+        // boot that dies comes back on POWER, never looping), restore the
+        // page's target and open that page. The PD task below is the
+        // plain listener (boot_target() never decodes this kind), so no
+        // contract is made and the legacy trigger can run; nothing fires
+        // until the user's OK.
+        if let Some((row, mv)) = settings::boot_trigger() {
+            settings::save_boot(&mut flash, &mut store, 0);
+            if let Some(&protocol) = trigger_core::menu::Protocol::ALL.get(usize::from(row)) {
+                restore_legacy_target(protocol, mv);
+                boot_screen = Some((crate::ui::protocol_screen(protocol), mv));
+            }
+            let mut d = [0u8; 48];
+            let mut n = 0;
+            for &b in b"[ui] boot: trigger page row=" {
+                d[n] = b;
+                n += 1;
+            }
+            n = push_dec(&mut d, n, u32::from(row));
+            for &b in b" mv=" {
+                d[n] = b;
+                n += 1;
+            }
+            n = push_dec(&mut d, n, u32::from(mv));
+            for &b in b"\r\n" {
+                d[n] = b;
+                n += 1;
+            }
+            say(&d[..n]);
+        }
         if settings::passthrough() && !skip {
             spawner.spawn(pd_task::sniff_task().expect("one pd sniffer task"));
             // r287: let the sniffer run NOW. A spawned task only runs at
@@ -806,6 +837,15 @@ async fn main(spawner: Spawner) {
                     ui.avs_mv = mv;
                     ui.avs_focus = true;
                 }
+                // r289: a legacy page after the PD-ACTIVE reboot: its row
+                // in the picker, the page in target selection on the
+                // restored target (OK requests it; nothing auto-fires).
+                Screen::Qc | Screen::Qc3 | Screen::Afc | Screen::Fcp | Screen::Scp => {
+                    if let Some(protocol) = crate::ui::protocol_of(screen) {
+                        ui.trig_sel = protocol;
+                    }
+                    ui.selecting = true;
+                }
                 _ => {
                     ui.profiles_edit = true;
                     ui.profiles_sel = 0;
@@ -1019,6 +1059,9 @@ async fn main(spawner: Spawner) {
     // Held-button bitmask for the PD session's stop gate (persists across
     // loop iterations; r114 reset it every pass, breaking BACK-stop).
     let mut held: u8 = 0;
+    // r289: set by the PD-ACTIVE modal's OK — the main loop's reboot
+    // fallback deadline (boot-relative millis).
+    let mut pd_reboot_at: Option<u32> = None;
 
     loop {
         // Wake on ANY EXTI edge (buttons, FUSB302 INT_N) or every 10 ms
@@ -1098,23 +1141,23 @@ async fn main(spawner: Spawner) {
 
         // r189: the QC screen draws under the same BUSY gate (the QC
         // task's own blocking work is microseconds-scale ADC reads).
-        if ui.screen == Screen::Qc && !pd_task::BUSY.load(Ordering::Relaxed) {
+        if ui.screen == Screen::Qc && !pd_task::BUSY.load(Ordering::Relaxed) && !ui.pd_modal {
             ui.draw_qc(&mut lcd).await;
         }
         // r196: the QC3 screen — same gate (the task's blocking work is
         // µs-scale ADC reads plus 1 ms pulses).
-        if ui.screen == Screen::Qc3 && !pd_task::BUSY.load(Ordering::Relaxed) {
+        if ui.screen == Screen::Qc3 && !pd_task::BUSY.load(Ordering::Relaxed) && !ui.pd_modal {
             ui.draw_qc3(&mut lcd).await;
         }
         // r198: the AFC screen — same gate.
-        if ui.screen == Screen::Afc && !pd_task::BUSY.load(Ordering::Relaxed) {
+        if ui.screen == Screen::Afc && !pd_task::BUSY.load(Ordering::Relaxed) && !ui.pd_modal {
             ui.draw_afc(&mut lcd).await;
         }
         // r269: the Huawei FCP / SCP screens - same gate.
-        if ui.screen == Screen::Fcp && !pd_task::BUSY.load(Ordering::Relaxed) {
+        if ui.screen == Screen::Fcp && !pd_task::BUSY.load(Ordering::Relaxed) && !ui.pd_modal {
             ui.draw_fcp(&mut lcd).await;
         }
-        if ui.screen == Screen::Scp && !pd_task::BUSY.load(Ordering::Relaxed) {
+        if ui.screen == Screen::Scp && !pd_task::BUSY.load(Ordering::Relaxed) && !ui.pd_modal {
             ui.draw_scp(&mut lcd).await;
         }
         // r261: the TRIGGER picker and the AVS page - same gate (the
@@ -1166,6 +1209,23 @@ async fn main(spawner: Spawner) {
         // both self-cache inside draw_cal).
         if ui.screen == Screen::Cal && !pd_task::BUSY.load(Ordering::Relaxed) {
             ui.draw_cal(&mut lcd).await;
+        }
+
+        // r289: the PD-ACTIVE child window draws once, off a PD exchange
+        // (the BUSY gate every body draw keeps); after its OK, the reboot
+        // fallback: the PD task resets right after its Hard Reset, but a
+        // session that never reaches it must not leave the meter waiting.
+        if ui.pd_modal && !ui.pd_modal_drawn && !pd_task::BUSY.load(Ordering::Relaxed) {
+            ui.pd_modal_drawn = true;
+            ui.draw_pd_modal(&mut lcd).await;
+            ui.draw_hint(&mut lcd).await;
+        }
+        if let Some(at) = pd_reboot_at
+            && (now_ms.wrapping_sub(at) as i32) >= 0
+        {
+            send_direct(b"[ui] pd reboot fallback\r\n");
+            cortex_m::asm::delay(192_000 * 50); // ~50 ms CDC drain
+            cortex_m::peripheral::SCB::sys_reset();
         }
 
         // r225: console 'x' — advance one screen forward (the remote
@@ -1292,6 +1352,11 @@ async fn main(spawner: Spawner) {
                     Screen::Settings => ui.draw_settings(&mut lcd).await,
                     Screen::Cal => ui.draw_cal(&mut lcd).await,
                 }
+                // r289: the PD-ACTIVE child window stays on top.
+                if ui.pd_modal {
+                    ui.draw_pd_modal(&mut lcd).await;
+                    ui.draw_hint(&mut lcd).await;
+                }
                 lcd.capture = false;
                 let mut d = [0u8; 32];
                 let mut n = 0;
@@ -1384,6 +1449,48 @@ async fn main(spawner: Spawner) {
             if !down {
                 continue;
             }
+            // r289: the PD-ACTIVE child window owns the buttons. OK = store
+            // the TRIGGER-page boot and reboot out of the contract; BACK =
+            // close it, the page back exactly as before its OK (still in
+            // target selection). LEFT/RIGHT do nothing; after the OK every
+            // press is ignored until the reset.
+            if ui.pd_modal {
+                if pd_reboot_at.is_some() {
+                    continue;
+                }
+                match i {
+                    buttons::OK => {
+                        if let Some(protocol) = crate::ui::protocol_of(ui.screen) {
+                            let mv = legacy_target_mv(protocol);
+                            settings::save_boot(
+                                &mut flash,
+                                &mut store,
+                                settings_core::boot_trigger_bits(protocol.index() as u8, mv),
+                            );
+                        }
+                        if ui.pd_modal_drawn && !pd_task::BUSY.load(Ordering::Relaxed) {
+                            ui.draw_pd_modal_rebooting(&mut lcd).await;
+                        }
+                        sender.push(b"[ui] pd active: reboot accepted\r\n");
+                        pd_task::request_reboot();
+                        pd_reboot_at = Some(now_ms.wrapping_add(6000));
+                    }
+                    buttons::BACK => {
+                        ui.selecting = true;
+                        if pd_task::BUSY.load(Ordering::Relaxed) {
+                            // The page's next draw (after the exchange)
+                            // repaints the body under the box.
+                            ui.pd_modal = false;
+                            ui.force_repaint();
+                        } else {
+                            ui.close_pd_modal(&mut lcd).await;
+                        }
+                        sender.push(b"[ui] pd active: reboot declined\r\n");
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match ui.on_press(i) {
                 Press::Switch(screen) => ui.enter(&mut lcd, screen).await,
                 Press::Commit => {
@@ -1392,6 +1499,19 @@ async fn main(spawner: Spawner) {
                         qc_task::reset_peaks();
                         sender.push(b"[meter] peaks reset\r\n");
                         ui.force_repaint();
+                    }
+                    // r289: a legacy D+/D- trigger while a PD session holds
+                    // the port: the QC task would refuse it (FAIL / NO VBUS
+                    // or PD BUSY). Offer the reboot into the listener
+                    // instead; nothing is requested.
+                    else if matches!(
+                        ui.screen,
+                        Screen::Qc | Screen::Qc3 | Screen::Afc | Screen::Fcp | Screen::Scp
+                    ) && pd_task::blocks_legacy()
+                    {
+                        ui.pd_modal = true;
+                        ui.pd_modal_drawn = false;
+                        sender.push(b"[ui] pd active: legacy trigger offers reboot\r\n");
                     }
                     // r189/r196: the QC screens' OK requests their target
                     // through the QC task (entry guard inside the task).
@@ -2133,7 +2253,7 @@ async fn main(spawner: Spawner) {
             if arm != 0 {
                 settings::save_boot(&mut flash, &mut store, arm);
                 pd_task::BOOT_ARM.store(0, Ordering::Relaxed);
-            } else if settings::BOOT.load(Ordering::Relaxed) != 0
+            } else if settings::boot_target().is_some()
                 && pd_task::VIEW.contract.load(Ordering::Relaxed)
                 && !pd_task::BUSY.load(Ordering::Relaxed)
             {
@@ -3474,3 +3594,56 @@ fn send_sector_dump(flash: &mut flash::Flash, sector: u32) {
     }
 }
 
+
+/// r289: the legacy page's pending target in mV (what its OK would
+/// request) — stored with the PD-ACTIVE modal's TRIGGER-page boot.
+fn legacy_target_mv(protocol: trigger_core::menu::Protocol) -> u16 {
+    use trigger_core::menu::Protocol;
+    match protocol {
+        Protocol::Qc2 => qc_task::TARGETS_MV
+            .get(usize::from(qc_task::TARGET.load(Ordering::Relaxed)))
+            .copied()
+            .unwrap_or(5000),
+        Protocol::Qc3 => qc_task::M3_TARGET.load(Ordering::Relaxed),
+        Protocol::Afc => qc_task::AFC_TARGET.load(Ordering::Relaxed),
+        Protocol::Fcp => qc_task::FCP_TARGET.load(Ordering::Relaxed),
+        Protocol::Scp => qc_task::SCP_TARGET.load(Ordering::Relaxed),
+        _ => 0,
+    }
+}
+
+/// r289: put a stored legacy target back after the PD-ACTIVE reboot
+/// (only values the page itself can select; anything else keeps the
+/// page's default).
+fn restore_legacy_target(protocol: trigger_core::menu::Protocol, mv: u16) {
+    use trigger_core::menu::Protocol;
+    match protocol {
+        Protocol::Qc2 => {
+            if let Some(i) = qc_task::TARGETS_MV.iter().position(|&t| t == mv) {
+                qc_task::TARGET.store(i as u8, Ordering::Relaxed);
+            }
+        }
+        Protocol::Qc3 => {
+            if (qc_task::M3_MIN_MV..=qc_task::M3_MAX_MV).contains(&mv) {
+                qc_task::M3_TARGET.store(mv, Ordering::Relaxed);
+            }
+        }
+        Protocol::Afc => {
+            if qc_task::AFC_TARGETS_MV.contains(&mv) {
+                qc_task::AFC_TARGET.store(mv, Ordering::Relaxed);
+            }
+        }
+        Protocol::Fcp => {
+            if qc_task::FCP_TARGETS_MV.contains(&mv) {
+                qc_task::FCP_TARGET.store(mv, Ordering::Relaxed);
+            }
+        }
+        Protocol::Scp => {
+            let (lo, hi) = qc_task::scp_ui_range();
+            if (lo..=hi).contains(&mv) {
+                qc_task::SCP_TARGET.store(mv, Ordering::Relaxed);
+            }
+        }
+        _ => {}
+    }
+}

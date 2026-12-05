@@ -425,6 +425,12 @@ pub struct Ui {
     /// r172: the PPS screen's voltage-selection mode (OK enters, OK
     /// commits, BACK exits; LEFT/RIGHT cycle the target inside it).
     pub selecting: bool,
+    /// r289: the PD-ACTIVE child window is up over a legacy page (a
+    /// D+/D- trigger's OK while a PD session holds the port): it owns
+    /// the buttons, and the page's body draws pause under it.
+    pub pd_modal: bool,
+    /// r289: the child window is on the panel (its draw waits out BUSY).
+    pub pd_modal_drawn: bool,
     /// PD-view identity at the last redraw (values that change rarely).
     pd_phase: u8,
     pd_mv: u16,
@@ -589,6 +595,8 @@ pub struct Ui {
 /// r278: the hint bar's top row: 240 - 1 (the one empty row) - 14 (a
 /// scale 2 glyph's height).
 const HINT_Y: u16 = 225;
+/// r289: the PD-ACTIVE child window's box (x0, y0, x1, y1).
+const PD_MODAL_BOX: (u16, u16, u16, u16) = (36, 62, 284, 172);
 
 /// r278: the overview's card tops (see draw_power): VOLTAGE 34..78,
 /// CURRENT 86..130, POWER + D+/D- 138..186, PROTOCOL 194..216, then the
@@ -840,6 +848,8 @@ impl Ui {
         Self {
             screen: Screen::Power,
             selecting: false,
+            pd_modal: false,
+            pd_modal_drawn: false,
             pd_phase: 0xFF,
             pd_mv: 0xFFFF,
             pd_ma: 0xFFFF,
@@ -1586,6 +1596,7 @@ impl Ui {
         // settings-row OK).
         self.screen = screen;
         self.selecting = false;
+        self.pd_modal = false;
         self.cal_active = false;
         self.cal_picking = false;
         // Force the next screen-specific redraw.
@@ -1609,6 +1620,8 @@ impl Ui {
     /// the hint (the erase + redraw blinked the hint on every call).
     pub async fn draw_hint(&self, lcd: &mut Lcd) {
         let hint: &[u8] = match self.screen {
+            // r289: the PD-ACTIVE child window's choice.
+            _ if self.pd_modal => b"OK:REBOOT BK:NO",
             // r224: the overview's gestures (LR navigates, OK resets the
             // session peaks — kws-x1's hold-OK reset without long-press).
             Screen::Power => b"< > SCRN OK:RST",
@@ -1682,6 +1695,51 @@ impl Ui {
         // (r224..r277: y 216, 10 empty rows below). Every body ends by
         // y 216 (the ENERGY TIME card, the lowest), so nothing meets it.
         field(lcd, 8, HINT_Y, hint, 26, false, 2, GRAY).await;
+    }
+
+    /// r289: the PD-ACTIVE child window — a bordered box centred over the
+    /// page body (y 62..172, clear of the header and the hint bar at
+    /// HINT_Y): a legacy D+/D- trigger cannot run while a PD contract
+    /// holds the port, so instead of the FAIL / NO VBUS refusal it offers
+    /// the reboot into the listener. Every string uses glyphs the 5x7
+    /// font has (P D A C T I V E R B O ? K : Y S N, space). One fill +
+    /// outline + three opaque text rows; drawn once per opening.
+    pub async fn draw_pd_modal(&self, lcd: &mut Lcd) {
+        let (x0, y0, x1, y1) = PD_MODAL_BOX;
+        lcd.fill_window(x0, y0, x1, y1, BLACK).await;
+        lcd.rounded_outline(x0, y0, x1, y1, 5, ORANGE).await;
+        lcd.rounded_outline(x0 + 2, y0 + 2, x1 - 2, y1 - 2, 4, ORANGE).await;
+        // Centred: scale-3 cells are 18 px (15 + 3 gap), scale 2 12 px.
+        let centre = |s: &[u8], scale: u16| 160 - (s.len() as u16 * 6 * scale - scale) / 2;
+        let l1: &[u8] = b"PD ACTIVE";
+        let l2: &[u8] = b"REBOOT?";
+        let l3: &[u8] = b"OK:YES  BK:NO";
+        lcd.draw_text(centre(l1, 3), y0 + 16, l1, 3, ORANGE, BLACK).await;
+        lcd.draw_text(centre(l2, 3), y0 + 46, l2, 3, WHITE, BLACK).await;
+        lcd.draw_text(centre(l3, 2), y0 + 84, l3, 2, GRAY, BLACK).await;
+    }
+
+    /// r289: the accepted modal's last frame — the reboot follows.
+    pub async fn draw_pd_modal_rebooting(&self, lcd: &mut Lcd) {
+        let (x0, y0, x1, _) = PD_MODAL_BOX;
+        let l2: &[u8] = b"REBOOTING";
+        // Row 2 (scale 3) and row 3 (scale 2) repainted opaque, inside
+        // the inner outline.
+        lcd.fill_window(x0 + 4, y0 + 46, x1 - 4, y0 + 46 + 20, BLACK).await;
+        lcd.fill_window(x0 + 4, y0 + 84, x1 - 4, y0 + 84 + 13, BLACK).await;
+        let x = 160 - (l2.len() as u16 * 18 - 3) / 2;
+        lcd.draw_text(x, y0 + 46, l2, 3, WHITE, BLACK).await;
+    }
+
+    /// r289: erase the child window and repaint the page under it (the
+    /// page's own draw caches reset; its next pass redraws the body).
+    pub async fn close_pd_modal(&mut self, lcd: &mut Lcd) {
+        let (x0, y0, x1, y1) = PD_MODAL_BOX;
+        self.pd_modal = false;
+        self.pd_modal_drawn = false;
+        lcd.fill_window(x0, y0, x1, y1, BLACK).await;
+        self.force_repaint();
+        self.draw_hint(lcd).await;
     }
 
     /// r189: the QC screen — state, target, the measured line taps and
