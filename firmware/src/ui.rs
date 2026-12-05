@@ -477,6 +477,9 @@ pub struct Ui {
     /// r229: the profiles selector's state (kws-x1's editing flag and
     /// the previewed row) plus the body's identity cache.
     pub profiles_edit: bool,
+    /// r286: a stored-target boot's voltage, waiting for the offer to put
+    /// the PROFILES preview on its row (0 = none).
+    pub profiles_boot_mv: u16,
     pub profiles_sel: usize,
     pub profiles_drawn: (bool, usize, usize, u16, bool),
     /// r233: the sniff body's identity (the message count).
@@ -867,6 +870,7 @@ impl Ui {
             afc_peak: 0xFFFF,
             sw_drawn: None,
             profiles_edit: false,
+            profiles_boot_mv: 0,
             profiles_sel: 0,
             profiles_drawn: (true, usize::MAX, 0, 0, false),
             sniff_drawn: u16::MAX,
@@ -3435,6 +3439,15 @@ impl Ui {
     pub async fn draw_profiles(&mut self, lcd: &mut Lcd) {
         use core::sync::atomic::Ordering;
         let n = crate::pd_task::CAPS_N.load(Ordering::Relaxed);
+        // r286: the stored-target boot opened this page in edit mode; the
+        // preview moves to that voltage's row once the offer is known.
+        if self.profiles_boot_mv != 0 && n > 0 {
+            let mv = self.profiles_boot_mv;
+            self.profiles_boot_mv = 0;
+            if let Some(i) = (0..n).find(|&i| crate::pd_task::CAPS_MV[i].load(Ordering::Relaxed) == mv) {
+                self.profiles_sel = i;
+            }
+        }
         let contract_mv = crate::pd_task::VIEW.selected_mv.load(Ordering::Relaxed);
         let contracted = crate::pd_task::VIEW.contract.load(Ordering::Relaxed);
         // r265: the running sniffer is part of the identity, so a page

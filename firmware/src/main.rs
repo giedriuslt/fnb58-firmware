@@ -81,7 +81,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r285";
+const BUILD: &[u8] = b"r286";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -753,11 +753,23 @@ async fn main(spawner: Spawner) {
             ui.enter(&mut lcd, screen).await;
             // The page's own editor value is the stored target (enter()
             // seeds from caps, which this early boot has not heard yet).
+            // r286: and the page opens in its edit state, on that value.
             match screen {
-                Screen::Pd => ui.pps_mv = mv,
-                Screen::Avs => ui.avs_mv = mv,
-                _ => {}
+                Screen::Pd => {
+                    ui.pps_mv = mv;
+                    ui.pps_focus = Some(crate::ui::PpsFocus::Volts);
+                }
+                Screen::Avs => {
+                    ui.avs_mv = mv;
+                    ui.avs_focus = true;
+                }
+                _ => {
+                    ui.profiles_edit = true;
+                    ui.profiles_sel = 0;
+                    ui.profiles_boot_mv = mv;
+                }
             }
+            ui.draw_hint(&mut lcd).await;
         }
         None => ui.enter(&mut lcd, Screen::Power).await,
     }
