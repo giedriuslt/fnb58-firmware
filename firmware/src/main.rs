@@ -72,6 +72,12 @@ static OPEN_TRIGGER: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8
 /// save → boot-scan path is checked on the device without the buttons.
 static TONE_TOGGLE_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// r287: console 'pp' — flip the stored PD PASS flag (the SET screen's
+/// PD PASS row) and save it, armed like 'bt'. It applies at the next
+/// boot, as the SET row's OK does; bench checks of the passthrough boot
+/// need no button presses.
+static PASS_TOGGLE_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 /// r239d: the meter arm's last-read health, for the transition logs.
 static METER_WAS_OK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
@@ -81,7 +87,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r286";
+const BUILD: &[u8] = b"r287";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -528,6 +534,43 @@ async fn main(spawner: Spawner) {
         let skip = btns.held(buttons::BACK);
         if settings::passthrough() && !skip {
             spawner.spawn(pd_task::sniff_task().expect("one pd sniffer task"));
+            // r287: let the sniffer run NOW. A spawned task only runs at
+            // main's next await, which used to be inside the LCD init
+            // (~600 ms in): the CC pull-downs stayed on that long. Yield
+            // until its first attempt is done (Rd released, or restored
+            // on a failure), before the flash recovery and the LCD init.
+            // BACK held at plug-in (above) still skips all of this.
+            let wait_from = embassy_time::Instant::now();
+            let mut timed_out = false;
+            while !pd_task::SNIFF_FIRST.load(Ordering::Acquire) {
+                if wait_from.elapsed().as_millis() >= 300 {
+                    timed_out = true;
+                    break;
+                }
+                Timer::after_millis(1).await;
+            }
+            let mut d = [0u8; 64];
+            let mut n = 0;
+            let head: &[u8] = if timed_out {
+                b"[pd] sniff first attempt wait TIMEOUT t="
+            } else {
+                b"[pd] sniff first attempt seen t="
+            };
+            for &b in head {
+                d[n] = b;
+                n += 1;
+            }
+            n = push_dec(&mut d, n, embassy_time::Instant::now().as_millis() as u32);
+            for &b in b" waited=" {
+                d[n] = b;
+                n += 1;
+            }
+            n = push_dec(&mut d, n, wait_from.elapsed().as_millis() as u32);
+            for &b in b"\r\n" {
+                d[n] = b;
+                n += 1;
+            }
+            say(&d[..n]);
         } else {
             if settings::passthrough() {
                 say(b"[pd] BACK held: passthrough skipped\r\n");
@@ -1169,6 +1212,29 @@ async fn main(spawner: Spawner) {
             settings::log_tone();
             if ui.screen == Screen::Settings {
                 ui.set_tone_muted = settings::tone_muted();
+                ui.set_drawn = -1;
+            }
+        }
+        // r287: console 'pp' — flip PD PASS and save (the 'bt' pattern).
+        if PASS_TOGGLE_ARMED.swap(false, Ordering::Relaxed) {
+            let pass = !settings::PASSTHROUGH.load(Ordering::Relaxed);
+            settings::save(
+                &mut flash,
+                &mut store,
+                settings::DIM_MINUTES.load(Ordering::Relaxed),
+                settings::ENERGY_IDX.load(Ordering::Relaxed),
+                pass,
+                settings::REC_IDX.load(Ordering::Relaxed),
+                settings::tone_muted(),
+                settings::applied(),
+            );
+            sender.push(if settings::PASSTHROUGH.load(Ordering::Relaxed) {
+                b"[set] pd pass=ON (next boot)\r\n"
+            } else {
+                b"[set] pd pass=OFF (next boot)\r\n"
+            });
+            if ui.screen == Screen::Settings {
+                ui.set_passthrough = settings::PASSTHROUGH.load(Ordering::Relaxed);
                 ui.set_drawn = -1;
             }
         }
@@ -2752,6 +2818,10 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
         b'b' if cmd == b"bt" => {
             TONE_TOGGLE_ARMED.store(true, Ordering::Relaxed);
             send_direct(b"[set] button tone toggle armed\r\n");
+        }
+        b'p' if cmd == b"pp" => {
+            PASS_TOGGLE_ARMED.store(true, Ordering::Relaxed);
+            send_direct(b"[set] pd pass toggle armed\r\n");
         }
         // r216: toggle the idle dim immediately (the same 20%/100% the
         // idle logic applies) — hardware verification without waiting

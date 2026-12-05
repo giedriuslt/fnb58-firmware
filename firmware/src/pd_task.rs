@@ -907,8 +907,47 @@ pub async fn sniff_task() {
     // charger that loses its sink cuts VBUS, and with the flag stored ON
     // every reboot would release Rd again (the bootloop that hid the SET
     // screen). Only a running sniffer keeps the sink off.
+    //
+    // r287: the fallback is the r282 boot path (listen for the offer,
+    // contract only when a PD page asks), the same as run() — not the
+    // pre-r282 contracting session. sniff() returns with the power-on
+    // set restored (Rd on both CCs), which is listen()'s start state
+    // (listen_attempt rewrites the baseline itself anyway).
     sniff().await;
+    listen().await;
     session().await;
+}
+
+/// r287: set once the sniffer's FIRST start attempt has returned (Rd
+/// released and either listening, waiting with Rd off, or — on a
+/// failure — the power-on Rd restored). main waits for this before the
+/// flash recovery and the LCD init, so the CC pull-downs come off within
+/// milliseconds of boot instead of ~600 ms in (the sniffer task only
+/// runs at main's first await).
+pub static SNIFF_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// r287: mark (once) the first sniff attempt's outcome: S started,
+/// W waiting with Rd off, F failed (baseline restored).
+fn sniff_first_done(outcome: u8) {
+    if SNIFF_FIRST.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut d = [0u8; 48];
+    let mut n = 0;
+    for &b in b"[pd] sniff first attempt t=" {
+        d[n] = b;
+        n += 1;
+    }
+    n = crate::push_dec(&mut d, n, embassy_time::Instant::now().as_millis() as u32);
+    for &b in b" r=" {
+        d[n] = b;
+        n += 1;
+    }
+    d[n] = outcome;
+    d[n + 1] = b'\r';
+    d[n + 2] = b'\n';
+    crate::pd_log(&d[..n + 3]);
+    SNIFF_FIRST.store(true, Ordering::Release);
 }
 
 /// r264: true only while the receive-only sniffer is actually listening
@@ -1104,9 +1143,14 @@ async fn sniff() {
         let mut waiting = 0u8;
         let started = loop {
             match sniff_attempt(waiting).await {
-                Attempt::Started(sniffer) => break Some(sniffer),
+                Attempt::Started(sniffer) => {
+                    sniff_first_done(b'S');
+                    break Some(sniffer);
+                }
+                // r287: the F mark waits for the baseline restore below.
                 Attempt::Fail => break None,
                 Attempt::Wait(reason) => {
+                    sniff_first_done(b'W');
                     if reason != waiting {
                         crate::pd_log(if reason == WAIT_NO_SOURCE {
                             b"[pd] sniff wait: no source, Rd off\r\n"
@@ -1139,7 +1183,8 @@ async fn sniff() {
                     crate::pd_log(b"[pd] sniff Rd restore FAIL\r\n");
                 }
             }
-            crate::pd_log(b"[pd] sniff not started: sink fallback\r\n");
+            sniff_first_done(b'F');
+            crate::pd_log(b"[pd] sniff not started: listen fallback\r\n");
             return;
         };
         let cc = Some(sniffer.selected());
