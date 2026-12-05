@@ -81,7 +81,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r284";
+const BUILD: &[u8] = b"r285";
 
 use crate::ui::Press;
 use crate::ui::Screen;

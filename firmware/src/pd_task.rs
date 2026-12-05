@@ -2233,6 +2233,20 @@ async fn session() {
                     COMMIT.swap(false, Ordering::Relaxed)
                 };
                 let pre_contract = established.is_none();
+                // r285: a pre-contract target the fresh offer cannot serve
+                // (another charger, a range gone) must not leave the caps
+                // unanswered — the source would Hard-Reset (a VBUS cut,
+                // a reboot on charger power). Once the engine holds caps,
+                // fall back to the fixed 5 V every source offers.
+                let caps_known = selection.option_count() > 0
+                    && CAPS_COUNT.load(Ordering::Relaxed) > 0;
+                let fall_back = |why: &[u8]| {
+                    crate::pd_log(why);
+                    DESIRED_PPS.store(false, Ordering::Relaxed);
+                    DESIRED_AVS.store(false, Ordering::Relaxed);
+                    DESIRED_MV.store(5_000, Ordering::Relaxed);
+                    COMMIT.store(false, Ordering::Relaxed);
+                };
                 let desired = DESIRED_MV.load(Ordering::Relaxed);
                 let desired_ma = DESIRED_MA.load(Ordering::Relaxed);
                 let pps = DESIRED_PPS.load(Ordering::Relaxed);
@@ -2278,6 +2292,8 @@ async fn session() {
                         // yet: retry silently on the next poll.
                         if !pre_contract {
                             crate::pd_log(b"[pd] avs: no range holds mv\r\n");
+                        } else if caps_known {
+                            fall_back(b"[pd] boot avs target not offered: 5V\r\n");
                         }
                         return;
                     };
@@ -2297,6 +2313,8 @@ async fn session() {
                     let Some(object) = range else {
                         if !pre_contract {
                             crate::pd_log(b"[pd] pps: no range holds mv\r\n");
+                        } else if caps_known {
+                            fall_back(b"[pd] boot pps target not offered: 5V\r\n");
                         }
                         return;
                     };
@@ -2321,12 +2339,21 @@ async fn session() {
                     let Some(target) = match_ else {
                         if commit && !pre_contract {
                             crate::pd_log(b"[pd] arm: not offered\r\n");
+                        } else if pre_contract && caps_known && desired != 5_000 {
+                            fall_back(b"[pd] boot target not offered: 5V\r\n");
                         }
                         return;
                     };
                     target
                 };
-                if selection.preview(target) && selection.confirm() {
+                let previewed = selection.preview(target);
+                if !previewed && pre_contract && (pps || avs || desired != 5_000) {
+                    // The engine refused the target itself (a current or
+                    // step it cannot request): the 5 V fallback, next poll.
+                    fall_back(b"[pd] boot target refused: 5V\r\n");
+                    return;
+                }
+                if previewed && selection.confirm() {
                     COMMIT.store(false, Ordering::Relaxed);
                     // r176: the exchange window opens HERE, not at session
                     // start: the answer wait (Request -> Accept -> PS_RDY,
