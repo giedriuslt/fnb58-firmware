@@ -3143,20 +3143,33 @@ impl Ui {
                 GREEN,
             ),
         ];
-        // r276: three FIXED 12-cell slots (x 10, 112, 214). The old
-        // spread placed each pair after the previous one's text width,
-        // so a value growing or shrinking by a digit moved the next pairs
-        // and left their old glyphs in the 6 px past the 12-cell pad.
+        // r276: three FIXED slots (x 10, 112, 214). The old spread
+        // placed each pair after the previous one's text width, so a
+        // value growing or shrinking by a digit moved the next pairs and
+        // left their old glyphs in the 6 px past the 12-cell pad.
+        // r277: NOW and MAX are joined by "/" (they ran together:
+        // "0.0590.060V"); a 24-byte line instead of Line12, whose 12
+        // cells cut the pair, and 16-cell slots ("240.000/240.000W" is
+        // the longest): 10..106, 112..208, 214..310, inside the card.
         for (i, (now, mx, unit, color)) in pairs.into_iter().enumerate() {
-            let mut l = Line12::new();
-            for half in [now, mx] {
+            let mut l = [0u8; 24];
+            let mut n = 0;
+            for (k, half) in [now, mx].into_iter().enumerate() {
+                if k > 0 {
+                    l[n] = b'/';
+                    n += 1;
+                }
                 match half {
-                    Some(v) => l.num_u32(v, 3),
-                    None => l.push(b"--.---"),
+                    Some(v) => n = fixed(&mut l, n, v, 3),
+                    None => {
+                        l[n..n + 6].copy_from_slice(b"--.---");
+                        n += 6;
+                    }
                 }
             }
-            l.push(unit);
-            field(lcd, 10 + i as u16 * 102, 52, l.bytes(), 12, false, 1, color).await;
+            l[n] = unit[0];
+            n += 1;
+            field(lcd, 10 + i as u16 * 102, 52, &l[..n], 16, false, 1, color).await;
         }
 
         // The plot: y 84..204, x 4..315.
@@ -4099,17 +4112,18 @@ impl Ui {
             let min_mv = crate::pd_task::PPS_MIN_MV[k].load(Ordering::Relaxed);
             let max_mv = crate::pd_task::PPS_MAX_MV[k].load(Ordering::Relaxed);
             let max_ma = crate::pd_task::PPS_MAX_MA[k].load(Ordering::Relaxed);
-            let mut l = Line12::new();
-            l.num_u32(u32::from(min_mv), 3);
-            l.push(b"-");
-            l.num_u32(u32::from(max_mv), 3);
-            l.push(b"V ");
-            l.num_u32(u32::from(max_ma), 3);
-            l.push(b"A");
-            let w = l.len as u16 * 6;
-            l.pad();
-            lcd.draw_text(305 - w, 44 + k as u16 * 14, l.bytes(), 1, CYAN, BLACK)
-                .await;
+            // r277: a 24-byte line (the AVS rows' way): Line12's 12
+            // cells cut "3.300-21.000V 5.000A" (20) to "3.300-21.000".
+            // The body is cleared before this draw, so no pad is needed.
+            let mut l = [0u8; 24];
+            let mut m = fixed(&mut l, 0, u32::from(min_mv), 3);
+            l[m] = b'-';
+            m = fixed(&mut l, m + 1, u32::from(max_mv), 3);
+            l[m..m + 2].copy_from_slice(b"V ");
+            m = fixed(&mut l, m + 2, u32::from(max_ma), 3);
+            l[m] = b'A';
+            m += 1;
+            text(lcd, 305 - m as u16 * 6, 44 + k as u16 * 14, &l[..m], 1, CYAN).await;
         }
         let _ = rows;
         // The SET VOLTAGE and CURRENT LIMIT boxes side by side, framed
@@ -4171,22 +4185,18 @@ impl Ui {
         let applied = contracted
             && sel_mv == self.pps_mv
             && sel_ma == self.pps_ma;
-        let mut o = Line12::new();
-        o.push(b"OUTPUT ");
-        o.num_u32(u32::from(sel_mv), 3);
-        o.push(b"V ");
-        o.num_u32(u32::from(sel_ma), 3);
-        o.push(b"A");
-        o.pad();
-        lcd.draw_text(
-            8,
-            164 + n as u16 * 14,
-            o.bytes(),
-            1,
-            if applied { GREEN } else { GRAY },
-            BLACK,
-        )
-        .await;
+        // r277: a 24-byte line (the AVS OUTPUT row's way): Line12 cut
+        // "OUTPUT 20.000V 3.000A" (21) to "OUTPUT 20.00". It ends by
+        // x=134, clear of the state label (x>=247); the body is cleared
+        // before this draw.
+        let mut o = [0u8; 24];
+        o[..7].copy_from_slice(b"OUTPUT ");
+        let mut m = fixed(&mut o, 7, u32::from(sel_mv), 3);
+        o[m..m + 2].copy_from_slice(b"V ");
+        m = fixed(&mut o, m + 2, u32::from(sel_ma), 3);
+        o[m] = b'A';
+        m += 1;
+        text(lcd, 8, 164 + n as u16 * 14, &o[..m], 1, if applied { GREEN } else { GRAY }).await;
         let state: &[u8] = if applied {
             b"ACTIVE"
         } else if contracted {
