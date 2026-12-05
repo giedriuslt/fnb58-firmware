@@ -81,7 +81,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r280";
+const BUILD: &[u8] = b"r281";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -754,6 +754,13 @@ async fn main(spawner: Spawner) {
     // and renders pd_task::VIEW.
 
     let mut tick: u32 = 0;
+    // r281: the meter's next due time (boot millis). The meter used to
+    // run on every 20th loop PASS, assumed to be 10 ms each; a pass is
+    // 10 ms of waiting PLUS its body, so on the heavy screens (RIPPLE's
+    // ~3700-fill redraws, GRAPH's ~800) 20 passes took well over a
+    // second and whole seconds went without a reading — stored as gaps
+    // in the graph history (the striped stretches).
+    let mut next_meter_ms: u32 = 0;
     // r199: the ripple capture stream — the task publishes, this loop
     // consumes (kws-x1 main.rs:1066-1069's receiver + held reading).
     let mut ripple_updates = ripple::RIPPLE.anon_receiver();
@@ -2033,7 +2040,12 @@ async fn main(spawner: Spawner) {
         // Meter: 200 ms cadence (screen values; TPA conversion window).
         // r172: gated on BUSY — a persistent contract must keep the
         // power screen live.
-        if !pd_task::BUSY.load(Ordering::Relaxed) && tick % 20 == 0 {
+        if !pd_task::BUSY.load(Ordering::Relaxed)
+            && now_ms.wrapping_sub(next_meter_ms) as i32 >= 0
+        {
+            // r281: by the clock, 200 ms from this read (a late pass
+            // does not try to catch up).
+            next_meter_ms = now_ms.wrapping_add(200);
             MAIN_STAGE.store(4, Ordering::Relaxed); // meter BUS lock
             let mut guard = pd_task::BUS.lock().await;
             let Some(bus) = guard.0.as_mut() else {
