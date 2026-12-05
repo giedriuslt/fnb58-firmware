@@ -20,6 +20,23 @@ jobs:
           rustup toolchain install stable --profile minimal --target "$TARGET" --component llvm-tools
           rustup default stable
 
+      # build.rs compiles the vendor AT32 USB stack (C) from the Artery
+      # firmware library with arm-none-eabi-gcc: same library revision and
+      # same xPack GCC as the local bench build.
+      - name: Checkout Artery AT32F403A/407 firmware library
+        uses: actions/checkout@v4
+        with:
+          repository: ArteryTek/AT32F403A_407_Firmware_Library
+          ref: 29f8bfd95b190fa38070d2e0fbbb9f3871b0b3f5
+          path: .ci/at32-lib
+
+      - name: Install xPack arm-none-eabi-gcc 12.3.1-1.1
+        run: |
+          mkdir -p .ci
+          curl -fsSL https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v12.3.1-1.1/xpack-arm-none-eabi-gcc-12.3.1-1.1-linux-x64.tar.gz | tar -xz -C .ci
+          echo "ARM_GCC_BIN=$GITHUB_WORKSPACE/.ci/xpack-arm-none-eabi-gcc-12.3.1-1.1/bin" >> "$GITHUB_ENV"
+          echo "AT32_FW_LIB=$GITHUB_WORKSPACE/.ci/at32-lib" >> "$GITHUB_ENV"
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Build (release)

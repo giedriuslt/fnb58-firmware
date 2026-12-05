@@ -34,8 +34,16 @@ fn main() {
             "armgcc toolchain missing: extract armgcc.zip or set ARM_GCC_BIN",
         ))
     };
+    println!("cargo:rerun-if-env-changed=ARM_GCC_BIN");
+    // arm-none-eabi-<name>, with .exe on Windows only (CI builds on Linux).
+    let tool = |name: &str| gcc.join(format!("arm-none-eabi-{name}{}", env::consts::EXE_SUFFIX));
 
-    let vendor = PathBuf::from("C:/git/fnb58/AT32F403A_407_Firmware_Library");
+    // The Artery library (github.com/ArteryTek/AT32F403A_407_Firmware_Library):
+    // AT32_FW_LIB if set (CI), else the checkout next to this repo.
+    println!("cargo:rerun-if-env-changed=AT32_FW_LIB");
+    let vendor = env::var_os("AT32_FW_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace.join("AT32F403A_407_Firmware_Library"));
     // The conf headers (at32f403a_407_conf.h, usb_conf.h) stay with the
     // app's glue — exactly one copy of them in the tree.
     let app_c = PathBuf::from("../firmware/c");
@@ -74,7 +82,7 @@ fn main() {
                 .replace(['-', ' '], "_")
                 + ".o",
         );
-        let mut cmd = Command::new(gcc.join("arm-none-eabi-gcc.exe"));
+        let mut cmd = Command::new(tool("gcc"));
         cmd.args([
             "-c",
             "-mcpu=cortex-m4",
@@ -109,7 +117,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", app_c.join(header).display());
     }
 
-    let ar = gcc.join("arm-none-eabi-ar.exe");
+    let ar = tool("ar");
     let lib = out.join("libvendorusb.a");
     let _ = std::fs::remove_file(&lib);
     let mut cmd = Command::new(ar);
