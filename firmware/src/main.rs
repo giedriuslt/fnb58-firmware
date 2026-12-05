@@ -81,7 +81,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r277";
+const BUILD: &[u8] = b"r278";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -1022,11 +1022,6 @@ async fn main(spawner: Spawner) {
             ui.draw_ripple(&mut lcd, ripple_reading.as_ref(), reference, fresh)
                 .await;
         }
-        // r225: the lines screen — same BUSY gate (the D± values are
-        // the QC task's published taps, refreshed at 20 Hz).
-        if ui.screen == Screen::Lines && !pd_task::BUSY.load(Ordering::Relaxed) {
-            ui.draw_lines(&mut lcd).await;
-        }
 
         // r226: the energy screen — same BUSY gate (the totals come
         // from this loop's tracker).
@@ -1131,7 +1126,6 @@ async fn main(spawner: Spawner) {
                         let mw = ((mv as i64 * ua as i64) / 1000) as i32;
                         ui.draw_power(&mut lcd, mv, ua, mw).await;
                     }
-                    Screen::Lines => ui.draw_lines(&mut lcd).await,
                     Screen::Energy => ui.draw_energy(&mut lcd, energy.totals, energy_save_ok).await,
                     Screen::Graph => ui.draw_graph(&mut lcd, &power_history).await,
                     Screen::Pd => ui.draw_pd(&mut lcd, &pd_task::VIEW).await,

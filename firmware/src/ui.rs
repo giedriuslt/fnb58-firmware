@@ -32,9 +32,6 @@ pub enum Screen {
     /// r227: the graph screen (kws-x1's Graph tab — the per-second
     /// power/voltage/current history plot).
     Graph,
-    /// r225: the lines screen (kws-x1's Lines tab with only the D+/D−
-    /// cards — this tester's CC lines are not wired to the MCU).
-    Lines,
     /// r226: the energy screen (kws-x1's Energy tab — the charge /
     /// energy / time totals, checkpointed to the journal).
     Energy,
@@ -95,13 +92,13 @@ pub enum Screen {
 /// energy/rec pair, and everything else after. r261: the six trigger
 /// pages (PD fixed, PPS, AVS, QC2, QC3, AFC) are reached through the one
 /// TRIGGER picker in their place.
-const SCREEN_CYCLE: [Screen; 11] = [
+/// r278: LINES left the cycle (its D+/D- readout lives on the overview).
+const SCREEN_CYCLE: [Screen; 10] = [
     Screen::Power,
     Screen::Trigger,
     Screen::Energy,
     Screen::Rec,
     Screen::Graph,
-    Screen::Lines,
     Screen::Sniff,
     Screen::Cable,
     Screen::Ripple,
@@ -576,12 +573,33 @@ pub struct Ui {
     /// r242: the energy screen's structural gate (the cards + labels are
     /// static; the totals redraw live in place).
     energy_struct: u16,
-    /// r242: the LINES screen's structural gate (the D+/D- cards).
-    lines_struct: u16,
     /// r242: the energy note's last-drawn identity (the memory index +
     /// the journal's save outcome) — the note redraws only on change
     /// (its band erase made the every-tick erase+draw cycle flicker).
     energy_note: (u16, bool),
+}
+
+/// r278: the hint bar's top row: 240 - 1 (the one empty row) - 14 (a
+/// scale 2 glyph's height).
+const HINT_Y: u16 = 225;
+
+/// r278: the overview's card tops (see draw_power): VOLTAGE 34..78,
+/// CURRENT 86..130, POWER + D+/D- 138..186, PROTOCOL 194..216, then the
+/// hint bar at HINT_Y (225..238).
+const OV_V_Y: u16 = 34;
+const OV_I_Y: u16 = 86;
+const OV_P_Y: u16 = 138;
+const OV_S_Y: u16 = 194;
+/// r278: the peaks' column in the VOLTAGE/CURRENT cards.
+const OV_PEAK_X: u16 = 226;
+
+/// r278: a meter reading in the r222 format, `v` thousandths with 3
+/// decimals and the unit glued on ("20.000V").
+fn reading(v: u32, unit: &[u8]) -> Line12 {
+    let mut l = Line12::new();
+    l.num_u32(v, 3);
+    l.push(unit);
+    l
 }
 
 /// Draw a NUL-terminated copy of `s` (truncated to fit the buffer).
@@ -890,7 +908,6 @@ impl Ui {
             power_struct: u16::MAX,
             power_badge: None,
             energy_struct: u16::MAX,
-            lines_struct: u16::MAX,
             energy_note: (u16::MAX, false),
         }
     }
@@ -1411,7 +1428,6 @@ impl Ui {
         self.power_struct = u16::MAX;
         self.power_badge = None;
         self.energy_struct = u16::MAX;
-        self.lines_struct = u16::MAX;
         self.energy_note = (u16::MAX, false);
     }
 
@@ -1425,7 +1441,6 @@ impl Ui {
         let (title, accent): (&[u8], u16) = match screen {
             Screen::Power => (b"OVERVIEW", CYAN),
             Screen::Graph => (b"GRAPH", ORANGE),
-            Screen::Lines => (b"LINES", YELLOW),
             Screen::Energy => (b"ENERGY", GREEN),
             Screen::Rec => (b"REC", GREEN),
             Screen::Pd => (b"PPS", CYAN),
@@ -1619,9 +1634,6 @@ impl Ui {
                 Some(GraphFocus::Trace) => b"< > TRACE OK:TIME",
                 Some(GraphFocus::Window) => b"< > TIME OK:DONE",
             },
-            // r225: kws-x1's lines hint ("approximate" — the D± taps are
-            // 1 kOhm-series ADC reads, not calibrated references).
-            Screen::Lines => b"< > SCRN APPROX",
             // r226: the settings page's 3 modes.
             Screen::Settings => match self.set_mode {
                 SetMode::Idle => b"OK:SET",
@@ -1650,7 +1662,11 @@ impl Ui {
             },
             _ => b"OK:TGT",
         };
-        field(lcd, 8, 216, hint, 26, false, 2, GRAY).await;
+        // r278: the bar sits flush with the panel's foot — scale 2 glyphs
+        // are 14 rows tall, so y 225..238 leaves only row 239 empty
+        // (r224..r277: y 216, 10 empty rows below). Every body ends by
+        // y 216 (the ENERGY TIME card, the lowest), so nothing meets it.
+        field(lcd, 8, HINT_Y, hint, 26, false, 2, GRAY).await;
     }
 
     /// r189: the QC screen — state, target, the measured line taps and
@@ -3395,8 +3411,6 @@ impl Ui {
         }
     }
 
-    /// r225: the lines screen (kws-x1's Lines tab with only the D+/D−
-
     /// r229: the PD PROFILES screen — kws-x1's draw_fixed: one row per
     /// advertised fixed PDO ("5V  3.000A  15W", the voltage in the
     /// overview's level colour), the contract in force badged ACTIVE,
@@ -3785,27 +3799,6 @@ impl Ui {
         self.draw_hint(lcd).await;
     }
 
-    /// r225: the lines screen — kws-x1's draw_lines with only the D+/D−
-    /// cards (this tester's CC lines are not wired to the MCU, the user
-    /// board fact). The taps are the QC task's 20 Hz reads, so the
-    /// values are live; the 3-decimal V format (r222).
-    pub async fn draw_lines(&mut self, lcd: &mut Lcd) {
-        use core::sync::atomic::Ordering;
-        let dp = crate::qc_task::DP_MV.load(Ordering::Relaxed);
-        let dm = crate::qc_task::DM_MV.load(Ordering::Relaxed);
-        // r242: the cards + labels STRUCTURAL (see draw_power — the old
-        // every-tick full redraw strobed the D+/D- labels, the user's
-        // follow-up report).
-        if self.lines_struct != 1 {
-            card(lcd, 4, 34, 156, 134, b"D+", YELLOW).await;
-            card(lcd, 164, 34, 315, 134, b"D-", CYAN).await;
-            self.lines_struct = 1;
-        }
-        // Live, in place: the two tap readings (padded opaque cells).
-        value_text(lcd, 12, 44, u32::from(dp), 3, b"V", YELLOW, 7).await;
-        value_text(lcd, 172, 44, u32::from(dm), 3, b"V", CYAN, 7).await;
-    }
-
     /// r224: the overview screen — kws-x1's draw_meter ported onto the
     /// 320x240 panel: the VOLTAGE/CURRENT cards on top, the POWER and
     /// MAX (session peaks) cards below, the PROTOCOL strip at the
@@ -3816,63 +3809,64 @@ impl Ui {
     /// redraw at the meter cadence repainted every card's top edge
     /// colored over the label's glyph row, then the notch black-bit it,
     /// then the text restored it — the labels strobed and the line
-    /// showed through), the values stay live in place.
+    /// showed through), the values stay live in place. r278: VOLTAGE
+    /// and CURRENT full width at scale 4 with their peaks beside them,
+    /// POWER compact (scale 3) next to the D+/D- taps (the LINES screen
+    /// is gone), no MAX card.
     pub async fn draw_power(&mut self, lcd: &mut Lcd, mv: u32, ua: i32, mw: i32) {
         use core::sync::atomic::Ordering;
         let (badge, color) = protocol_badge();
         if self.power_struct != color {
-            // Row 1: the value cards (kws-x1's VOLTS_CARD / AMPS_CARD).
-            card(lcd, 4, 34, 156, 82, b"VOLTAGE", YELLOW).await;
-            card(lcd, 164, 34, 315, 82, b"CURRENT", CYAN).await;
-            // Row 2: the power card and the session peaks.
-            card(lcd, 4, 90, 240, 154, b"POWER", GREEN).await;
-            card(lcd, 248, 90, 315, 154, b"MAX", MAGENTA).await;
-            // The protocol strip's chrome (kws-x1's protocol badge).
-            card(lcd, 4, 162, 315, 188, b"PROTOCOL", color).await;
+            // r278: VOLTAGE and CURRENT get a full-width card each (the
+            // value at scale 4, its session peak at the right), POWER
+            // shrinks to a scale 3 card beside the D+/D- card (the LINES
+            // screen's readout, moved here), the PROTOCOL strip below.
+            card(lcd, 4, OV_V_Y, 315, OV_V_Y + 44, b"VOLTAGE", YELLOW).await;
+            card(lcd, 4, OV_I_Y, 315, OV_I_Y + 44, b"CURRENT", CYAN).await;
+            card(lcd, 4, OV_P_Y, 174, OV_P_Y + 48, b"POWER", GREEN).await;
+            card(lcd, 182, OV_P_Y, 315, OV_P_Y + 48, b"D+ D-", WHITE).await;
+            card(lcd, 4, OV_S_Y, 315, OV_S_Y + 22, b"PROTOCOL", color).await;
+            // The static captions: MAX beside each peak, the D+/D- row
+            // names.
+            text(lcd, OV_PEAK_X, OV_V_Y + 9, b"MAX", 1, MAGENTA).await;
+            text(lcd, OV_PEAK_X, OV_I_Y + 9, b"MAX", 1, MAGENTA).await;
+            text(lcd, 12, OV_P_Y + 35, b"MAX", 1, MAGENTA).await;
+            text(lcd, 192, OV_P_Y + 10, b"D+", 2, YELLOW).await;
+            text(lcd, 192, OV_P_Y + 28, b"D-", 2, CYAN).await;
             self.power_struct = color;
             self.power_badge = None;
         }
-        // Live, in place: the three values (the padded opaque cells
-        // erase their own band).
-        value_text(lcd, 12, 46, mv, 3, b"V", YELLOW, 7).await;
+        let peak_mv = crate::qc_task::PEAK_MV.load(Ordering::Relaxed);
+        let peak_ua = crate::qc_task::PEAK_UA.load(Ordering::Relaxed);
+        let peak_mw = crate::qc_task::PEAK_MW.load(Ordering::Relaxed);
+        let dp = u32::from(crate::qc_task::DP_MV.load(Ordering::Relaxed));
+        let dm = u32::from(crate::qc_task::DM_MV.load(Ordering::Relaxed));
+        // Live, in place: every value is one right-aligned field() padded
+        // to its widest reading, so the decimal point never moves and one
+        // opaque draw erases the previous text (r276). Widths: "48.000V"
+        // / "12.000A" 7 cells, "336.000W" 8, "3.300V" 6.
+        // The voltage: scale 4, x 12..180 (7 x 24 px).
+        field(lcd, 12, OV_V_Y + 10, reading(mv, b"V").bytes(), 7, true, 4, YELLOW).await;
         // The meter works in either direction, so the current is shown
         // as a magnitude (kws-x1's note).
-        value_text(lcd, 172, 46, ua.unsigned_abs(), 3, b"A", CYAN, 7).await;
-        value_text(lcd, 12, 104, mw.unsigned_abs(), 4, b"W", GREEN, 9).await;
-        let peaks = [
-            (crate::qc_task::PEAK_MV.load(Ordering::Relaxed), b"V", YELLOW),
-            (crate::qc_task::PEAK_UA.load(Ordering::Relaxed), b"A", CYAN),
-            (crate::qc_task::PEAK_MW.load(Ordering::Relaxed), b"W", GREEN),
-        ];
-        for (i, (v, unit, color)) in peaks.iter().enumerate() {
-            // Right-aligned rows, clear of the label (kws-x1's PEAKS_*).
-            // r275: left-padded to a fixed 9 cells ending at x=310
-            // (inside the card) and drawn opaque, with no band erase
-            // first (the r227 erase + redraw blinked the peaks on every
-            // meter sample).
-            let y = 100 + i as u16 * 14;
-            let mut l = Line12::new();
-            l.num_u32(*v, 3);
-            l.push(*unit);
-            let n = l.len.min(9);
-            let mut row = [b' '; 10];
-            row[9 - n..9].copy_from_slice(&l.buf[..n]);
-            row[9] = 0;
-            lcd.draw_text(310 - 9 * 6, y, &row, 1, *color, BLACK).await;
-        }
+        field(lcd, 12, OV_I_Y + 10, reading(ua.unsigned_abs(), b"A").bytes(), 7, true, 4, CYAN).await;
+        // The peaks: scale 2, x 226..310 (7 x 12 px), under their MAX.
+        field(lcd, OV_PEAK_X, OV_V_Y + 21, reading(peak_mv, b"V").bytes(), 7, true, 2, YELLOW).await;
+        field(lcd, OV_PEAK_X, OV_I_Y + 21, reading(peak_ua, b"A").bytes(), 7, true, 2, CYAN).await;
+        // The power: scale 3, x 12..156 (8 x 18 px); its peak on the
+        // caption row below at scale 1 (x 36..90).
+        field(lcd, 12, OV_P_Y + 10, reading(mw.unsigned_abs(), b"W").bytes(), 8, true, 3, GREEN).await;
+        field(lcd, 36, OV_P_Y + 35, reading(peak_mw, b"W").bytes(), 9, true, 1, GREEN).await;
+        // The D+/D- taps (the QC task's 20 Hz reads): scale 2, x 226..298.
+        field(lcd, 226, OV_P_Y + 10, reading(dp, b"V").bytes(), 6, true, 2, YELLOW).await;
+        field(lcd, 226, OV_P_Y + 28, reading(dm, b"V").bytes(), 6, true, 2, CYAN).await;
         // The badge text + the heartbeat square (kws-x1's STRIP_DOT).
-        // r275: redrawn only when the badge (text or color) changes, and
-        // padded to 23 opaque cells (x 12..150, inside the strip) instead
-        // of erasing the band first. The r242 fill_window + text ran on
-        // EVERY meter sample, so the badge blanked and reappeared each
-        // tick: the overview's protocol/profile text flicker.
+        // r275: redrawn only when the badge (text or color) changes, as a
+        // 23-cell field (x 12..150, inside the strip): the r242 erase +
+        // text on every meter sample flickered.
         if self.power_badge != Some((badge, color)) {
-            let mut cells = [b' '; 24];
-            let n = badge.iter().position(|&c| c == 0).unwrap_or(23).min(23);
-            cells[..n].copy_from_slice(&badge[..n]);
-            cells[23] = 0;
-            lcd.draw_text(12, 170, &cells, 1, color, BLACK).await;
-            lcd.rounded_fill(300, 170, 308, 178, 2, color).await;
+            field(lcd, 12, OV_S_Y + 8, &badge, 23, false, 1, color).await;
+            lcd.rounded_fill(300, OV_S_Y + 7, 308, OV_S_Y + 15, 2, color).await;
             self.power_badge = Some((badge, color));
         }
     }
