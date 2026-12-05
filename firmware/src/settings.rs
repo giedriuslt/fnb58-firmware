@@ -93,6 +93,34 @@ pub use settings_core::REC_INTERVALS;
 pub static PASSTHROUGH: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// r283: the stored one-shot boot target (settings-core's boot field,
+/// 0 = none). Armed by a PD page's OK while the boot listener runs, just
+/// before the Hard Reset that powers a charger-fed meter off; the next
+/// boot contracts it and clears it at once (it never replays twice).
+pub static BOOT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// r283: the armed boot target, `(kind, mv)` (kind 0 fixed, 1 PPS, 2 AVS).
+pub fn boot_target() -> Option<(u8, u16)> {
+    settings_core::boot_from_record(BOOT.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// r283: store `bits` (settings_core::boot_bits, or 0 to clear) with the
+/// current settings — one settings record append.
+pub fn save_boot(flash: &mut Flash, store: &mut Store, bits: u32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    BOOT.store(bits, Relaxed);
+    save(
+        flash,
+        store,
+        DIM_MINUTES.load(Relaxed),
+        ENERGY_IDX.load(Relaxed),
+        PASSTHROUGH.load(Relaxed),
+        REC_IDX.load(Relaxed),
+        TONE_MUTED.load(Relaxed),
+        applied(),
+    );
+}
+
 /// r233: the applied passthrough flag for the pd_task's boot branch.
 pub fn passthrough() -> bool {
     PASSTHROUGH.load(core::sync::atomic::Ordering::Relaxed)
@@ -275,8 +303,10 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
         passthrough,
         rec,
         tone_muted,
+        boot,
         cal,
     } = state;
+    BOOT.store(boot, core::sync::atomic::Ordering::Relaxed);
     match dim {
         Some(minutes) => {
             DIM_MINUTES.store(minutes, core::sync::atomic::Ordering::Relaxed);
@@ -314,7 +344,7 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
                             passthrough,
                             rec.unwrap_or(0),
                             tone_muted,
-                        ),
+                        ) | boot,
                         cal.calibration(),
                     ),
                 },
@@ -488,7 +518,8 @@ fn record_set(
     cal: Calibration,
 ) -> [u32; 1 + FIELDS] {
     let mut records = [0u32; 1 + FIELDS];
-    records[0] = settings_word(minutes, energy_idx, passthrough, rec_idx, tone_muted);
+    records[0] = settings_word(minutes, energy_idx, passthrough, rec_idx, tone_muted)
+        | BOOT.load(core::sync::atomic::Ordering::Relaxed);
     records[1..].copy_from_slice(&cal.records());
     records
 }
@@ -513,7 +544,8 @@ pub fn save(
         log(b"[set] save refused (bad value)\r\n");
         return;
     };
-    let word = settings_word(minutes, energy_idx, passthrough, rec_idx, tone_muted);
+    let word = settings_word(minutes, energy_idx, passthrough, rec_idx, tone_muted)
+        | BOOT.load(core::sync::atomic::Ordering::Relaxed);
     if word == store.saved.0 && cal == store.saved.1 {
         return;
     }

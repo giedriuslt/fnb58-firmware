@@ -1268,6 +1268,14 @@ pub static LISTEN_ATTACHED: AtomicBool = AtomicBool::new(false);
 /// r282: Source_Capabilities heard since the current attach.
 pub static OFFER_HEARD: AtomicBool = AtomicBool::new(false);
 
+/// r283: a boot target the main task must store in flash before the
+/// listener hands over (settings_core::boot_bits; 0 = nothing pending).
+/// The session's Hard Reset makes the charger drop VBUS; on charger-only
+/// power that reboots the meter, and the stored target makes the next
+/// boot a sink boot that contracts it (kws-x1 saves its next-boot mode
+/// for the same reason, docs/SAFETY.md "Modes, resets and deviations").
+pub static BOOT_ARM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// The power-on configuration (Rd on both CCs): the listener's start set.
 const POWER_ON: [u8; 11] = <crate::pd_phy::FnbPlatform as fusb302_pd::phy::Platform>::BASELINE;
 
@@ -1583,6 +1591,30 @@ async fn listen() {
         }
     }
     // A PD page's OK: hand the port to the sink session.
+    // r283: off PC power, store the target first — the Hard Reset below
+    // will likely power the meter off.
+    if !usb_host() {
+        let kind = if DESIRED_PPS.load(Ordering::Relaxed) {
+            1
+        } else if DESIRED_AVS.load(Ordering::Relaxed) {
+            2
+        } else {
+            0
+        };
+        BOOT_ARM.store(
+            settings_core::boot_bits(kind, DESIRED_MV.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
+        let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_millis(1500);
+        while BOOT_ARM.load(Ordering::Relaxed) != 0 && embassy_time::Instant::now() < deadline {
+            Timer::after_millis(5).await;
+        }
+        crate::pd_log(if BOOT_ARM.swap(0, Ordering::Relaxed) == 0 {
+            b"[pd] boot target stored\r\n"
+        } else {
+            b"[pd] boot target store TIMEOUT\r\n"
+        });
+    }
     LISTENING.store(false, Ordering::Relaxed);
     LISTEN_ATTACHED.store(false, Ordering::Relaxed);
     {
@@ -1597,6 +1629,13 @@ async fn listen() {
     // must not start a second attempt after it.
     START.reset();
     crate::pd_log(b"[pd] listen end: session for the chosen target\r\n");
+}
+
+/// r283: the sink boot — a stored boot target (see [`BOOT_ARM`]) runs
+/// the sink session straight away, as every boot did before r282.
+#[embassy_executor::task]
+pub async fn sink_boot() {
+    session().await;
 }
 
 #[embassy_executor::task]
@@ -2245,11 +2284,13 @@ async fn session() {
                     target
                 } else if pps {
                     let mut range = None;
+                    let mut range_ma = 0;
                     for k in 0..PPS_N.load(Ordering::Relaxed).min(PPS_OBJ.len()) {
                         let min = PPS_MIN_MV[k].load(Ordering::Relaxed);
                         let max = PPS_MAX_MV[k].load(Ordering::Relaxed);
                         if desired >= min && desired <= max {
                             range = Some(PPS_OBJ[k].load(Ordering::Relaxed));
+                            range_ma = PPS_MAX_MA[k].load(Ordering::Relaxed);
                             break;
                         }
                     }
@@ -2261,7 +2302,9 @@ async fn session() {
                     };
                     pd_spr::Target {
                         mv: desired,
-                        ma: desired_ma,
+                        // r283: 0 = the range's own maximum (a stored boot
+                        // target keeps only the voltage).
+                        ma: if desired_ma == 0 { range_ma } else { desired_ma },
                         supply: Supply::Pps(object),
                     }
                 } else {

@@ -161,6 +161,26 @@ pub fn tone_muted_from_record(word: u32) -> bool {
     word >> 15 & 1 == 1
 }
 
+/// r283: the one-shot "next boot contracts" field of the settings word,
+/// bits 16..29: bit 16 set = armed, bits 17..18 the kind (0 fixed, 1 PPS,
+/// 2 AVS), bits 19..29 the target in 20 mV units. Bits 30..31 stay clear,
+/// so the top byte never reaches the calibration tag (0xca). Older builds
+/// decode only bits 0..15 and ignore it.
+pub const BOOT_ARMED: u32 = 1 << 16;
+
+/// Pack a boot target (`kind` 0 fixed, 1 PPS, 2 AVS).
+pub fn boot_bits(kind: u8, mv: u16) -> u32 {
+    BOOT_ARMED | (u32::from(kind & 0b11) << 17) | ((u32::from(mv) / 20 & 0x7FF) << 19)
+}
+
+/// Decode a record word's boot target: `(kind, mv)` when armed.
+pub fn boot_from_record(word: u32) -> Option<(u8, u16)> {
+    if word & BOOT_ARMED == 0 {
+        return None;
+    }
+    Some(((word >> 17 & 0b11) as u8, ((word >> 19 & 0x7FF) * 20) as u16))
+}
+
 /// The scan fold's carried findings: the newest dim minutes, the newest
 /// energy-memory index and the newest calibration fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -171,6 +191,8 @@ pub struct ScanState {
     pub rec: Option<usize>,
     /// r253: false (the click on) until a record says otherwise.
     pub tone_muted: bool,
+    /// r283: the newest settings word's boot field (0 = not armed).
+    pub boot: u32,
     pub cal: Found,
 }
 
@@ -206,6 +228,7 @@ pub fn scan_records(
                 state.passthrough = passthrough_from_record(word);
                 state.rec = Some(rec_interval_from_record(word));
                 state.tone_muted = tone_muted_from_record(word);
+                state.boot = word & 0x3FFF_0000;
             }
         }
         slot += RECORD;
@@ -234,6 +257,17 @@ mod tests {
         // SCANNED: records start at FIRST, after the claim word (the
         // kws-x1 structure, kept verbatim).
         assert!(valid(CLAIM, !CLAIM));
+    }
+
+    #[test]
+    fn boot_field_roundtrips_and_never_looks_like_calibration() {
+        for (kind, mv) in [(0u8, 5_000u16), (0, 20_000), (1, 3_300), (1, 11_020), (2, 28_000)] {
+            let word = settings_word(1, 0, false, 0, false) | boot_bits(kind, mv);
+            assert_eq!(boot_from_record(word), Some((kind, mv)));
+            assert_ne!(word >> 24, 0xca);
+            assert_eq!(dim_minutes_from_record(word), Some(1));
+        }
+        assert_eq!(boot_from_record(settings_word(1, 0, true, 3, true)), None);
     }
 
     #[test]

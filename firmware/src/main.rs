@@ -81,7 +81,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r282";
+const BUILD: &[u8] = b"r283";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -529,7 +529,42 @@ async fn main(spawner: Spawner) {
             if settings::passthrough() {
                 say(b"[pd] BACK held: passthrough skipped\r\n");
             }
-            spawner.spawn(pd_task::run().expect("one pd task"));
+            if let Some((kind, mv)) = settings::boot_target() {
+                // r283: a PD page's OK stored this target just before its
+                // Hard Reset powered the meter off. Contract it at boot
+                // (the pre-r282 sink boot) and clear it FIRST, so a boot
+                // that dies again comes back listening, never looping.
+                settings::save_boot(&mut flash, &mut store, 0);
+                pd_task::DESIRED_MV.store(mv, Ordering::Relaxed);
+                match kind {
+                    1 => {
+                        // 0 mA = the PPS range's maximum.
+                        pd_task::commit_pps(mv, 0);
+                    }
+                    2 => pd_task::commit_avs(mv),
+                    _ => pd_task::commit_desired(),
+                }
+                let mut d = [0u8; 48];
+                let mut n = 0;
+                for &b in b"[pd] sink boot: stored target k=" {
+                    d[n] = b;
+                    n += 1;
+                }
+                n = push_dec(&mut d, n, u32::from(kind));
+                for &b in b" mv=" {
+                    d[n] = b;
+                    n += 1;
+                }
+                n = push_dec(&mut d, n, u32::from(mv));
+                for &b in b"\r\n" {
+                    d[n] = b;
+                    n += 1;
+                }
+                say(&d[..n]);
+                spawner.spawn(pd_task::sink_boot().expect("one pd task"));
+            } else {
+                spawner.spawn(pd_task::run().expect("one pd task"));
+            }
         }
     }
     // r226: the energy journal — prepare the pair, recover the newest
@@ -1989,6 +2024,22 @@ async fn main(spawner: Spawner) {
             }
         }
         pd_task::BTN.store(held, Ordering::Relaxed);
+        // r283: the listener's hand-over asks for its boot target in
+        // flash (before the session's Hard Reset); a contract made with a
+        // target still stored (PC power: no reboot happened) clears it.
+        {
+            let arm = pd_task::BOOT_ARM.load(Ordering::Relaxed);
+            if arm != 0 {
+                settings::save_boot(&mut flash, &mut store, arm);
+                pd_task::BOOT_ARM.store(0, Ordering::Relaxed);
+            } else if settings::BOOT.load(Ordering::Relaxed) != 0
+                && pd_task::VIEW.contract.load(Ordering::Relaxed)
+                && !pd_task::BUSY.load(Ordering::Relaxed)
+            {
+                settings::save_boot(&mut flash, &mut store, 0);
+                sender.push(b"[pd] boot target cleared (contract)\r\n");
+            }
+        }
         // r199: captures run only on a live ripple screen (enter() also
         // maintains this on screen switches).
         ripple::LIVE.store(
