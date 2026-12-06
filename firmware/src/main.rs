@@ -87,7 +87,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r292";
+const BUILD: &[u8] = b"r293";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -250,14 +250,19 @@ async fn main(spawner: Spawner) {
         // (voltage u32/100000 V, current u32/100000 A, D+ u16/1000 V,
         // D- u16/1000 V, unknown u8, temp u16/10 C). V/A come from the
         // TPA626, temperature from the internal sensor (refreshed every
-        // report); D+/D- and the unknown byte remain 0 sentinels until
-        // this firmware measures them.
+        // report), D+/D- from the ADC3 line taps (PA3/PA2, r201; read
+        // every sample, r293). The unknown byte stays a 0 sentinel.
         let mut report = [0u8; 64];
         report[0] = 0xAA;
         report[1] = 0x04;
         // Tenths of a degree C (the report field's own unit); None reads
         // keep the previous value.
         let mut temp_deci: u16 = 0;
+        // r293: D+/D- in mV (the report field's own unit, u16/1000 V);
+        // None reads keep the previous value, like the temperature.
+        // ADC3 has no lock: this loop is its only reader in PC-link
+        // mode (the QC task never spawns here).
+        let (mut dp_mv, mut dm_mv): (u16, u16) = (0, 0);
         let mut slot = 0usize;
         let mut lcd_tick = 0u32;
         // Command tallies, shown on the LCD status line: whether the
@@ -291,9 +296,18 @@ async fn main(spawner: Spawner) {
             report[off..off + 4].copy_from_slice(&((uv / 10) as u32).to_le_bytes()); // V * 100000
             let amps_100k = if ia > 0 { (ia / 10) as u32 } else { 0 };
             report[off + 4..off + 8].copy_from_slice(&amps_100k.to_le_bytes()); // A * 100000
-            // D+ / D- (off+8..off+12) and the unknown byte (off+12):
-            // 0 sentinels; the buffer starts zeroed and only the first
-            // two fields are ever rewritten.
+            // r293: D+ / D- (off+8..off+12, u16 LE mV) live from the
+            // ADC3 taps, one 4-sample read each per meter sample. The
+            // unknown byte (off+12) stays a 0 sentinel (buffer starts
+            // zeroed, never rewritten).
+            if let Some(mv) = adc::read_line_mv(3) {
+                dp_mv = mv;
+            }
+            if let Some(mv) = adc::read_line_mv(2) {
+                dm_mv = mv;
+            }
+            report[off + 8..off + 10].copy_from_slice(&dp_mv.to_le_bytes()); // D+ V * 1000
+            report[off + 10..off + 12].copy_from_slice(&dm_mv.to_le_bytes()); // D- V * 1000
             slot += 1;
             if slot == 4 {
                 slot = 0;
