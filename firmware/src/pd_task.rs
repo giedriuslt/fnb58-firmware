@@ -2278,11 +2278,28 @@ async fn session() {
                         }
                         return;
                     };
+                    let ma = if desired_ma == 0 { range_ma } else { desired_ma };
+                    // r299: which object the range search chose (bench
+                    // checks of overlapping PPS ranges).
+                    {
+                        let mut d = [0u8; 64];
+                        let mut n = 0;
+                        n = push_bytes(&mut d, n, b"[pd] pps pick obj=");
+                        n = crate::push_dec(&mut d, n, u32::from(object));
+                        n = push_bytes(&mut d, n, b" req=");
+                        n = crate::push_dec(&mut d, n, u32::from(desired));
+                        n = push_bytes(&mut d, n, b"mV ");
+                        n = crate::push_dec(&mut d, n, u32::from(ma));
+                        n = push_bytes(&mut d, n, b"mA max=");
+                        n = crate::push_dec(&mut d, n, u32::from(range_ma));
+                        n = push_bytes(&mut d, n, b"mA\r\n");
+                        crate::pd_log(&d[..n]);
+                    }
                     pd_spr::Target {
                         mv: desired,
                         // r283: 0 = the range's own maximum (a stored boot
                         // target keeps only the voltage).
-                        ma: if desired_ma == 0 { range_ma } else { desired_ma },
+                        ma,
                         supply: Supply::Pps(object),
                     }
                 } else {

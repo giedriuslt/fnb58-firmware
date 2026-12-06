@@ -87,7 +87,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r298";
+const BUILD: &[u8] = b"r299";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -2362,6 +2362,44 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 pd_task::DESIRED_MV.store(mv as u16, Ordering::Relaxed);
                 pd_task::commit_desired();
                 send_direct(b"[pd] console fixed: session start\r\n");
+                pd_task::request_restart();
+            }
+        }
+        // r299: a PPS request from the console, "W<mV>" or "W<mV>,<mA>"
+        // (the PPS page's OK; 0 mA / no mA = the range's maximum). The
+        // values go to pd_task unclamped, so the engine's own checks
+        // (range, 20 mV / 50 mA steps, the APDO's current) are what is
+        // exercised; pd_task logs the object it picks.
+        b'W' if cmd.len() > 1
+            && cmd[1..].iter().all(|c| c.is_ascii_digit() || *c == b',')
+            && cmd[1].is_ascii_digit()
+            && cmd[1..].iter().filter(|c| **c == b',').count() <= 1 =>
+        {
+            let mut mv: u32 = 0;
+            let mut ma: u32 = 0;
+            let mut in_ma = false;
+            for &c in &cmd[1..] {
+                if c == b',' {
+                    in_ma = true;
+                } else if in_ma {
+                    ma = (ma * 10 + u32::from(c - b'0')).min(65_535);
+                } else {
+                    mv = (mv * 10 + u32::from(c - b'0')).min(65_535);
+                }
+            }
+            pd_task::commit_pps(mv as u16, ma as u16);
+            let mut d = [0u8; 64];
+            let mut n = 0;
+            n = push_bytes(&mut d, n, b"[pd] console pps ");
+            n = push_dec(&mut d, n, mv);
+            n = push_bytes(&mut d, n, b"mV ");
+            n = push_dec(&mut d, n, ma);
+            if pd_task::SESSION_ACTIVE.load(Ordering::Relaxed) {
+                n = push_bytes(&mut d, n, b"mA commit\r\n");
+                send_direct(&d[..n]);
+            } else {
+                n = push_bytes(&mut d, n, b"mA: session start\r\n");
+                send_direct(&d[..n]);
                 pd_task::request_restart();
             }
         }
