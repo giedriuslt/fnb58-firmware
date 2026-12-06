@@ -3,7 +3,7 @@
 //! charger at its limit. Readings are the fnb58 bench's (2026-12-06).
 
 use qc_protocol::qc3::{
-    CORRECT_THRESHOLD_MV, MAX_CORRECTIONS, MIN_MV, STEP_MV, Step, Verdict, Verify,
+    CORRECT_THRESHOLD_MV, MAX_CORRECTIONS, MIN_MV, SAMPLE_GAP_MS, STEP_MV, Step, Verdict, Verify,
 };
 
 #[test]
@@ -93,4 +93,32 @@ fn threshold_is_three_quarters_of_a_step() {
 #[test]
 fn target_below_minimum_is_judged_at_minimum() {
     assert_eq!(Verify::new().judge(3_000, MIN_MV + 10), Verdict::OnTarget);
+}
+
+#[test]
+fn falling_output_is_not_settled() {
+    // r296 bench: 20 V -> 9 V still falling at the first check.
+    let mut verify = Verify::new();
+    assert!(!verify.settled(0, 9_300));
+    assert!(!verify.settled(SAMPLE_GAP_MS, 9_030));
+    assert!(!verify.settled(2 * SAMPLE_GAP_MS, 8_952));
+    assert!(verify.settled(3 * SAMPLE_GAP_MS, 8_950));
+}
+
+#[test]
+fn readings_closer_than_the_gap_are_ignored() {
+    let mut verify = Verify::new();
+    assert!(!verify.settled(0, 9_000));
+    assert!(!verify.settled(SAMPLE_GAP_MS - 1, 9_000));
+    assert!(verify.settled(SAMPLE_GAP_MS, 9_001));
+}
+
+#[test]
+fn a_correction_restarts_settling() {
+    let mut verify = Verify::new();
+    assert!(!verify.settled(0, 11_800));
+    assert!(verify.settled(SAMPLE_GAP_MS, 11_801));
+    assert_eq!(verify.judge(12_000, 11_801), Verdict::Correct(Step::Up));
+    assert!(!verify.settled(2 * SAMPLE_GAP_MS, 12_000));
+    assert!(verify.settled(3 * SAMPLE_GAP_MS, 12_001));
 }

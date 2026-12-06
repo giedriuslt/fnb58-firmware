@@ -110,6 +110,15 @@ pub const VERIFY_SETTLE_MS: u64 = 300;
 pub const CORRECT_THRESHOLD_MV: u16 = STEP_MV * 3 / 4;
 /// Most corrective pulses for one target.
 pub const MAX_CORRECTIONS: u8 = 5;
+/// Least time between the two output readings that must agree before one
+/// is judged, in ms: longer than a meter refresh (fnb58: 200 ms), so the
+/// two are different conversions.
+pub const SAMPLE_GAP_MS: u64 = 250;
+/// Two readings closer than this (a quarter step, as the detection's) mean
+/// the output has settled, in mV: a large step down still falling 300 ms
+/// after its last pulse (bench r296: 9.03 V read, 8.95 V settled) must not
+/// be judged.
+pub const SETTLED_MV: u16 = STEP_MV / 4;
 
 /// What one settled output reading means for the steps sent toward a target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +145,7 @@ pub struct Verify {
     corrections: u8,
     last: Option<(Step, u16)>,
     done: bool,
+    sample: Option<(u64, u16)>,
 }
 
 impl Verify {
@@ -145,6 +155,20 @@ impl Verify {
             corrections: 0,
             last: None,
             done: false,
+            sample: None,
+        }
+    }
+
+    /// Feed one output reading at `now_ms`; true when it agrees within
+    /// [`SETTLED_MV`] with the previous kept reading, taken at least
+    /// [`SAMPLE_GAP_MS`] earlier: only then may [`Self::judge`] use it.
+    pub fn settled(&mut self, now_ms: u64, measured_mv: u16) -> bool {
+        match self.sample {
+            Some((at, _)) if now_ms.saturating_sub(at) < SAMPLE_GAP_MS => false,
+            previous => {
+                self.sample = Some((now_ms, measured_mv));
+                previous.is_some_and(|(_, mv)| mv.abs_diff(measured_mv) < SETTLED_MV)
+            }
         }
     }
 
@@ -185,6 +209,8 @@ impl Verify {
             };
             self.corrections += 1;
             self.last = Some((step, measured_mv));
+            // The pulse moves the output: settle afresh.
+            self.sample = None;
             return Verdict::Correct(step);
         };
         self.done = true;

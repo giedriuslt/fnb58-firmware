@@ -855,10 +855,15 @@ fn update(
                     // SET row shows the progress live.
                     next_pulse = now + REQUEST_SETTLE_MS;
                     verify_at = now + qc3::VERIFY_SETTLE_MS;
-                } else if !verify.done() && now >= verify_at && vbus_mv != 0 {
+                } else if !verify.done()
+                    && now >= verify_at
+                    && vbus_mv != 0
+                    && verify.settled(now, u16::try_from(vbus_mv).unwrap_or(u16::MAX))
+                {
                     // r296: the count is done; judge the settled output
-                    // once per target and correct a lost pulse (bench
-                    // r295: a step lost at entry and at some reversals).
+                    // (two meter readings >= 250 ms apart agreeing) once
+                    // per target and correct a lost pulse (bench r295: a
+                    // step lost at entry and at some reversals).
                     let measured = u16::try_from(vbus_mv).unwrap_or(u16::MAX);
                     match verify.judge(target, measured) {
                         Verdict::Correct(step) => {
