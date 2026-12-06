@@ -164,7 +164,7 @@ fn golden(source: &Source, bits: [bool; 8], parity: bool) -> Vec<Edge> {
         edges.push((at, Some(high)));
         at += UI;
     }
-    // Odd parity: every request here carries an odd number of ones (0x75
+    // Odd parity: every request here carries an odd number of ones (0x79
     // has five), so the parity bit is low. It is a parameter because a
     // different V12 current code can flip it. The parity bit is extended
     // by a quarter UI at the same level.
@@ -202,11 +202,11 @@ fn requests_match_reference_edges_without_requiring_a_reply_byte() {
             [false, true, false, false, false, true, true, false],
             false,
         ),
-        // fnb58 extension: 0x75 (voltage code 7, current code 5) — the
-        // bits below are 0x75 MSB first; five ones, so parity stays low.
+        // fnb58 extension: 0x79 (voltage code 7, current code 9) — the
+        // bits below are 0x79 MSB first; five ones, so parity stays low.
         (
             Voltage::V12,
-            [false, true, true, true, false, true, false, true],
+            [false, true, true, true, true, false, false, true],
             false,
         ),
     ] {
@@ -228,7 +228,8 @@ fn the_12v_extension_decodes_on_the_reference_bytes_layout() {
     let decode = |byte: u8| (5 + (byte >> 4) as u16, 750 + u16::from(byte & 0x0f) * 150);
     assert_eq!(decode(0x08), (5, 1_950)); // Samsung's 5 V / 2 A request
     assert_eq!(decode(0x46), (9, 1_650)); // Samsung's 9 V / 1.67 A request
-    assert_eq!(decode(0x75).0, 12);
+    // r290: the byte the bench adapter echoes for 12 V (2.1 A).
+    assert_eq!(decode(0x79), (12, 2_100));
 
     // The request the crate drives for V12 is that byte, read back from
     // the transport's own record: the master ping leaves three edges
@@ -242,7 +243,7 @@ fn the_12v_extension_decodes_on_the_reference_bytes_layout() {
     for high in &levels[start..start + 8] {
         byte = (byte << 1) | u8::from(*high == Some(true));
     }
-    assert_eq!(byte, 0x75);
+    assert_eq!(byte, 0x79);
 }
 
 #[test]
@@ -263,7 +264,7 @@ fn the_12v_extension_round_trips_through_the_session() {
         source.driven,
         golden(
             &source,
-            [false, true, true, true, false, true, false, true],
+            [false, true, true, true, true, false, false, true],
             false
         )
     );
@@ -564,28 +565,29 @@ fn a_capability_list_longer_than_the_old_2ms_skip_is_decoded_not_accepted() {
 
 #[test]
 fn the_12v_selection_resends_the_offered_7x_byte() {
-    // Several 12 V entries: the highest current code is chosen.
-    let mut source = Source::replying(&[0x08, 0x46, 0x72, 0x79, 0x93], UI, UI);
+    // An adapter that lists its bytes instead of echoing ours (Samsung's
+    // handshaking): several 12 V entries, the highest current code wins.
+    let mut source = Source::replying(&[0x08, 0x46, 0x72, 0x7a, 0x93], UI, UI);
     let mut session = Session::start(Adapter, Voltage::V12);
-    assert_eq!(session.byte(), 0x75);
+    assert_eq!(session.byte(), 0x79);
     let reply = session.poll(&mut source).unwrap().unwrap();
-    assert!(reply.decoded() && !reply.accepted(0x75));
+    assert!(reply.decoded() && !reply.accepted(0x79));
     let offer = reply.find_voltage_code(Voltage::V12.code()).unwrap();
-    assert_eq!(offer, 0x79);
+    assert_eq!(offer, 0x7a);
 
     // Re-send it through the session; the adapter now echoes it.
     session.set_byte(Voltage::V12, offer).unwrap();
-    let mut source = Source::replying(&[0x79], UI, 0);
+    let mut source = Source::replying(&[0x7a], UI, 0);
     let reply = session.poll(&mut source).unwrap().unwrap();
-    assert!(reply.decoded() && reply.accepted(0x79));
+    assert!(reply.decoded() && reply.accepted(0x7a));
     assert_eq!(session.output(), Voltage::V12);
-    assert_eq!(session.byte(), 0x79);
-    // 0x79 = 0111_1001: five ones, parity low.
+    assert_eq!(session.byte(), 0x7a);
+    // 0x7a = 0111_1010: five ones, parity low.
     assert_eq!(
         source.driven,
         golden(
             &source,
-            [false, true, true, true, true, false, false, true],
+            [false, true, true, true, true, false, true, false],
             false
         )
     );

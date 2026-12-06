@@ -187,6 +187,11 @@ fn spin_us(us: u32) {
     }
 }
 
+/// The raw DWT cycle count (r290 probe settle).
+pub fn now_cycles() -> u32 {
+    cycles()
+}
+
 fn cycles() -> u32 {
     DWT::get_cycle_count()
 }

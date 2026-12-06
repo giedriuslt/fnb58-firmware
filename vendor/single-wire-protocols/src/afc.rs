@@ -44,11 +44,13 @@
 //! nibble the current code (0.75 A + 0.15 A × code). `0x08` is 5 V at code
 //! 8 (1.95 A, the 2 A request) and `0x46` is 9 V at code 6 (1.65 A, the
 //! 1.67 A request), so 12 V is voltage code 7. No reference establishes the
-//! current code of a 12 V request: [`V12_CURRENT_CODE`] picks 5 (1.5 A).
-//! An adapter that does not have exactly that byte answers with its list
-//! instead of an echo (Samsung's handshaking, above); the caller then
+//! current code of a 12 V request; [`V12_CURRENT_CODE`] is 9 (2.1 A),
+//! `0x79`, the only 12 V byte a bench Samsung adapter answered (r290 scan,
+//! see the constant). That adapter answers any other byte with silence
+//! after the slave ping. Samsung's handshaking (above) also allows an
+//! adapter to answer with its list instead of an echo; the caller then
 //! re-sends the listed byte with voltage code 7
-//! ([`Reply::find_voltage_code`], [`request_byte`]), e.g. `0x79`.
+//! ([`Reply::find_voltage_code`], [`request_byte`]).
 //! Only measured VBUS can confirm that an adapter honours the request.
 
 use crate::control::{ControlError, RequestError};
@@ -93,9 +95,13 @@ const RESET_UI: u32 = 100;
 /// The voltage code of the fnb58 12 V request under the `V_I_Byte`
 /// layout: 5 V + 7.
 const V12_VOLTAGE_CODE: u8 = 7;
-/// The current code sent with it: 1.5 A. A choice, not a reference value —
-/// the adapter decides what it actually delivers.
-const V12_CURRENT_CODE: u8 = 5;
+/// The current code sent with it: 9 (0.75 A + 9 × 0.15 A = 2.1 A).
+/// r290 bench, 2026-12-06: a Samsung AFC adapter that serves 9 V on 0x46
+/// answered a scan of 0x70..=0x7f with an echo for 0x79 only; every other
+/// byte got the post-request slave ping and then silence (no list, no
+/// closing ping). The earlier 0x75 (current code 5, a guess) failed there
+/// as REFUSED.
+const V12_CURRENT_CODE: u8 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Voltage {
@@ -334,6 +340,47 @@ pub fn request_byte<T: Transport>(phy: &mut T, byte: u8) -> Result<Reply, Error<
             result => result,
         }
     })
+}
+
+/// fnb58 diagnostic: one unretried exchange up to the post-request master
+/// ping, then every D− edge for `window_us` with no ping logic at all —
+/// what the adapter really sends after `byte`. Returns the stage reached
+/// (1 first slave ping missing, 2 request + ping sent and the window
+/// recorded), the edge count (edges past `edges.len()` are dropped and
+/// counted) and the level at the window start. D− is released on exit.
+pub fn probe<T: Transport>(
+    phy: &mut T,
+    byte: u8,
+    window_us: u32,
+    edges: &mut [u32],
+) -> Result<(u8, usize, bool), Error<T::Error>> {
+    let mut answered = false;
+    let result = (|| {
+        ping(phy)?;
+        if receive_ping(phy, &mut answered).is_err() {
+            return Ok((1, 0, false));
+        }
+        send(phy, byte)?;
+        ping(phy)?;
+        let start = phy.now_us();
+        let first = wire::sample(phy)?;
+        let mut level = first;
+        let mut count = 0usize;
+        while phy.now_us() - start < window_us {
+            let high = wire::sample(phy)?;
+            if high != level {
+                level = high;
+                if let Some(slot) = edges.get_mut(count) {
+                    *slot = phy.now_us() - start;
+                }
+                count += 1;
+            }
+            phy.delay_us(POLL_US);
+        }
+        Ok((2, count, first))
+    })();
+    phy.drive(None).map_err(Error::Transport)?;
+    result
 }
 
 /// Return to the default output using the reference driver's 100-UI reset

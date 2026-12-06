@@ -87,7 +87,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r290";
+const BUILD: &[u8] = b"r291";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -3281,6 +3281,10 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             send_direct(b"[scp] console target commit\r\n");
         }
         // r214: ping-width sweep after the next DCP entry.
+        b'a' if cmd == b"ar" => {
+            qc_task::AFC_PROBE.store(true, Ordering::Relaxed);
+            send_direct(b"[afc] probe armed: next AFC commit probes\r\n");
+        }
         b'a' if cmd == b"ap" => {
             qc_task::PING_SWEEP.store(true, Ordering::Relaxed);
             qc_task::commit_afc();

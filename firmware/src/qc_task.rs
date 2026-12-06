@@ -145,9 +145,10 @@ pub const TARGETS_MV: [u16; 4] = [5000, 9000, 12000, 20000];
 /// r252: 12 V is an fnb58 EXTENSION — the reference driver, kws-x1 and the
 /// pinned crate revision carry only 5 V and 9 V. Its byte is derived from
 /// the AFC V_I_Byte layout (vendor/single-wire-protocols src/afc.rs, the
-/// module docs); the current code of the request is a choice, and no
-/// adapter has been verified to honour it. A 9 V-only adapter is expected
-/// to leave the output where it was (OUTPUT IGNORED on the status row).
+/// module docs). r291: the byte is 0x79 (12 V / 2.1 A) — the only 12 V
+/// byte a bench Samsung AFC adapter answered (console 'ar' scan,
+/// 2026-12-06); the earlier 0x75 got silence after the slave ping. A
+/// 9 V-only adapter fails NOT OFFERED (it lists) or REFUSED (silence).
 pub const AFC_TARGETS_MV: [u16; 3] = [5000, 9000, 12000];
 /// The QC3 target range (the crate floors stepping at qc3::MIN_MV).
 pub const M3_MIN_MV: u16 = 3600;
@@ -211,6 +212,62 @@ pub static AFC_DIRECT: AtomicBool = AtomicBool::new(false);
 /// widths on D− and report whether the adapter ever answers (afc_phy's
 /// ping_sweep). The request rides a normal AFC commit.
 pub static PING_SWEEP: AtomicBool = AtomicBool::new(false);
+
+/// r291 diagnostic (console 'ar', then an AFC commit such as A12): the
+/// commit runs afc::probe instead of the request - the target's byte, all
+/// 16 bytes with its voltage nibble, then 0x46 for comparison - each
+/// logging every D- edge for 50 ms after the post-request master ping
+/// (`[afc] probe 0x79 stage=2 n=15 start=H edges: -8 +499 ...`, µs; an
+/// answered byte shows the slave ping, the reply data and the closing
+/// ping). Single exchanges: the output stays at 5 V.
+pub static AFC_PROBE: AtomicBool = AtomicBool::new(false);
+
+fn afc_probe(byte: u8) {
+    let mut list = [0u8; 18];
+    list[0] = byte;
+    for (i, slot) in list[1..17].iter_mut().enumerate() {
+        *slot = (byte & 0xf0) + i as u8;
+    }
+    list[17] = 0x46;
+    for &b in &list {
+        let mut edges = [0u32; 160];
+        let mut phy = DmWire::new();
+        let r = cortex_m::interrupt::free(|_| afc::probe(&mut phy, b, 50_000, &mut edges));
+        let mut d = [0u8; 1400];
+        let mut n = 0;
+        let put = |d: &mut [u8; 1400], n: &mut usize, s: &[u8]| {
+            d[*n..*n + s.len()].copy_from_slice(s);
+            *n += s.len();
+        };
+        put(&mut d, &mut n, b"[afc] probe 0x");
+        n = crate::push_hex8(&mut d, n, u32::from(b));
+        match r {
+            Ok((stage, count, first)) => {
+                put(&mut d, &mut n, b" stage=");
+                n = crate::push_dec(&mut d, n, u32::from(stage));
+                put(&mut d, &mut n, b" n=");
+                n = crate::push_dec(&mut d, n, count as u32);
+                put(&mut d, &mut n, if first { b" start=H" } else { b" start=L" });
+                put(&mut d, &mut n, b" edges:");
+                let mut level = first;
+                for &e in edges.iter().take(count.min(edges.len())) {
+                    level = !level;
+                    put(&mut d, &mut n, if level { b" +" } else { b" -" });
+                    n = crate::push_dec(&mut d, n, e);
+                }
+            }
+            Err(e) => {
+                put(&mut d, &mut n, b" err=");
+                n = crate::push_dec(&mut d, n, u32::from(failure_code(e)));
+            }
+        }
+        put(&mut d, &mut n, b"\r\n");
+        log(&d[..n]);
+        // Let the adapter finish and settle before the next probe.
+        let t = crate::afc_phy::now_cycles();
+        while crate::afc_phy::now_cycles().wrapping_sub(t) < 192 * 100_000 {}
+    }
+}
 
 /// The AFC screen's OK in selection mode: a single-wire AFC request.
 pub fn commit_afc() {
@@ -872,6 +929,13 @@ fn update(
             }
             STATE.store(STATE_AFC_DETECT, Ordering::Relaxed);
             State::AfcDetecting { target, direct }
+        }
+        State::AfcDetecting { target, direct } if AFC_PROBE.swap(false, Ordering::Relaxed) => {
+            let _ = direct;
+            afc_probe(afc_voltage(target).byte());
+            release_lines();
+            STATE.store(STATE_OFF, Ordering::Relaxed);
+            State::Off
         }
         State::AfcDetecting { target, direct } => {
             // One identification exchange (blocking; the crate's retry
