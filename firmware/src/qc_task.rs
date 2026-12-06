@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicU16, Ordering};
 use embassy_time::{block_for, Duration, Instant, Timer};
 use qc_protocol::detect::{Follow, Outcome};
 use qc_protocol::qc2::{Failure, Handshake, Level, Progress, Session, Voltage, REQUEST_SETTLE_MS};
-use qc_protocol::qc3::Continuous;
+use qc_protocol::qc3::{self, Continuous, Step, Verdict, Verify};
 use single_wire_protocols::afc::{self, Voltage as AfcVoltage};
 use trigger_core::single_wire::{self as sw, Failure as SwFailure, Kind as SwKind, Phase as SwPhase};
 
@@ -493,7 +493,13 @@ enum State {
         session: Session,
         continuous: Continuous,
         target: u16,
-        last_pulse: u64,
+        /// Earliest time (ms) of the next pulse: ENTRY_SETTLE_MS after the
+        /// mode request (r296), REQUEST_SETTLE_MS after a pulse.
+        next_pulse: u64,
+        /// r296: earliest time (ms) the settled output may be judged.
+        verify_at: u64,
+        /// r296: the output check of the current target.
+        verify: Verify,
     },
     /// The 5 V pair is held — it exits continuous mode (sustained levels
     /// are not a pulse) and requests 5 V — while the next request
@@ -809,7 +815,9 @@ fn update(
             session,
             mut continuous,
             target,
-            last_pulse,
+            next_pulse,
+            verify_at,
+            mut verify,
         } => {
             // A commit retargets the stepping, switches the flow, or
             // stops (5 V).
@@ -821,7 +829,9 @@ fn update(
                             session,
                             continuous,
                             target: t,
-                            last_pulse,
+                            next_pulse,
+                            verify_at,
+                            verify: Verify::new(),
                         };
                     }
                     Request::Continuous(_) => {}
@@ -834,20 +844,46 @@ fn update(
                 }
             }
             // One pulse per settle window toward the target.
-            let mut last_pulse = last_pulse;
-            if now.saturating_sub(last_pulse) >= REQUEST_SETTLE_MS {
+            let mut next_pulse = next_pulse;
+            let mut verify_at = verify_at;
+            if now >= next_pulse {
                 if let Some(pulse) = continuous.step_toward(target) {
-                    let hold = continuous.hold();
-                    let _ = drive_request(pulse.0, pulse.1);
-                    block_for(Duration::from_micros(u64::from(
-                        qc_protocol::qc3::PULSE_US,
-                    )));
-                    let _ = drive_request(hold.0, hold.1);
+                    send_pulse(&continuous, pulse);
                     SET_MV.store(continuous.set_mv(), Ordering::Relaxed);
                     // No per-pulse log: a ramp fires one pulse per settle
                     // window and would flood the ring — the QC3 screen's
                     // SET row shows the progress live.
-                    last_pulse = now;
+                    next_pulse = now + REQUEST_SETTLE_MS;
+                    verify_at = now + qc3::VERIFY_SETTLE_MS;
+                } else if !verify.done() && now >= verify_at && vbus_mv != 0 {
+                    // r296: the count is done; judge the settled output
+                    // once per target and correct a lost pulse (bench
+                    // r295: a step lost at entry and at some reversals).
+                    let measured = u16::try_from(vbus_mv).unwrap_or(u16::MAX);
+                    match verify.judge(target, measured) {
+                        Verdict::Correct(step) => {
+                            send_pulse(&continuous, continuous.pulse(step));
+                            log_dec(
+                                match step {
+                                    Step::Up => b"[qc3] correct +1 vbus=",
+                                    Step::Down => b"[qc3] correct -1 vbus=",
+                                },
+                                &[vbus_mv, u32::from(target), u32::from(verify.corrections())],
+                                &[b"mV target=", b"mV n=", b"\r\n"],
+                            );
+                            next_pulse = now + REQUEST_SETTLE_MS;
+                            verify_at = now + qc3::VERIFY_SETTLE_MS;
+                        }
+                        verdict => log_dec(
+                            match verdict {
+                                Verdict::OnTarget => b"[qc3] verify ok vbus=",
+                                Verdict::Limit => b"[qc3] verify limit vbus=",
+                                _ => b"[qc3] verify exhausted vbus=",
+                            },
+                            &[vbus_mv, u32::from(target), u32::from(verify.corrections())],
+                            &[b"mV target=", b"mV n=", b"\r\n"],
+                        ),
+                    }
                 }
             }
             STATE.store(STATE_STEPPING, Ordering::Relaxed);
@@ -855,7 +891,9 @@ fn update(
                 session,
                 continuous,
                 target,
-                last_pulse,
+                next_pulse,
+                verify_at,
+                verify,
             }
         }
         State::Exiting { since, session, request } => {
@@ -1727,10 +1765,21 @@ fn dispatch(session: Session, request: Request, now: u64, vbus_mv: u32) -> State
                 session,
                 continuous,
                 target,
-                last_pulse: now,
+                // r296: the first pulse waits out the mode switch.
+                next_pulse: now + qc3::ENTRY_SETTLE_MS,
+                verify_at: now + qc3::ENTRY_SETTLE_MS,
+                verify: Verify::new(),
             }
         }
     }
+}
+
+/// One Quick Charge 3.0 pulse: `pulse` for PULSE_US, then the hold levels.
+fn send_pulse(continuous: &Continuous, pulse: (Level, Level)) {
+    let hold = continuous.hold();
+    let _ = drive_request(pulse.0, pulse.1);
+    block_for(Duration::from_micros(u64::from(qc3::PULSE_US)));
+    let _ = drive_request(hold.0, hold.1);
 }
 
 /// Leave continuous mode: the 5 V pair held (a sustained pair outlasts

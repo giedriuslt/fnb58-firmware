@@ -94,3 +94,100 @@ impl Continuous {
         }
     }
 }
+
+/// Wait after the continuous-mode request before the first pulse, in ms.
+/// The request is filtered like a fixed one, up to the 60 ms maximum
+/// TGLITCH(V)CHANGE (CHY100), and a charger still switching modes misses an
+/// edge sent near that bound: on the bench (fnb58 r295, first pulse ~100 ms
+/// after the request) the first step was lost in 2 of 3 entries.
+pub const ENTRY_SETTLE_MS: u64 = 200;
+/// Wait after a pulse before the output is compared with the target, in ms.
+pub const VERIFY_SETTLE_MS: u64 = 300;
+/// Output error from which a pulse counts as lost, in mV (three quarters of
+/// a step). No base offset is applied: a charger's 5 V level may sit above
+/// nominal (5.12 V on the bench) while its stepped levels land on target
+/// (9.005 V, 12.00 V), so an offset taken at 5 V would misjudge them.
+pub const CORRECT_THRESHOLD_MV: u16 = STEP_MV * 3 / 4;
+/// Most corrective pulses for one target.
+pub const MAX_CORRECTIONS: u8 = 5;
+
+/// What one settled output reading means for the steps sent toward a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The output is a step or more off: send one pulse this way. It does
+    /// not count toward [`Continuous::set_mv`], which already holds the
+    /// target.
+    Correct(Step),
+    /// Within [`CORRECT_THRESHOLD_MV`] of the target.
+    OnTarget,
+    /// The last corrective pulse moved the output less than half a step: the
+    /// charger is at a limit (its class maximum or its floor).
+    Limit,
+    /// [`MAX_CORRECTIONS`] pulses were sent and the output is still off.
+    Exhausted,
+}
+
+/// Output-verified stepping: once the counted pulses for a target are sent,
+/// compares the settled output with the target and asks for corrective
+/// pulses, a bounded number, until a final verdict. One check per target: a
+/// later sag under load must not add steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Verify {
+    corrections: u8,
+    last: Option<(Step, u16)>,
+    done: bool,
+}
+
+impl Verify {
+    /// A fresh check for a new target.
+    pub const fn new() -> Self {
+        Self {
+            corrections: 0,
+            last: None,
+            done: false,
+        }
+    }
+
+    /// Whether this target's check reached a final verdict (anything but
+    /// [`Verdict::Correct`]).
+    pub fn done(&self) -> bool {
+        self.done
+    }
+
+    /// Corrective pulses asked so far for this target.
+    pub fn corrections(&self) -> u8 {
+        self.corrections
+    }
+
+    /// Judge `measured_mv`, read at least [`VERIFY_SETTLE_MS`] after the last
+    /// pulse, against `target_mv` (raised to [`MIN_MV`] as the steps are).
+    /// A [`Verdict::Correct`] counts as sent.
+    pub fn judge(&mut self, target_mv: u16, measured_mv: u16) -> Verdict {
+        let target_mv = target_mv.max(MIN_MV);
+        let stuck = self.last.is_some_and(|(step, before)| {
+            let moved = match step {
+                Step::Up => measured_mv.saturating_sub(before),
+                Step::Down => before.saturating_sub(measured_mv),
+            };
+            moved < STEP_MV / 2
+        });
+        let verdict = if measured_mv.abs_diff(target_mv) < CORRECT_THRESHOLD_MV {
+            Verdict::OnTarget
+        } else if stuck {
+            Verdict::Limit
+        } else if self.corrections >= MAX_CORRECTIONS {
+            Verdict::Exhausted
+        } else {
+            let step = if measured_mv < target_mv {
+                Step::Up
+            } else {
+                Step::Down
+            };
+            self.corrections += 1;
+            self.last = Some((step, measured_mv));
+            return Verdict::Correct(step);
+        };
+        self.done = true;
+        verdict
+    }
+}
