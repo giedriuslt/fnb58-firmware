@@ -87,7 +87,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r301";
+const BUILD: &[u8] = b"r302";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -758,6 +758,10 @@ async fn main(spawner: Spawner) {
     // r261: the AVS editor's held-button repeat (kws-x1's AVS_MV_REPEAT,
     // 500 mV): (button bit, dir, next-repeat ms).
     let mut avs_repeat: Option<(u8, i16, u32)> = None;
+    // r302: the QC3 / SCP target editors' held-button repeat (one
+    // 200 mV / 100 mV step per repeat, like the presses): (button bit,
+    // dir, screen, next-repeat ms).
+    let mut step_repeat: Option<(u8, i16, Screen, u32)> = None;
     // LEXT probe: enable the 32.768 kHz crystal oscillator on PC14/PC15
     // and wait for its stable flag. If the board has the RTC crystal
     // footprint populated, lextstblf sets within a second; with nothing
@@ -1173,6 +1177,24 @@ async fn main(spawner: Spawner) {
             } else if (now_ms.wrapping_sub(next_ms) as i32) >= 0 {
                 ui.pps_step(volts, dir, if volts { 100 } else { 250 });
                 pps_repeat = Some((bit, dir, volts, now_ms.wrapping_add(150)));
+            }
+        }
+        // r302: the QC3 / SCP target editors' held repeat - one step
+        // every 100 ms after a 500 ms delay (the PPS/AVS editors had one,
+        // these stepped once per press only).
+        if let Some((bit, dir, screen, next_ms)) = step_repeat {
+            if ui.screen != screen || held & bit == 0 {
+                step_repeat = None;
+            } else if (now_ms.wrapping_sub(next_ms) as i32) >= 0 {
+                match screen {
+                    Screen::Qc3 => {
+                        qc_task::cycle_m3_target(dir);
+                    }
+                    _ => {
+                        qc_task::cycle_scp_target(dir);
+                    }
+                }
+                step_repeat = Some((bit, dir, screen, now_ms.wrapping_add(100)));
             }
         }
         // r261: the AVS editor's held repeat - 500 mV every 150 ms after
@@ -1830,6 +1852,17 @@ async fn main(spawner: Spawner) {
                             continue;
                         }
                     };
+                    // r302: QC3 and SCP take a held-button repeat (their
+                    // ranges are 3.6-20 V / 3.3-12 V in 200 / 100 mV
+                    // steps; the other QC pages cycle a short list).
+                    if matches!(ui.screen, Screen::Qc3 | Screen::Scp) {
+                        step_repeat = Some((
+                            if dir > 0 { 1u8 << buttons::RIGHT } else { 1u8 << buttons::LEFT },
+                            dir,
+                            ui.screen,
+                            now_ms.wrapping_add(500),
+                        ));
+                    }
                     let mut d = [0u8; 32];
                     let mut n = 0;
                     n = push_bytes(&mut d, n, prefix);
