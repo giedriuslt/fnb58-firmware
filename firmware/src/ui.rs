@@ -2080,6 +2080,9 @@ impl Ui {
                     5 => b"NO VBUS",
                     6 => b"PD BUSY",
                     7 => b"REFUSED",
+                    // r290: the adapter's reply list has no byte for the
+                    // target ("AFC FAIL NOT OFFERED", 20 characters).
+                    10 => b"NOT OFFERED",
                     _ => b"",
                 },
             ),

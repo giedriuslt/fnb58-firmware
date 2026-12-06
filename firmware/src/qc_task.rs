@@ -877,8 +877,14 @@ fn update(
             // One identification exchange (blocking; the crate's retry
             // policy bounds it, ~60 ms worst case).
             let mut phy = DmWire::new();
-            match afc::request(&mut phy, afc_voltage(target)) {
-                Ok(_) => {
+            // r290: the reply is decoded; a list without the echo re-sends
+            // the adapter's own byte for the target (afc_follow_reply).
+            let sent = afc_voltage(target).byte();
+            let result = afc::request_byte(&mut phy, sent)
+                .map_err(failure_code)
+                .and_then(|reply| afc_follow_reply(&mut phy, target, sent, &reply));
+            match result {
+                Ok((byte, extra)) => {
                     // r213: receive envelope split from the ping sample.
                     let (samples, min, max, ping) = crate::afc_phy::take_envelope();
                     publish_rx_peak(max, samples);
@@ -888,7 +894,8 @@ fn update(
                         &[b" ", b" ", b" ", b" "],
                     );
                     log_dec(b"[afc] adapter answered, req ", &[u32::from(target / 1000)], &[b"v sent\r\n"]);
-                    let session = afc::Session::sent(afc::Adapter, afc_voltage(target));
+                    let session =
+                        afc::Session::sent_byte(afc::Adapter, afc_voltage(target), byte);
                     STATE.store(STATE_AFC, Ordering::Relaxed);
                     AFC_SET_MV.store(target, Ordering::Relaxed);
                     OUTCOME.store(1, Ordering::Relaxed);
@@ -901,10 +908,10 @@ fn update(
                             target,
                         )),
                         decided: false,
-                        sends: 1,
+                        sends: 1 + extra,
                     }
                 }
-                Err(error) => {
+                Err(failure) => {
                     let (samples, min, max, ping) = crate::afc_phy::take_envelope();
                     publish_rx_peak(max, samples);
                     log_dec(
@@ -915,8 +922,9 @@ fn update(
                     // Timeout without ever answering = a silent (non-AFC)
                     // adapter; anything else is wire damage.
                     // r257: answered but not completed = the adapter
-                    // refused this request (failure_code).
-                    let failure = failure_code(error);
+                    // refused this request (failure_code). r290: or its
+                    // decoded list has no byte for the target (NOT
+                    // OFFERED, afc_follow_reply).
                     let silent = failure == 3;
                     let name = failure_name(failure);
                     let mut d = [0u8; 64];
@@ -1019,14 +1027,26 @@ fn update(
             // Send the pending request (the initial one or a retarget's).
             if session.busy() {
                 let mut phy = DmWire::new();
-                match session.poll(&mut phy) {
-                    Ok(()) => {
+                let sent = session.byte();
+                let result = match session.poll(&mut phy) {
+                    Ok(Some(reply)) => afc_follow_reply(&mut phy, target, sent, &reply),
+                    Ok(None) => Ok((sent, 0)),
+                    Err(single_wire_protocols::control::ControlError::Wire(e)) => {
+                        Err(failure_code(e))
+                    }
+                    Err(_) => Err(4),
+                };
+                match result {
+                    Ok((byte, extra)) => {
+                        // r290: an offered byte re-sent for this target is
+                        // what the repeats below send.
+                        session.applied(byte);
                         log_dec(
                             b"[afc] req ",
                             &[u32::from(target / 1000)],
                             &[b"v sent\r\n"],
                         );
-                        sends = 1;
+                        sends = 1 + extra;
                         if vbus_mv != 0 {
                             OUTCOME.store(1, Ordering::Relaxed);
                             follow = Some(Follow::start(
@@ -1037,11 +1057,7 @@ fn update(
                             decided = false;
                         }
                     }
-                    Err(error) => {
-                        let failure = match error {
-                            single_wire_protocols::control::ControlError::Wire(e) => failure_code(e),
-                            _ => 4,
-                        };
+                    Err(failure) => {
                         log_failure(b"[afc] fail ", failure);
                         FAILURE.store(failure, Ordering::Relaxed);
                         STATE.store(STATE_FAILED, Ordering::Relaxed);
@@ -1066,17 +1082,21 @@ fn update(
                 && vbus_mv.abs_diff(u32::from(target)) > 1000
             {
                 let mut phy = DmWire::new();
-                match afc::request(&mut phy, afc_voltage(target)) {
-                    Ok(()) => {
-                        sends += 1;
+                let sent = session.byte();
+                let result = afc::request_byte(&mut phy, sent)
+                    .map_err(failure_code)
+                    .and_then(|reply| afc_follow_reply(&mut phy, target, sent, &reply));
+                match result {
+                    Ok((byte, extra)) => {
+                        session.applied(byte);
+                        sends += 1 + extra;
                         log_dec(
                             b"[afc] req ",
                             &[u32::from(target / 1000), u32::from(sends)],
                             &[b"v repeat #", b"\r\n"],
                         );
                     }
-                    Err(error) => {
-                        let failure = failure_code(error);
+                    Err(failure) => {
                         log_failure(b"[afc] fail (repeat) ", failure);
                         FAILURE.store(failure, Ordering::Relaxed);
                         STATE.store(STATE_FAILED, Ordering::Relaxed);
@@ -1489,7 +1509,10 @@ pub fn sw_failure_name(code: u8) -> &'static [u8] {
 /// r257: the FAILURE code of a failed AFC request exchange: 3 SILENT (no
 /// slave ping ever), 7 REFUSED (the adapter answered the first ping but
 /// did not complete the exchange; the EP-TA200, a 9 V adapter, does that
-/// to the 12 V request), 4 WIRE (timing or other damage).
+/// to the 12 V request), 4 WIRE (timing or other damage). r290: that
+/// "refusal" was most likely the adapter's multi-byte reply list running
+/// past the old 2 ms skip; the reply is decoded now (afc_follow_reply),
+/// and a list without the target's voltage is AFC_NOT_OFFERED.
 fn failure_code<E>(error: single_wire_protocols::Error<E>) -> u8 {
     match error {
         single_wire_protocols::Error::Timeout => 3,
@@ -1515,8 +1538,107 @@ fn failure_name(failure: u8) -> &'static [u8] {
     match failure {
         3 => b"SILENT",
         7 => b"REFUSED",
+        AFC_NOT_OFFERED => b"NOT OFFERED",
         _ => b"WIRE",
     }
+}
+
+/// r290: the AFC FAILURE code for an adapter whose reply list holds no
+/// byte with the target's voltage code (the same code and name as the
+/// FCP/SCP NotOffered, sw_failure_code).
+const AFC_NOT_OFFERED: u8 = 10;
+
+/// r290: log the adapter's reply to an AFC request: `[afc] rx 08 46 79`
+/// when it decoded, else what was captured — the partial bytes, the edge
+/// count, the closing ping's offset and the raw edge deltas in µs (the
+/// first from the capture start; the line starts low and toggles).
+fn log_afc_reply(reply: &afc::Reply) {
+    const DELTAS_MAX: usize = 64;
+    let mut d = [0u8; 512];
+    let mut n = 0;
+    let put = |d: &mut [u8; 512], n: &mut usize, s: &[u8]| {
+        d[*n..*n + s.len()].copy_from_slice(s);
+        *n += s.len();
+    };
+    if reply.decoded() {
+        put(&mut d, &mut n, b"[afc] rx");
+        for &byte in reply.bytes() {
+            put(&mut d, &mut n, b" ");
+            n = crate::push_hex8(&mut d, n, u32::from(byte));
+        }
+    } else if reply.edges().is_empty() {
+        put(&mut d, &mut n, b"[afc] rx none (no reply data)");
+    } else {
+        put(&mut d, &mut n, b"[afc] rx undecoded bytes=");
+        for &byte in reply.bytes() {
+            n = crate::push_hex8(&mut d, n, u32::from(byte));
+            put(&mut d, &mut n, b" ");
+        }
+        put(&mut d, &mut n, b"edges=");
+        n = crate::push_dec(&mut d, n, reply.edges().len() as u32);
+        if reply.overflow() {
+            put(&mut d, &mut n, b"+");
+        }
+        put(&mut d, &mut n, b" ping=");
+        n = crate::push_dec(&mut d, n, u32::from(reply.ping_at()));
+        put(&mut d, &mut n, b" d:");
+        let mut prev = 0u16;
+        for &edge in reply.edges().iter().take(DELTAS_MAX) {
+            put(&mut d, &mut n, b" ");
+            n = crate::push_dec(&mut d, n, u32::from(edge - prev));
+            prev = edge;
+        }
+        if reply.edges().len() > DELTAS_MAX {
+            put(&mut d, &mut n, b" ..");
+        }
+    }
+    put(&mut d, &mut n, b"\r\n");
+    log(&d[..n]);
+}
+
+/// r290: judge the adapter's reply to the request byte `sent` for
+/// `target` (Samsung's set_afc_charger_handshaking, afc.rs module docs).
+/// An echo — or a reply that did not decode (the pre-r290 behaviour
+/// accepted any reply) — keeps `sent`. A decoded list without the echo
+/// is the adapter's supported list: its entry with the target's voltage
+/// code is re-sent once and becomes the request in force; no such entry
+/// is NOT OFFERED. Returns the byte in force and the extra exchanges
+/// sent, or a FAILURE code.
+fn afc_follow_reply(
+    phy: &mut DmWire,
+    target: u16,
+    sent: u8,
+    reply: &afc::Reply,
+) -> Result<(u8, u8), u8> {
+    log_afc_reply(reply);
+    if !reply.decoded() || reply.accepted(sent) {
+        return Ok((sent, 0));
+    }
+    let Some(offer) = reply.find_voltage_code(afc_voltage(target).code()) else {
+        log_dec(
+            b"[afc] adapter offers no ",
+            &[u32::from(target / 1000)],
+            &[b"v byte\r\n"],
+        );
+        return Err(AFC_NOT_OFFERED);
+    };
+    let mut d = [0u8; 48];
+    let mut n = 0;
+    let head = b"[afc] adapter offers 0x";
+    d[..head.len()].copy_from_slice(head);
+    n += head.len();
+    n = crate::push_hex8(&mut d, n, u32::from(offer));
+    let tail = b", re-sending\r\n";
+    d[n..n + tail.len()].copy_from_slice(tail);
+    n += tail.len();
+    log(&d[..n]);
+    let again = afc::request_byte(phy, offer).map_err(failure_code)?;
+    log_afc_reply(&again);
+    if again.decoded() && !again.accepted(offer) {
+        log(b"[afc] offered byte not echoed\r\n");
+        return Err(7);
+    }
+    Ok((offer, 1))
 }
 
 /// r257: the most request exchanges sent per target (the first plus the

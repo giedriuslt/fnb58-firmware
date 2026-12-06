@@ -1,7 +1,9 @@
 //! Regression: AFC must not accidentally use SCP framing. This scheduled
 //! source uses Samsung's ping-only receive path, not the SCP source simulator.
 //! Golden transmit edges include the parity extension and immediate release.
-use single_wire_protocols::afc::{Adapter, Detection, Session, Voltage, request, reset};
+use single_wire_protocols::afc::{
+    Adapter, Detection, Session, Voltage, request, request_byte, reset,
+};
 use single_wire_protocols::{Error, Transport, control::RequestError};
 use std::ops::Range;
 
@@ -42,6 +44,27 @@ impl Source {
             pulses: [first, second, third, fourth]
                 .map(|start| start..start + width)
                 .into(),
+            ..Self::default()
+        }
+    }
+
+    /// r290: the adapter answers the request with `bytes` (Samsung's
+    /// `V_I` reply: an echo, or its supported list) one UI after its second
+    /// slave ping, at bit time `ui`, with `gap` µs low between bytes; the
+    /// third slave ping follows one UI after the last end sync.
+    fn replying(bytes: &[u8], ui: u32, gap: u32) -> Self {
+        let width = 16 * UI;
+        let first = MPING + UI;
+        let second = first + width + UI + 3 * QUARTER + 9 * UI + 3 * QUARTER + MPING + UI;
+        let (data, end) = reply_pulses(second + width + UI, bytes, ui, gap);
+        let third = end + UI;
+        let fourth = third + width + FINAL_GAP + MPING + UI;
+        let mut pulses: Vec<Range<u32>> = [first, second, third, fourth]
+            .map(|start| start..start + width)
+            .into();
+        pulses.extend(data);
+        Self {
+            pulses,
             ..Self::default()
         }
     }
@@ -94,6 +117,39 @@ impl Transport for Source {
             self.now += 5;
         }
     }
+}
+
+/// r290: the high intervals of a framed reply starting at `at`: per byte
+/// ¼-UI high/low sync pulses (a third high one when bit 7 is low, as the
+/// master's own send), eight MSB-first bits, odd parity extended by ¼ UI,
+/// then the high/low ¼-UI end sync and `gap` µs low. Returns the pulses and
+/// where the reply ends.
+fn reply_pulses(mut at: u32, bytes: &[u8], ui: u32, gap: u32) -> (Vec<Range<u32>>, u32) {
+    let quarter = ui / 4;
+    let mut segments: Vec<(bool, u32)> = Vec::new();
+    for &byte in bytes {
+        segments.extend([(true, quarter), (false, quarter)]);
+        if byte & 0x80 == 0 {
+            segments.push((true, quarter));
+        }
+        for bit in (0..8).rev() {
+            segments.push((byte & (1 << bit) != 0, ui));
+        }
+        let parity = byte.count_ones() % 2 == 0;
+        segments.push((parity, ui + quarter));
+        segments.extend([(true, quarter), (false, quarter)]);
+        if gap > 0 {
+            segments.push((false, gap));
+        }
+    }
+    let mut pulses = Vec::new();
+    for (high, len) in segments {
+        if high {
+            pulses.push(at..at + len);
+        }
+        at += len;
+    }
+    (pulses, at)
 }
 
 fn golden(source: &Source, bits: [bool; 8], parity: bool) -> Vec<Edge> {
@@ -285,14 +341,18 @@ fn each_slave_ping_must_still_pass_the_reference_count_limits() {
 fn response_data_is_skipped_and_the_third_ping_may_already_be_high() {
     let mut source = Source::scheduled(16 * UI, UI);
     let second_end = source.pulses[1].end;
-    // Arbitrary data pulses during the unread interval, not a framed byte.
+    // Arbitrary data pulses in the reply interval, not a framed byte.
     source.pulses.extend([
         second_end + 40..second_end + 80,
         second_end + 120..second_end + 200,
     ]);
-    // After the 2 ms skip, part of the third ping has already elapsed.
+    // r290: the reply is captured instead of skipped; a ping that starts
+    // where the reference's 2 ms skip would already be inside it still
+    // closes the capture, and the garbage is reported, not fatal.
     source.pulses[2].start = second_end + 1_600;
-    assert_eq!(request(&mut source, Voltage::V9), Ok(()));
+    let reply = request_byte(&mut source, Voltage::V9.byte()).unwrap();
+    assert!(!reply.decoded());
+    assert_eq!(reply.ping_at(), 1_600);
     source.assert_released();
 }
 
@@ -439,4 +499,133 @@ fn detection_and_session_only_send_explicitly_queued_requests() {
             false
         )
     );
+}
+
+#[test]
+fn an_echoed_single_byte_is_decoded_and_accepted() {
+    // The EP-TA200 shape: the 9 V request echoed. The driven edges stay the
+    // reference's, and 9 V behaviour is unchanged.
+    let mut source = Source::replying(&[0x46], UI, 0);
+    let expected = golden(
+        &source,
+        [false, true, false, false, false, true, true, false],
+        false,
+    );
+    let reply = request_byte(&mut source, Voltage::V9.byte()).unwrap();
+    assert_eq!(source.driven, expected);
+    source.assert_released();
+    assert!(reply.decoded());
+    assert_eq!(reply.bytes(), [0x46]);
+    assert!(reply.accepted(0x46));
+    assert!(!reply.edges().is_empty());
+
+    // request() still wraps it.
+    let mut source = Source::replying(&[0x46], UI, 0);
+    assert_eq!(request(&mut source, Voltage::V9), Ok(()));
+}
+
+#[test]
+fn a_capability_list_longer_than_the_old_2ms_skip_is_decoded_not_accepted() {
+    // Samsung's set_afc_charger_handshaking: a reply whose first byte is not
+    // the request is the adapter's list. Three bytes run ~5 ms, past the
+    // reference's 2 ms skip that used to end in Framing.
+    for (ui, gap) in [(UI, 0), (UI, UI), (150, 0), (170, 2 * UI)] {
+        let mut source = Source::replying(&[0x08, 0x46, 0x79], ui, gap);
+        let reply = request_byte(&mut source, Voltage::V12.byte()).unwrap();
+        source.assert_released();
+        assert!(reply.decoded(), "ui {ui} gap {gap}: {:?}", reply.bytes());
+        assert_eq!(reply.bytes(), [0x08, 0x46, 0x79]);
+        assert!(!reply.accepted(0x75));
+        assert_eq!(reply.find_voltage_code(Voltage::V9.code()), Some(0x46));
+        assert_eq!(reply.find_voltage_code(Voltage::V12.code()), Some(0x79));
+        assert_eq!(reply.find_voltage_code(0x0a), None);
+    }
+
+    // A full 16-byte list, long high runs included (0x7f, 0xff with its
+    // high parity bit: 9.5 UI high, not a slave ping).
+    let list = [
+        0x08, 0x46, 0x79, 0x7f, 0xff, 0x00, 0x55, 0xaa, 0x01, 0x80, 0x10, 0x20, 0x33, 0x44, 0x5a,
+        0x7e,
+    ];
+    let mut source = Source::replying(&list, UI, 0);
+    let reply = request_byte(&mut source, 0x75).unwrap();
+    source.assert_released();
+    assert!(reply.decoded());
+    assert_eq!(reply.bytes(), list);
+    assert!(!reply.overflow());
+
+    // Coarser polling (a 6 µs conversion per sample) still decodes.
+    let mut source = Source::replying(&[0x08, 0x46, 0x79], UI, UI);
+    source.sample_cost = 6;
+    let reply = request_byte(&mut source, 0x75).unwrap();
+    assert!(reply.decoded());
+    assert_eq!(reply.bytes(), [0x08, 0x46, 0x79]);
+}
+
+#[test]
+fn the_12v_selection_resends_the_offered_7x_byte() {
+    // Several 12 V entries: the highest current code is chosen.
+    let mut source = Source::replying(&[0x08, 0x46, 0x72, 0x79, 0x93], UI, UI);
+    let mut session = Session::start(Adapter, Voltage::V12);
+    assert_eq!(session.byte(), 0x75);
+    let reply = session.poll(&mut source).unwrap().unwrap();
+    assert!(reply.decoded() && !reply.accepted(0x75));
+    let offer = reply.find_voltage_code(Voltage::V12.code()).unwrap();
+    assert_eq!(offer, 0x79);
+
+    // Re-send it through the session; the adapter now echoes it.
+    session.set_byte(Voltage::V12, offer).unwrap();
+    let mut source = Source::replying(&[0x79], UI, 0);
+    let reply = session.poll(&mut source).unwrap().unwrap();
+    assert!(reply.decoded() && reply.accepted(0x79));
+    assert_eq!(session.output(), Voltage::V12);
+    assert_eq!(session.byte(), 0x79);
+    // 0x79 = 0111_1001: five ones, parity low.
+    assert_eq!(
+        source.driven,
+        golden(
+            &source,
+            [false, true, true, true, true, false, false, true],
+            false
+        )
+    );
+    // Later repeats send the stored byte; a retarget resets it.
+    assert!(session.poll(&mut source).unwrap().is_none());
+    session.set(Voltage::V9).unwrap();
+    assert_eq!(session.byte(), 0x46);
+    session.applied(0x47);
+    assert_eq!(session.byte(), 0x47);
+}
+
+#[test]
+fn undecodable_or_missing_reply_data_still_completes_the_exchange() {
+    // Garbage between the pings: Ok, but not decoded (and its edges kept).
+    let mut source = Source::scheduled(16 * UI, UI);
+    let second_end = source.pulses[1].end;
+    source.pulses.extend([second_end + 300..second_end + 330]);
+    let reply = request_byte(&mut source, 0x46).unwrap();
+    assert!(!reply.decoded());
+    assert_eq!(reply.edges().len(), 2);
+    source.assert_released();
+
+    // No reply data at all: Ok, nothing decoded.
+    let mut source = Source::scheduled(16 * UI, UI);
+    let reply = request_byte(&mut source, 0x46).unwrap();
+    assert!(!reply.decoded());
+    assert!(reply.bytes().is_empty() && reply.edges().is_empty());
+    assert!(!reply.accepted(0x46));
+}
+
+#[test]
+fn reply_data_without_a_closing_ping_is_framing_after_the_capture_cap() {
+    let mut source = Source::scheduled(16 * UI, UI);
+    let second_end = source.pulses[1].end;
+    source.pulses.truncate(2);
+    // A 50 ms square wave of one-UI pulses, never a slave ping.
+    for k in 0..160 {
+        let at = second_end + UI + k * 2 * UI;
+        source.pulses.push(at..at + UI);
+    }
+    assert_eq!(request_byte(&mut source, 0x75), Err(Error::Framing));
+    source.assert_released();
 }
