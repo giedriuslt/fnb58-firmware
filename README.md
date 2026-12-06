@@ -329,8 +329,9 @@ D+ u16/1000 V, D− u16/1000 V, unknown u8, temp u16/10 °C. **Voltage
 and current are measured (TPA626); temperature (r136) is the internal
 die sensor — ADC1 CH16, VREFINT (CH17)-corrected, refreshed every
 report and shown on the status line and in the console heartbeat;
-D+ and D− remain 0 sentinels** until their ADC taps are traced (the
-protocol heuristics then read "USB SDP"). Trigger commands (`85`/`86`)
+D+ and D− (r293) come from the ADC3 line taps** (PA3 = D+, PA2 = D−,
+`adc::read_line_mv`, read every sample; a failed read keeps the
+previous value). The unknown byte stays 0. Trigger commands (`85`/`86`)
 are accepted and ignored — the trigger circuit is not wired.
 
 Verified on hardware (r135): full-rate stream through a stock hidapi
@@ -1088,9 +1089,9 @@ SWD pins (PA13/PA14) are not needed and both images disable SWJ
 4. KXTJ3 tap/wake features. ~~W25Q128 logging~~ (the offline
    recorder, r239). ~~ADC (ripple/VBUS taps)~~ (the ripple scope,
    r199–r209).
-5. PC-link sentinels: the D+/D− taps are traced now (PA3/PA2 on ADC3,
-   r201) but the OpenFNB58 stream still sends 0 for them — wire
-   `adc::read_line_mv` into the report (temperature is live since r136).
+5. ~~PC-link sentinels~~ — the OpenFNB58 stream carries live D+/D−
+   from the ADC3 taps (PA3/PA2) since r293 (temperature since r136).
+   Open: bench-check the values against a meter on a live data line.
 6. Ripple at the stock rate: ADC1+ADC2 short-shift interleave on
    PA6/PA7 (≈3.4 MSPS at the current clocks — see pin note 2).
 7. Pin follow-ups: meter VBAT (pin 1); resistance from PB10 (pin 21)
