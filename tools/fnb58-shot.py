@@ -36,7 +36,7 @@ W, H = 320, 240
 
 # --- the 5x7 font, copied from firmware/src/lcd.rs (keep in sync!) ---
 
-FONT_CHARS = b"0123456789. VAWmu-PSCDBEFGHIKLMNORTUY:/QXksdivp~<>+h"
+FONT_CHARS = b"0123456789. VAWmu-PSCDBEFGHIKLMNORTUY:/QXksdivp~<>+hb?,_"
 
 FONT_5X7 = [
     [0x3E, 0x51, 0x49, 0x45, 0x3E],  # 0
@@ -91,6 +91,10 @@ FONT_5X7 = [
     [0x00, 0x00, 0x22, 0x14, 0x08],  # > (r224)
     [0x08, 0x08, 0x3E, 0x08, 0x08],  # + (r225, the D+ card label)
     [0x7C, 0x04, 0x04, 0x78, 0x00],  # h (r226, the Ah/Wh units)
+    [0x7E, 0x48, 0x48, 0x78, 0x30],  # b (r238, the cable page's Gbps)
+    [0x02, 0x01, 0x51, 0x09, 0x06],  # ? (r238, the reserved-rating mark)
+    [0x00, 0x40, 0x20, 0x00, 0x00],  # , (r238, "YES, ACTIVE")
+    [0x40, 0x40, 0x40, 0x40, 0x40],  # _ (r238, "PD2 NO GET_STATUS")
 ]
 
 FILL_RE = re.compile(r"^F (\d+) (\d+) (\d+) (\d+) ([0-9a-fA-F]{4})$")
