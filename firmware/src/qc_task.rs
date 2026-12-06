@@ -814,7 +814,7 @@ fn update(
         State::Stepping {
             session,
             mut continuous,
-            target,
+            mut target,
             next_pulse,
             verify_at,
             mut verify,
@@ -866,7 +866,8 @@ fn update(
                     // per target and correct a lost pulse (bench r295: a
                     // step lost at entry and at some reversals).
                     let measured = u16::try_from(vbus_mv).unwrap_or(u16::MAX);
-                    match verify.judge(target, measured) {
+                    let verdict = verify.judge(target, measured);
+                    match verdict {
                         Verdict::Correct(step) => {
                             send_pulse(&continuous, continuous.pulse(step));
                             log_dec(
@@ -900,6 +901,18 @@ fn update(
                                 b"mV\r\n",
                             ],
                         ),
+                    }
+                    // r300: the output did not reach the target (a charger
+                    // at its class maximum or floor, or pulses lost past
+                    // the correction bound): re-count from the measured
+                    // output and hold there, so the next target steps from
+                    // where the charger really is (r298 bench: 20 V counted
+                    // at 12.04 V, then 9 V -> 3.58 V).
+                    if matches!(verdict, Verdict::Limit | Verdict::Exhausted) {
+                        let set = continuous.resync(measured, verify.bias_mv());
+                        target = set;
+                        SET_MV.store(set, Ordering::Relaxed);
+                        log_dec(b"[qc3] resync set=", &[u32::from(set)], &[b"mV\r\n"]);
                     }
                 }
             }

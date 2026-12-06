@@ -152,3 +152,60 @@ fn first_target_has_no_offset() {
     assert_eq!(Verify::new().bias_mv(), 0);
     assert_eq!(Verify::default(), Verify::new());
 }
+
+mod resync {
+    use qc_protocol::qc2::{Handshake, Progress, Voltage};
+    use qc_protocol::qc3::{Continuous, MIN_MV};
+
+    /// A continuous session counted to `set_mv` (the handshake is driven
+    /// through its synthetic Quick Charge D- trace).
+    fn counted_to(set_mv: u16) -> Continuous {
+        let mut handshake = Handshake::start(0);
+        let mut now = 0;
+        let session = loop {
+            // A Quick Charge charger: D- shorted to D+ (0.6 V), released
+            // and pulled low inside the 1 to 1.5 s entry filter.
+            match handshake.poll(now, if now < 1_250 { 600 } else { 0 }) {
+                Progress::Waiting(next) => {
+                    handshake = next;
+                    now += 100;
+                }
+                Progress::Ready(session) => break session,
+                other => panic!("no session: {other:?}"),
+            }
+        };
+        let (mut continuous, _) = Continuous::request(&session, Voltage::V5);
+        while continuous.step_toward(set_mv).is_some() {}
+        continuous
+    }
+
+    #[test]
+    fn count_follows_a_charger_stuck_at_its_maximum() {
+        // r298 bench: 20 V counted, a 12 V class charger at 12.043 V.
+        let mut continuous = counted_to(20_000);
+        assert_eq!(continuous.set_mv(), 20_000);
+        assert_eq!(continuous.resync(12_043, -37), 12_000);
+        // The next 9 V target is 15 steps down from there, not 55.
+        let mut downs = 0;
+        while continuous.step_toward(9_000).is_some() {
+            downs += 1;
+        }
+        assert_eq!(downs, 15);
+    }
+
+    #[test]
+    fn count_rounds_to_the_nearest_step() {
+        let mut continuous = counted_to(9_000);
+        assert_eq!(continuous.resync(4_595, -37), 4_600);
+        assert_eq!(continuous.resync(19_878, -100), 20_000);
+        assert_eq!(continuous.resync(9_099, 0), 9_000);
+        assert_eq!(continuous.resync(9_101, 0), 9_200);
+    }
+
+    #[test]
+    fn count_never_goes_below_the_minimum() {
+        let mut continuous = counted_to(9_000);
+        assert_eq!(continuous.resync(0, 100), MIN_MV);
+        assert_eq!(continuous.resync(3_000, 0), MIN_MV);
+    }
+}

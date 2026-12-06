@@ -80,6 +80,21 @@ impl Continuous {
         Some(self.pulse(step))
     }
 
+    /// Re-count the output from a settled reading: `measured_mv` less the
+    /// charger's offset `bias_mv`, rounded to the nearest step and no lower
+    /// than [`MIN_MV`]. Returns the new [`Self::set_mv`]. Without it the
+    /// count runs ahead of a charger that stops at its class maximum: on the
+    /// bench (fnb58 r298, a 12 V class charger) a 20 V target left the count
+    /// at 20 V with the output at 12.04 V, and the next 9 V target sent 55
+    /// down pulses, taking the output to its 3.58 V floor.
+    pub fn resync(&mut self, measured_mv: u16, bias_mv: i16) -> u16 {
+        let nominal = (i32::from(measured_mv) - i32::from(bias_mv)).max(0);
+        let step = i32::from(STEP_MV);
+        let rounded = (nominal + step / 2) / step * step;
+        self.set_mv = (rounded.clamp(i32::from(MIN_MV), i32::from(u16::MAX))) as u16;
+        self.set_mv
+    }
+
     /// `(D+, D−)` levels to hold between pulses.
     pub fn hold(&self) -> (Level, Level) {
         HOLD
