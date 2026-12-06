@@ -831,7 +831,8 @@ fn update(
                             target: t,
                             next_pulse,
                             verify_at,
-                            verify: Verify::new(),
+                            // r298: keep the charger offset learned so far.
+                            verify: verify.next_target(),
                         };
                     }
                     Request::Continuous(_) => {}
@@ -885,8 +886,19 @@ fn update(
                                 Verdict::Limit => b"[qc3] verify limit vbus=",
                                 _ => b"[qc3] verify exhausted vbus=",
                             },
-                            &[vbus_mv, u32::from(target), u32::from(verify.corrections())],
-                            &[b"mV target=", b"mV n=", b"\r\n"],
+                            // r298: with the learned charger offset.
+                            &[
+                                vbus_mv,
+                                u32::from(target),
+                                u32::from(verify.corrections()),
+                                u32::from(verify.bias_mv().unsigned_abs()),
+                            ],
+                            &[
+                                b"mV target=",
+                                b"mV n=",
+                                if verify.bias_mv() < 0 { &b" bias=-"[..] } else { &b" bias="[..] },
+                                b"mV\r\n",
+                            ],
                         ),
                     }
                 }

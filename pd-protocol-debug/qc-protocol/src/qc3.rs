@@ -104,10 +104,16 @@ pub const ENTRY_SETTLE_MS: u64 = 200;
 /// Wait after a pulse before the output is compared with the target, in ms.
 pub const VERIFY_SETTLE_MS: u64 = 300;
 /// Output error from which a pulse counts as lost, in mV (three quarters of
-/// a step). No base offset is applied: a charger's 5 V level may sit above
-/// nominal (5.12 V on the bench) while its stepped levels land on target
-/// (9.005 V, 12.00 V), so an offset taken at 5 V would misjudge them.
+/// a step), measured from the target plus the charger's learned offset
+/// ([`Verify::bias_mv`]).
 pub const CORRECT_THRESHOLD_MV: u16 = STEP_MV * 3 / 4;
+/// Largest learned charger offset, in mV (half a step): an offset is learned
+/// from an on-target reading, which may itself be up to the threshold off,
+/// so a cap keeps a lost step from ever being learned as offset. Bench
+/// offsets (2026-12-06): one charger -45..-55 mV at 5-12 V and -122 mV at
+/// 20 V; another 0..+5 mV at 9-12 V. A session starts at 0: the fixed 5 V
+/// level it enters from (5.12 V on the bench) is not a stepped level.
+pub const MAX_BIAS_MV: i16 = (STEP_MV / 2) as i16;
 /// Most corrective pulses for one target.
 pub const MAX_CORRECTIONS: u8 = 5;
 /// Least time between the two output readings that must agree before one
@@ -146,6 +152,7 @@ pub struct Verify {
     last: Option<(Step, u16)>,
     done: bool,
     sample: Option<(u64, u16)>,
+    bias_mv: i16,
 }
 
 impl Verify {
@@ -156,7 +163,23 @@ impl Verify {
             last: None,
             done: false,
             sample: None,
+            bias_mv: 0,
         }
+    }
+
+    /// The check of the next target, keeping the charger offset this one
+    /// learned (or carried, when it ended without an on-target reading).
+    pub fn next_target(&self) -> Self {
+        Self {
+            bias_mv: self.bias_mv,
+            ..Self::new()
+        }
+    }
+
+    /// The charger's offset from the nominal stepped level, in mV: learned
+    /// from the last on-target reading, capped at [`MAX_BIAS_MV`].
+    pub fn bias_mv(&self) -> i16 {
+        self.bias_mv
     }
 
     /// Feed one output reading at `now_ms`; true when it agrees within
@@ -184,10 +207,13 @@ impl Verify {
     }
 
     /// Judge `measured_mv`, read at least [`VERIFY_SETTLE_MS`] after the last
-    /// pulse, against `target_mv` (raised to [`MIN_MV`] as the steps are).
-    /// A [`Verdict::Correct`] counts as sent.
+    /// pulse, against `target_mv` (raised to [`MIN_MV`] as the steps are)
+    /// plus the learned offset. A [`Verdict::Correct`] counts as sent; an
+    /// [`Verdict::OnTarget`] learns the offset for the next target.
     pub fn judge(&mut self, target_mv: u16, measured_mv: u16) -> Verdict {
         let target_mv = target_mv.max(MIN_MV);
+        let error = i32::from(measured_mv) - i32::from(target_mv);
+        let off = error - i32::from(self.bias_mv);
         let stuck = self.last.is_some_and(|(step, before)| {
             let moved = match step {
                 Step::Up => measured_mv.saturating_sub(before),
@@ -195,14 +221,16 @@ impl Verify {
             };
             moved < STEP_MV / 2
         });
-        let verdict = if measured_mv.abs_diff(target_mv) < CORRECT_THRESHOLD_MV {
+        let verdict = if off.unsigned_abs() < u32::from(CORRECT_THRESHOLD_MV) {
+            let cap = i32::from(MAX_BIAS_MV);
+            self.bias_mv = error.clamp(-cap, cap) as i16;
             Verdict::OnTarget
         } else if stuck {
             Verdict::Limit
         } else if self.corrections >= MAX_CORRECTIONS {
             Verdict::Exhausted
         } else {
-            let step = if measured_mv < target_mv {
+            let step = if off < 0 {
                 Step::Up
             } else {
                 Step::Down

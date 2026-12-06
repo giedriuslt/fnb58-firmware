@@ -122,3 +122,33 @@ fn a_correction_restarts_settling() {
     assert!(!verify.settled(2 * SAMPLE_GAP_MS, 12_000));
     assert!(verify.settled(3 * SAMPLE_GAP_MS, 12_001));
 }
+
+#[test]
+fn learned_offset_catches_a_step_the_threshold_alone_misses() {
+    // r297 bench, second charger: 20 V settles at 19.878 V (-122 mV), then a
+    // ramp to 9 V lands at 9.136 V where 8.952 V is its level (one down
+    // pulse lost, +136 mV from nominal: under the threshold alone).
+    let mut at_20v = Verify::new();
+    assert_eq!(at_20v.judge(20_000, 19_878), Verdict::OnTarget);
+    assert_eq!(at_20v.bias_mv(), -100); // capped at half a step
+    let mut at_9v = at_20v.next_target();
+    assert_eq!(at_9v.judge(9_000, 9_136), Verdict::Correct(Step::Down));
+    assert_eq!(at_9v.judge(9_000, 8_952), Verdict::OnTarget);
+    assert_eq!(at_9v.bias_mv(), -48);
+}
+
+#[test]
+fn offset_is_carried_when_a_target_ends_off_target() {
+    let mut first = Verify::new();
+    assert_eq!(first.judge(12_000, 11_945), Verdict::OnTarget);
+    let mut second = first.next_target();
+    assert_eq!(second.judge(20_000, 12_000), Verdict::Correct(Step::Up));
+    assert_eq!(second.judge(20_000, 12_001), Verdict::Limit);
+    assert_eq!(second.next_target().bias_mv(), -55);
+}
+
+#[test]
+fn first_target_has_no_offset() {
+    assert_eq!(Verify::new().bias_mv(), 0);
+    assert_eq!(Verify::default(), Verify::new());
+}
