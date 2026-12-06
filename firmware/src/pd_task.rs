@@ -2227,6 +2227,17 @@ async fn session() {
                 if !due {
                     return;
                 }
+                // r301: before the engine has turned the fresh offer into
+                // its options (the first poll after Source_Capabilities) no
+                // target can be previewed: retry on the next poll. The
+                // fixed search already returned silently here, but a PPS
+                // or AVS target (found in pd_task's own copy of the
+                // listened offer) reached preview() with no options, was
+                // refused and fell back to 5 V ("boot target refused"), so
+                // PPS could never be the first contract (bench r299, 2/2).
+                if pre_contract && selection.option_count() == 0 {
+                    return;
+                }
                 // r235: a PPS request — the object whose advertised range
                 // holds the desired voltage (the position stored at the
                 // caps site); preview() then validates mv/ma against the
@@ -2264,10 +2275,15 @@ async fn session() {
                     for k in 0..PPS_N.load(Ordering::Relaxed).min(PPS_OBJ.len()) {
                         let min = PPS_MIN_MV[k].load(Ordering::Relaxed);
                         let max = PPS_MAX_MV[k].load(Ordering::Relaxed);
-                        if desired >= min && desired <= max {
+                        // r301: of the ranges holding the voltage (they may
+                        // overlap: 3.3-11 V 3 A and 3.3-16 V 2 A on the
+                        // bench), the one with the most current - not the
+                        // first listed - so the request is never limited
+                        // by the source's object order.
+                        let max_ma = PPS_MAX_MA[k].load(Ordering::Relaxed);
+                        if desired >= min && desired <= max && (range.is_none() || max_ma > range_ma) {
                             range = Some(PPS_OBJ[k].load(Ordering::Relaxed));
-                            range_ma = PPS_MAX_MA[k].load(Ordering::Relaxed);
-                            break;
+                            range_ma = max_ma;
                         }
                     }
                     let Some(object) = range else {

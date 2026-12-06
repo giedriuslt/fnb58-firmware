@@ -1362,11 +1362,30 @@ impl Ui {
             max_mv = max_mv.max(crate::pd_task::PPS_MAX_MV[k].load(Ordering::Relaxed) as i32);
             max_ma = max_ma.max(crate::pd_task::PPS_MAX_MA[k].load(Ordering::Relaxed) as i32);
         }
+        // r301: the current cap is the largest max current of the ranges
+        // that hold the chosen voltage, not of all ranges: with 3.3-11 V
+        // 3 A and 3.3-16 V 2 A (bench) a 12 V request at 3 A was built
+        // here and refused by the engine ("arm refused").
+        let cap_at = |mv: i32| -> i32 {
+            let mut cap = 0i32;
+            for k in 0..n {
+                let lo = crate::pd_task::PPS_MIN_MV[k].load(Ordering::Relaxed) as i32;
+                let hi = crate::pd_task::PPS_MAX_MV[k].load(Ordering::Relaxed) as i32;
+                if (lo..=hi).contains(&mv) {
+                    cap = cap.max(crate::pd_task::PPS_MAX_MA[k].load(Ordering::Relaxed) as i32);
+                }
+            }
+            // A voltage in a gap between ranges keeps the union's cap.
+            if cap == 0 { max_ma } else { cap.max(1000) }
+        };
         if volts {
             let next = (self.pps_mv as i32 + i32::from(dir) * amount).clamp(min_mv, max_mv);
             self.pps_mv = next as u16;
+            // Crossing into a range with a lower max re-caps the current.
+            self.pps_ma = (self.pps_ma as i32).min(cap_at(next)) as u16;
         } else {
-            let next = (self.pps_ma as i32 + i32::from(dir) * amount).clamp(1000, max_ma);
+            let next = (self.pps_ma as i32 + i32::from(dir) * amount)
+                .clamp(1000, cap_at(self.pps_mv as i32));
             self.pps_ma = next as u16;
         }
     }
