@@ -87,7 +87,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r293";
+const BUILD: &[u8] = b"r294";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -229,6 +229,10 @@ async fn main(spawner: Spawner) {
         let mut ui = Ui::new();
         ui.enter(&mut lcd, Screen::Power).await;
         buzzer.buzz(700, 60);
+        // r294: buttons in PC-link mode — OK resets the session peaks
+        // (the console overview's OK). BACK, held through boot to pick
+        // this mode, stays muted until its first release (r265).
+        let mut btns = buttons::Buttons::new();
 
         // TPA626 streaming config: no averaging, 588 us conversions —
         // every 10 ms sample is fresh (the console's power screen uses
@@ -271,9 +275,15 @@ async fn main(spawner: Spawner) {
         let mut cmd = [0u8; 64];
         let mut ticker = embassy_time::Ticker::every(Duration::from_millis(10));
         // First paint: the mode is on screen before the host connects.
-        lcd.draw_text(8, 224, b"r239 PC LINK\0", 1, 0x7BEF, 0x0000).await;
+        // r294: in the hint bar's slot (Ui::draw_status), which the
+        // overview's console hint would otherwise occupy.
+        ui.draw_status(&mut lcd, b"PC LINK").await;
         loop {
             ticker.next().await;
+            if let Some((buttons::OK, true)) = btns.poll() {
+                qc_task::reset_peaks();
+                buzzer.buzz(1000, 20);
+            }
             // One meter sample into the next report slot, through the
             // applied calibration at the register's native resolution
             // (r221; the display conversions truncate 1.25 mV steps to
@@ -354,35 +364,43 @@ async fn main(spawner: Spawner) {
             // and every overdraw erases ghosts, like ui.rs Line12::pad.
             lcd_tick += 1;
             if lcd_tick % 25 == 0 {
-                // Live LCD values from the calibrated sample: mV, µA and
-                // mW = mV x µA / 1e6 (the old `mv * ua / 1000` was the
-                // µA-units mistake AND overflowed i32 past ~2 W —
-                // display-only bug, fixed by this rewrite).
+                // Live LCD values from the calibrated sample. r294: the
+                // overview (r224+) takes mV, mA and mW — the console's
+                // cal.millivolts / cal.milliamps units — so the sample's
+                // µA scale down here (passing µA showed the current and
+                // its MAX 1000x and overflowed the 7-cell field).
                 let mv = (uv / 1000) as u32;
-                let ua = ia as i32;
-                let mw = ((mv as i64 * ua as i64) / 1_000_000) as i32;
-                qc_task::observe_peak(mv, ua, mw);
-                ui.draw_power(&mut lcd, mv, ua, mw).await;
-                let mut line = [b' '; 32];
+                let ma = (ia / 1000) as i32;
+                let mw = ((mv as i64 * ma as i64) / 1000) as i32;
+                qc_task::observe_peak(mv, ma, mw);
+                // r294: the overview's D+/D- card reads the QC task's
+                // published taps; that task never runs here, so publish
+                // this loop's own reads.
+                qc_task::DP_MV.store(dp_mv, core::sync::atomic::Ordering::Relaxed);
+                qc_task::DM_MV.store(dm_mv, core::sync::atomic::Ordering::Relaxed);
+                ui.draw_power(&mut lcd, mv, ma, mw).await;
+                // r294: the PC-LINK status line REPLACES the hint bar
+                // (y 225..238, scale 2, 26 cells). The old line drew at
+                // y 224 scale 1 straight over the r278 hint bar, in
+                // lowercase the font has no glyphs for ("r239 ... i1=
+                // p=") — the garbage at the foot of the screen. Glyphs
+                // used here: A-Z 0-9 . : space. temp_deci is clamped
+                // to 0..6553 (never negative). Worst case
+                // "PC 655.3C I:999 999 P:999" = 25 cells.
+                let mut line = [b' '; 26];
                 let mut w = 0;
-                w = push_bytes(&mut line, w, b"r239 ");
-                let t = temp_deci as i32;
-                if t < 0 {
-                    w = push_byte(&mut line, w, b'-');
-                }
-                let ta = if t < 0 { -t } else { t };
-                w = push_dec(&mut line, w, (ta / 10) as u32);
+                w = push_bytes(&mut line, w, b"PC ");
+                let t = u32::from(temp_deci);
+                w = push_dec(&mut line, w, t / 10);
                 w = push_byte(&mut line, w, b'.');
-                w = push_byte(&mut line, w, b'0' + (ta % 10) as u8);
-                w = push_byte(&mut line, w, b'C');
-                w = push_bytes(&mut line, w, b" i1=");
+                w = push_byte(&mut line, w, b'0' + (t % 10) as u8);
+                w = push_bytes(&mut line, w, b"C I:");
                 w = push_dec(&mut line, w, n_init1 % 1000);
-                w = push_bytes(&mut line, w, b" i2=");
+                w = push_byte(&mut line, w, b' ');
                 w = push_dec(&mut line, w, n_init2 % 1000);
-                w = push_bytes(&mut line, w, b" p=");
+                w = push_bytes(&mut line, w, b" P:");
                 w = push_dec(&mut line, w, n_poll % 1000);
-                line[31] = 0;
-                lcd.draw_text(8, 224, &line, 1, 0x7BEF, 0x0000).await;
+                ui.draw_status(&mut lcd, &line[..w]).await;
             }
         }
     }

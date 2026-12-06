@@ -1671,6 +1671,13 @@ impl Ui {
         field(lcd, 8, HINT_Y, hint, 26, false, 2, GRAY).await;
     }
 
+    /// r294: a fixed text in the hint bar's slot (same field: x 8,
+    /// HINT_Y, 26 cells, scale 2, gray) — the PC-link mode's status
+    /// line. Only glyphs the 5x7 font has (no 'r', 'e', 'n', 't' ...).
+    pub async fn draw_status(&self, lcd: &mut Lcd, s: &[u8]) {
+        field(lcd, 8, HINT_Y, s, 26, false, 2, GRAY).await;
+    }
+
     /// r289: the PD-ACTIVE child window — a bordered box centred over the
     /// page body (y 62..172, clear of the header and the hint bar at
     /// HINT_Y): a legacy D+/D- trigger cannot run while a PD contract
