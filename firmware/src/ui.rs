@@ -3417,7 +3417,7 @@ impl Ui {
     }
 
     /// r229: the PD PROFILES screen — kws-x1's draw_fixed: one row per
-    /// advertised fixed PDO ("5V  3.000A  15W", the voltage in the
+    /// advertised fixed PDO ("5.00V  3.000A  15W", the voltage in the
     /// overview's level colour), the contract in force badged ACTIVE,
     /// the previewed row framed while editing. Before any caps the page
     /// only shows the notice. Redraws on the state identity.
@@ -3480,7 +3480,10 @@ impl Ui {
             // The voltage in the overview's level colour (kws-x1's
             // level_color), the amps and watts in gray.
             let mut l = Line12::new();
-            l.num_u32(u32::from(mv), 0);
+            // r303: volts with the decimal point ("9.00V"; it printed the
+            // raw mV as "9000V"). Two decimals keep a 50 mV-step PDO such
+            // as 14.5 V exact and "20.00V" clear of the amps column.
+            l.num_u32(u32::from(mv) / 10, 2);
             l.push(b"V");
             l.pad();
             lcd.draw_text(12, y, l.bytes(), 2, level_color(mv), BLACK).await;
