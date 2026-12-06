@@ -4,6 +4,7 @@
 //! signals the PD task. Rendering goes through the Rust LCD driver —
 //! every string here must only contain glyphs from lcd.rs FONT_CHARS.
 
+use crate::console::{push_byte, push_bytes};
 use crate::buttons;
 use crate::lcd::Lcd;
 use crate::pd_task::View;
@@ -325,21 +326,16 @@ fn scale_label(buf: &mut [u8; 24], milli: u32) -> usize {
 fn framed(buf: &mut [u8; 24], content: &[u8], focused: bool) -> usize {
     let mut n = 0;
     if focused {
-        for &b in b"< " {
-            buf[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut buf[..], n, b"< ");
     }
     for &b in content {
         if n < 23 {
-            buf[n] = b;
-            n += 1;
+            n = push_byte(&mut buf[..], n, b);
         }
     }
     if focused && n < 22 {
-        buf[n] = b' ';
-        buf[n + 1] = b'>';
-        n += 2;
+        n = push_byte(&mut buf[..], n, b' ');
+        n = push_byte(&mut buf[..], n, b'>');
     }
     buf[n] = 0;
     n
@@ -703,13 +699,11 @@ async fn value_text(
 fn fixed(buf: &mut [u8], mut n: usize, v: u32, dec: usize) -> usize {
     let scale = [1u32, 10, 100, 1000][dec];
     n = crate::console::push_dec(buf, n, v / scale);
-    buf[n] = b'.';
-    n += 1;
+    n = push_byte(buf, n, b'.');
     let mut div = scale / 10;
     let frac = v % scale;
     while div > 0 {
-        buf[n] = b'0' + ((frac / div) % 10) as u8;
-        n += 1;
+        n = push_byte(buf, n, b'0' + ((frac / div) % 10) as u8);
         div /= 10;
     }
     n
@@ -762,10 +756,7 @@ fn protocol_badge() -> ([u8; 24], u16) {
         };
         let mut b = [0u8; 24];
         let mut n = 0;
-        for &c in name {
-            b[n] = c;
-            n += 1;
-        }
+        n = push_bytes(&mut b, n, name);
         n = fixed(&mut b, n, u32::from(mv), 3);
         b[n] = b'V';
         b[n + 1] = 0;
@@ -783,34 +774,18 @@ fn protocol_badge() -> ([u8; 24], u16) {
     match phase {
         11 => {
             // Contracted: "PD <rev>.0 <mv>V <ma>A".
-            for &c in b"PD " {
-                b[n] = c;
-                n += 1;
-            }
+            n = push_bytes(&mut b, n, b"PD ");
             let rev = view.peer_rev.load(Ordering::Relaxed);
             if (1..=3).contains(&rev) {
-                b[n] = b'0' + rev;
-                n += 1;
-                for &c in b".0 " {
-                    b[n] = c;
-                    n += 1;
-                }
+                n = push_byte(&mut b, n, b'0' + rev);
+                n = push_bytes(&mut b, n, b".0 ");
             } else {
-                for &c in b"   " {
-                    b[n] = c;
-                    n += 1;
-                }
+                n = push_bytes(&mut b, n, b"   ");
             }
             n = fixed(&mut b, n, u32::from(view.selected_mv.load(Ordering::Relaxed)), 3);
-            for &c in b"V " {
-                b[n] = c;
-                n += 1;
-            }
+            n = push_bytes(&mut b, n, b"V ");
             n = fixed(&mut b, n, u32::from(view.selected_ma.load(Ordering::Relaxed)), 3);
-            for &c in b"A" {
-                b[n] = c;
-                n += 1;
-            }
+            n = push_bytes(&mut b, n, b"A");
             b[n] = 0;
             (b, GREEN)
         }
@@ -1491,8 +1466,7 @@ impl Ui {
             let mut b = [0u8; 16];
             let mut n = 0;
             for &c in b"FW ".iter().chain(crate::BUILD.iter()).take(15) {
-                b[n] = c.to_ascii_uppercase();
-                n += 1;
+                n = push_byte(&mut b, n, c.to_ascii_uppercase());
             }
             text(lcd, 316 - n as u16 * 12, 6, &b[..n], 2, GRAY).await;
         }
@@ -1829,15 +1803,11 @@ impl Ui {
         // read "QC ACTIVE OUTPUT FOLLO".
         let mut line = [0u8; 32];
         let mut n = 0;
-        for &b in b"QC " {
-            line[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut line, n, b"QC ");
         line[n..n + name.len()].copy_from_slice(name);
         n += name.len();
         if !detail.is_empty() {
-            line[n] = b' ';
-            n += 1;
+            n = push_byte(&mut line, n, b' ');
             line[n..n + detail.len()].copy_from_slice(detail);
             n += detail.len();
         }
@@ -1912,18 +1882,11 @@ impl Ui {
             let mut n = 0;
             // "3.6-12V BY 0.2V" from the crate's milli-volt constants.
             n = fixed(&mut steps, n, u32::from(crate::qc_task::M3_MIN_MV), 3);
-            steps[n] = b'-';
-            n += 1;
+            n = push_byte(&mut steps, n, b'-');
             n = fixed(&mut steps, n, u32::from(crate::qc_task::M3_MAX_MV), 3);
-            for &b in b"V BY " {
-                steps[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut steps, n, b"V BY ");
             n = fixed(&mut steps, n, u32::from(qc_protocol::qc3::STEP_MV), 3);
-            for &b in b"V" {
-                steps[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut steps, n, b"V");
             steps[n] = 0;
             text(lcd, 12, 42, &steps, 2, WHITE).await;
 
@@ -2099,8 +2062,7 @@ impl Ui {
         let mut n = 0;
         for part in [prefix, name, detail] {
             if n > 0 && !part.is_empty() {
-                line[n] = b' ';
-                n += 1;
+                n = push_byte(&mut line, n, b' ');
             }
             line[n..n + part.len()].copy_from_slice(part);
             n += part.len();
@@ -2110,11 +2072,9 @@ impl Ui {
         // (22 bytes, inside the 26-character row) — readable away from
         // the console.
         if state == 4 && matches!(failure, 3 | 4 | 7) {
-            line[n] = b' ';
-            n += 1;
+            n = push_byte(&mut line, n, b' ');
             n = crate::push_dec(&mut line, n, u32::from(peak));
-            line[n..n + 2].copy_from_slice(b"mV");
-            n += 2;
+            n = push_bytes(&mut line, n, b"mV");
         }
         line[n] = 0;
         lcd.draw_text(
@@ -2170,24 +2130,20 @@ impl Ui {
                 continue;
             }
             if n > 0 && n < 26 {
-                line[n] = b' ';
-                n += 1;
+                n = push_byte(&mut line, n, b' ');
             }
             let m = part.len().min(26 - n);
             line[n..n + m].copy_from_slice(&part[..m]);
             n += m;
         }
         if state == 4 && matches!(failure, 3 | 4) && n + 8 <= 26 {
-            line[n] = b' ';
-            n += 1;
+            n = push_byte(&mut line, n, b' ');
             n = crate::push_dec(&mut line, n, u32::from(peak));
-            line[n..n + 2].copy_from_slice(b"mV");
-            n += 2;
+            n = push_bytes(&mut line, n, b"mV");
         }
         // Pad to the full row so a shorter status erases a longer one.
         while n < 26 {
-            line[n] = b' ';
-            n += 1;
+            n = push_byte(&mut line, n, b' ');
         }
         line[n] = 0;
         lcd.draw_text(
@@ -2276,27 +2232,19 @@ impl Ui {
         let mut line = [0u8; 40];
         let mut n = 0;
         if listed.is_empty() {
-            for &c in b"LISTED: REQUEST TO READ" {
-                line[n] = c;
-                n += 1;
-            }
+            n = push_bytes(&mut line, n, b"LISTED: REQUEST TO READ");
         } else {
-            for &c in b"LISTED" {
-                line[n] = c;
-                n += 1;
-            }
+            n = push_bytes(&mut line, n, b"LISTED");
             for &mv in listed {
                 line[n] = b' ';
                 n = fixed(&mut line, n + 1, u32::from(mv / 100), 1);
             }
-            line[n] = b'V';
-            n += 1;
+            n = push_byte(&mut line, n, b'V');
             let mw = q::FCP_POWER_MW.load(Ordering::Relaxed);
             if mw > 0 {
                 line[n] = b' ';
                 n = crate::push_dec(&mut line, n + 1, mw / 1000);
-                line[n] = b'W';
-                n += 1;
+                n = push_byte(&mut line, n, b'W');
             }
         }
         let n = n.min(26);
@@ -2331,20 +2279,15 @@ impl Ui {
             n = fixed(&mut range, n, u32::from(lo / 10), 2);
             range[n] = b'-';
             n = fixed(&mut range, n + 1, u32::from(hi / 10), 2);
-            range[n] = b'V';
-            n += 1;
+            n = push_byte(&mut range, n, b'V');
             let ma = q::SCP_MAX_MA.load(Ordering::Relaxed);
             if ma > 0 {
                 range[n] = b' ';
                 n = fixed(&mut range, n + 1, u32::from(ma / 10), 2);
-                range[n] = b'A';
-                n += 1;
+                n = push_byte(&mut range, n, b'A');
             }
         } else {
-            for &c in b"REQUEST TO READ" {
-                range[n] = c;
-                n += 1;
-            }
+            n = push_bytes(&mut range, n, b"REQUEST TO READ");
         }
         text(lcd, 12, 47, &range[..n.min(23)], 2, WHITE).await;
 
@@ -2451,10 +2394,7 @@ impl Ui {
                 2
             }
         };
-        for &b in b" mV p-p" {
-            line[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut line, n, b" mV p-p");
         line[n] = 0;
         // r276: a fixed 12-cell field (8..224 at scale 3: "65535 mV p-p"
         // is the longest) so a shorter value ("--", fewer digits) erases
@@ -2464,27 +2404,19 @@ impl Ui {
         // RMS right-aligned on the same row (kws-x1's tenths format).
         let mut line = [0u8; 24];
         let mut n = 0;
-        for &b in b"RMS " {
-            line[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut line, n, b"RMS ");
         match rms {
             Some(tenths) => {
                 n = crate::push_dec(&mut line, n, u32::from(tenths / 10));
-                line[n] = b'.';
-                line[n + 1] = b'0' + (tenths % 10) as u8;
-                n += 2;
+                n = push_byte(&mut line, n, b'.');
+                n = push_byte(&mut line, n, b'0' + (tenths % 10) as u8);
             }
             None => {
-                line[n] = b'-';
-                line[n + 1] = b'-';
-                n += 2;
+                n = push_byte(&mut line, n, b'-');
+                n = push_byte(&mut line, n, b'-');
             }
         }
-        for &b in b"mV" {
-            line[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut line, n, b"mV");
         line[n] = 0;
         // r276: right-aligned in a fixed 12-cell field ending at x=313
         // ("RMS 6553.5mV" is the longest): the left padding erases a
@@ -2596,24 +2528,20 @@ impl Ui {
                 for (index, position) in reading.spectrum.peaks.iter().enumerate() {
                     let Some(position) = position else { break };
                     if index > 0 {
-                        line[n] = b' ';
-                        n += 1;
+                        n = push_byte(&mut line, n, b' ');
                     }
-                    line[n] = b'1' + index as u8;
-                    line[n + 1] = b':';
-                    n += 2;
+                    n = push_byte(&mut line, n, b'1' + index as u8);
+                    n = push_byte(&mut line, n, b':');
                     let hz = spectrum::frequency_hz(*position, rate);
                     if hz < 100_000 {
                         let tenths = (hz + 50) / 100;
                         n = crate::push_dec(&mut line, n, tenths / 10);
-                        line[n] = b'.';
-                        line[n + 1] = b'0' + (tenths % 10) as u8;
-                        n += 2;
+                        n = push_byte(&mut line, n, b'.');
+                        n = push_byte(&mut line, n, b'0' + (tenths % 10) as u8);
                     } else {
                         n = crate::push_dec(&mut line, n, (hz + 500) / 1000);
                     }
-                    line[n] = b'k';
-                    n += 1;
+                    n = push_byte(&mut line, n, b'k');
                 }
                 if n > 0 {
                     under = Some(Label {
@@ -2736,41 +2664,25 @@ impl Ui {
         ) {
             (Some(mv), _) => {
                 for &b in if auto { b"AUTO " } else { b"LOCK " } {
-                    scratch[n] = b;
-                    n += 1;
+                    n = push_byte(&mut scratch, n, b);
                 }
                 n = crate::push_dec(&mut scratch, n, u32::from(mv));
-                for &b in b"mV/div" {
-                    scratch[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut scratch, n, b"mV/div");
             }
             (None, true) if auto => {
-                for &b in b"AUTO" {
-                    scratch[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut scratch, n, b"AUTO");
             }
             (None, true) => {
-                for &b in b"LOCK " {
-                    scratch[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut scratch, n, b"LOCK ");
                 n = crate::push_dec(
                     &mut scratch,
                     n,
                     u32::from(self.ripple_scale.millivolts().unwrap_or(0)),
                 );
-                for &b in b"mV/div" {
-                    scratch[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut scratch, n, b"mV/div");
             }
             (None, false) => {
-                for &b in b"RAW AUTO" {
-                    scratch[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut scratch, n, b"RAW AUTO");
             }
         }
         let focused = self.ripple_focus == Some(RippleFocus::Scale);
@@ -2847,18 +2759,13 @@ impl Ui {
         let mut scratch = [0u8; 12];
         let mut n = 0;
         if timebase_ok {
-            scratch[n] = b'~';
-            n += 1;
+            n = push_byte(&mut scratch, n, b'~');
             n = crate::push_dec(&mut scratch, n, u32::from(timebase.us_per_div()));
         } else {
-            scratch[n] = b'-';
-            scratch[n + 1] = b'-';
-            n += 2;
+            n = push_byte(&mut scratch, n, b'-');
+            n = push_byte(&mut scratch, n, b'-');
         }
-        for &b in b"us/div" {
-            scratch[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut scratch, n, b"us/div");
         let focused = self.ripple_focus == Some(RippleFocus::Time);
         let tl = framed(&mut span, &scratch[..n], focused);
         // r276: right-aligned in a fixed 14-cell field (x 229..313;
@@ -3256,19 +3163,16 @@ impl Ui {
             let mut n = 0;
             for (k, half) in [now, mx].into_iter().enumerate() {
                 if k > 0 {
-                    l[n] = b'/';
-                    n += 1;
+                    n = push_byte(&mut l, n, b'/');
                 }
                 match half {
                     Some(v) => n = fixed(&mut l, n, v, 3),
                     None => {
-                        l[n..n + 6].copy_from_slice(b"--.---");
-                        n += 6;
+                        n = push_bytes(&mut l, n, b"--.---");
                     }
                 }
             }
-            l[n] = unit[0];
-            n += 1;
+            n = push_byte(&mut l, n, unit[0]);
             field(lcd, 10 + i as u16 * 102, 52, &l[..n], 16, false, 1, color).await;
         }
 
@@ -3294,10 +3198,7 @@ impl Ui {
         let label_y = top + 4;
         let mut label = [0u8; 24];
         let mut n = scale_label(&mut label, scale);
-        for &b in self.graph_trace.unit().as_bytes() {
-            label[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut label, n, self.graph_trace.unit().as_bytes());
         label[n] = 0;
         // r276: the labels are drawn as padded opaque fields (no
         // fill_window + text: the fill only covered the NEW label's box,
@@ -3482,8 +3383,7 @@ impl Ui {
                     let mut n = 11;
                     for &b in memory.label().as_bytes() {
                         if n < 23 {
-                            line[n] = b;
-                            n += 1;
+                            n = push_byte(&mut line, n, b);
                         }
                     }
                     line[n] = 0;
@@ -4040,13 +3940,9 @@ impl Ui {
             let mut name = [0u8; 24];
             let mut n = 0;
             for &c in if selected { &b"> "[..] } else { &b"  "[..] } {
-                name[n] = c;
-                n += 1;
+                n = push_byte(&mut name, n, c);
             }
-            for &c in protocol.label() {
-                name[n] = c;
-                n += 1;
-            }
+            n = push_bytes(&mut name, n, protocol.label());
             text(lcd, 10, y0 + 3, &name[..n], 2, name_color).await;
             let label = status.label();
             if !label.is_empty() {
@@ -4102,22 +3998,15 @@ impl Ui {
         for (k, range) in ranges.iter().enumerate() {
             let mut b = [0u8; 24];
             let mut m = fixed(&mut b, 0, u32::from(range.min_mv) / 100, 1);
-            b[m] = b'-';
-            m += 1;
+            m = push_byte(&mut b, m, b'-');
             m = fixed(&mut b, m, u32::from(range.max_mv) / 100, 1);
-            for &c in b"V " {
-                b[m] = c;
-                m += 1;
-            }
+            m = push_bytes(&mut b, m, b"V ");
             m = fixed(&mut b, m, u32::from(range.ma_15v) / 10, 2);
-            b[m] = b'A';
-            m += 1;
+            m = push_byte(&mut b, m, b'A');
             if range.ma_20v != 0 {
-                b[m] = b'/';
-                m += 1;
+                m = push_byte(&mut b, m, b'/');
                 m = fixed(&mut b, m, u32::from(range.ma_20v) / 10, 2);
-                b[m] = b'A';
-                m += 1;
+                m = push_byte(&mut b, m, b'A');
             }
             text(lcd, 305 - m as u16 * 6, 44 + k as u16 * 14, &b[..m], 1, CYAN).await;
         }
@@ -4133,13 +4022,9 @@ impl Ui {
         if let Some(range) = trigger_core::avs::range_for(self.avs_mv, ranges) {
             let mut b = [0u8; 24];
             let mut m = 0;
-            for &c in b"REQ " {
-                b[m] = c;
-                m += 1;
-            }
+            m = push_bytes(&mut b, m, b"REQ ");
             m = fixed(&mut b, m, u32::from(range.request_ma(self.avs_mv)), 3);
-            b[m] = b'A';
-            m += 1;
+            m = push_byte(&mut b, m, b'A');
             text(lcd, 12, top + 44, &b[..m], 1, GRAY).await;
         }
         text(lcd, 313 - 8 * 6, top + 44, b"UNTESTED", 1, ORANGE).await;
@@ -4149,18 +4034,11 @@ impl Ui {
         // (A 24-byte line: Line12's 12 cells cut the unit off.)
         let mut o = [0u8; 24];
         let mut m = 0;
-        for &c in b"OUTPUT " {
-            o[m] = c;
-            m += 1;
-        }
+        m = push_bytes(&mut o, m, b"OUTPUT ");
         m = fixed(&mut o, m, u32::from(sel_mv), 3);
-        for &c in b"V " {
-            o[m] = c;
-            m += 1;
-        }
+        m = push_bytes(&mut o, m, b"V ");
         m = fixed(&mut o, m, u32::from(sel_ma), 3);
-        o[m] = b'A';
-        m += 1;
+        m = push_byte(&mut o, m, b'A');
         text(lcd, 8, top + 78, &o[..m], 1, if applied { GREEN } else { GRAY }).await;
         let state: &[u8] = if applied {
             b"ACTIVE"
@@ -4232,8 +4110,7 @@ impl Ui {
             m = fixed(&mut l, m + 1, u32::from(max_mv), 3);
             l[m..m + 2].copy_from_slice(b"V ");
             m = fixed(&mut l, m + 2, u32::from(max_ma), 3);
-            l[m] = b'A';
-            m += 1;
+            m = push_byte(&mut l, m, b'A');
             text(lcd, 305 - m as u16 * 6, 44 + k as u16 * 14, &l[..m], 1, CYAN).await;
         }
         let _ = rows;
@@ -4305,8 +4182,7 @@ impl Ui {
         let mut m = fixed(&mut o, 7, u32::from(sel_mv), 3);
         o[m..m + 2].copy_from_slice(b"V ");
         m = fixed(&mut o, m + 2, u32::from(sel_ma), 3);
-        o[m] = b'A';
-        m += 1;
+        m = push_byte(&mut o, m, b'A');
         text(lcd, 8, 164 + n as u16 * 14, &o[..m], 1, if applied { GREEN } else { GRAY }).await;
         let state: &[u8] = if applied {
             b"ACTIVE"

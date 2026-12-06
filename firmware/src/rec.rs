@@ -30,6 +30,7 @@
 //! step function the main loop drives one sector per tick so the UI
 //! stays live.
 
+use crate::console::{push_bytes};
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use crate::flash::Flash;
@@ -203,28 +204,13 @@ pub fn recover(flash: &mut Flash) {
     STATE.store(state, Ordering::Relaxed);
     let mut d = [0u8; 56];
     let mut n = 0;
-    for &b in b"[rec] boot " {
-        d[n] = b;
-        n += 1;
-    }
-    for &b in label {
-        d[n] = b;
-        n += 1;
-    }
-    for &b in b" int=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[rec] boot ");
+    n = push_bytes(&mut d, n, label);
+    n = push_bytes(&mut d, n, b" int=");
     n = crate::push_dec(&mut d, n, u32::from(interval));
-    for &b in b"s n=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"s n=");
     n = crate::push_dec(&mut d, n, count);
-    for &b in b"\r\n" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"\r\n");
     crate::pd_log(&d[..n]);
 }
 
@@ -280,10 +266,7 @@ pub fn clear_begin(flash: &mut Flash) {
         STATE.store(NO_LOG, Ordering::Relaxed);
         let mut d = [0u8; 24];
         let mut n = 0;
-        for &b in b"[rec] clear empty\r\n" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b"[rec] clear empty\r\n");
         crate::pd_log(&d[..n]);
         return;
     }

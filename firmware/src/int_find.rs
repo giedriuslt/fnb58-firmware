@@ -18,6 +18,7 @@
 //! pull-ups from Buttons) keep their pulls — a LOW there without a
 //! press is also a discovery.
 
+use crate::console::{push_byte, push_bytes};
 use crate::buttons;
 use crate::Sender;
 use embassy_time::Timer;
@@ -100,22 +101,13 @@ impl Finder {
             self.low[i] = true;
             let mut line = [0u8; 40];
             let mut w = 0;
-            for &b in b"[int] P" {
-                line[w] = b;
-                w += 1;
-            }
-            line[w] = port;
-            w += 1;
+            w = push_bytes(&mut line, w, b"[int] P");
+            w = push_byte(&mut line, w, port);
             if num >= 10 {
-                line[w] = b'0' + num / 10;
-                w += 1;
+                w = push_byte(&mut line, w, b'0' + num / 10);
             }
-            line[w] = b'0' + num % 10;
-            w += 1;
-            for &b in b" LOW\r\n" {
-                line[w] = b;
-                w += 1;
-            }
+            w = push_byte(&mut line, w, b'0' + num % 10);
+            w = push_bytes(&mut line, w, b" LOW\r\n");
             sender.push(&line[..w]);
         }
     }

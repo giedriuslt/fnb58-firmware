@@ -21,6 +21,7 @@
 //! exclusion), PB10-15 (LCD SPI2), PC14/15 (crystal), PC0-12 (do not
 //! bond out on the LQFP48).
 
+use crate::console::{push_byte, push_bytes, push_crlf};
 use embassy_time::Timer;
 
 const GPIOA_BASE: usize = 0x4001_0800;
@@ -281,27 +282,21 @@ impl Tracer {
             let mut n = 0;
             for &(_, cbase, cnum) in &CANDIDATES {
                 if cbase == base {
-                    cands[n] = cnum;
-                    n += 1;
+                    n = push_byte(&mut cands, n, cnum);
                 }
             }
             let mut line = [0u8; 40];
             for chunk in cands[..n].chunks(4) {
                 let mut w = 0;
-                for &b in b"[btn] idle P" {
-                    line[w] = b;
-                    w += 1;
-                }
-                line[w] = port;
-                line[w + 1] = b' ';
-                w += 2;
+                w = push_bytes(&mut line, w, b"[btn] idle P");
+                w = push_byte(&mut line, w, port);
+                w = push_byte(&mut line, w, b' ');
                 for &num in chunk {
-                    line[w] = b'0' + num / 10;
-                    line[w + 1] = b'0' + num % 10;
-                    line[w + 2] = b'=';
-                    line[w + 3] = if levels & (1 << num) != 0 { b'H' } else { b'L' };
-                    line[w + 4] = b' ';
-                    w += 5;
+                    w = push_byte(&mut line, w, b'0' + num / 10);
+                    w = push_byte(&mut line, w, b'0' + num % 10);
+                    w = push_byte(&mut line, w, b'=');
+                    w = push_byte(&mut line, w, if levels & (1 << num) != 0 { b'H' } else { b'L' });
+                    w = push_byte(&mut line, w, b' ');
                 }
                 line[w] = b'\r';
                 line[w + 1] = b'\n';
@@ -354,10 +349,7 @@ impl Tracer {
         self.beats = self.beats.wrapping_add(1);
         let mut line = [0u8; 40];
         let mut w = 0;
-        for &b in b"[btn] alive " {
-            line[w] = b;
-            w += 1;
-        }
+        w = push_bytes(&mut line, w, b"[btn] alive ");
         // Decimal beat counter.
         let mut digits = [0u8; 10];
         let mut n = 0;
@@ -373,12 +365,10 @@ impl Tracer {
         }
         while n > 0 {
             n -= 1;
-            line[w] = digits[n];
-            w += 1;
+            w = push_byte(&mut line, w, digits[n]);
         }
-        line[w] = b'\r';
-        line[w + 1] = b'\n';
-        self.push(&line[..w + 2]);
+        w = push_crlf(&mut line, w);
+        self.push(&line[..w]);
     }
 
     /// Phase A: floating inputs, debounced prev->new change reports.
@@ -413,27 +403,19 @@ impl Tracer {
                     let now = if now_down { b'L' } else { b'H' };
                     let mut line = [0u8; 40];
                     let mut w = 0;
-                    for &b in b"[btn] P" {
-                        line[w] = b;
-                        w += 1;
-                    }
-                    line[w] = port;
-                    w += 1;
+                    w = push_bytes(&mut line, w, b"[btn] P");
+                    w = push_byte(&mut line, w, port);
                     if cnum >= 10 {
-                        line[w] = b'0' + cnum / 10;
-                        w += 1;
+                        w = push_byte(&mut line, w, b'0' + cnum / 10);
                     }
-                    line[w] = b'0' + cnum % 10;
-                    w += 1;
-                    line[w] = b' ';
-                    line[w + 1] = prev;
-                    line[w + 2] = b'-';
-                    line[w + 3] = b'>';
-                    line[w + 4] = now;
-                    w += 5;
-                    line[w] = b'\r';
-                    line[w + 1] = b'\n';
-                    self.push(&line[..w + 2]);
+                    w = push_byte(&mut line, w, b'0' + cnum % 10);
+                    w = push_byte(&mut line, w, b' ');
+                    w = push_byte(&mut line, w, prev);
+                    w = push_byte(&mut line, w, b'-');
+                    w = push_byte(&mut line, w, b'>');
+                    w = push_byte(&mut line, w, now);
+                    w = push_crlf(&mut line, w);
+                    self.push(&line[..w]);
                 }
             }
         }
@@ -463,22 +445,13 @@ impl Tracer {
             if l {
                 let mut line = [0u8; 40];
                 let mut w = 0;
-                for &b in b"[btn] HIT P" {
-                    line[w] = b;
-                    w += 1;
-                }
-                line[w] = port;
-                w += 1;
+                w = push_bytes(&mut line, w, b"[btn] HIT P");
+                w = push_byte(&mut line, w, port);
                 if num >= 10 {
-                    line[w] = b'0' + num / 10;
-                    w += 1;
+                    w = push_byte(&mut line, w, b'0' + num / 10);
                 }
-                line[w] = b'0' + num % 10;
-                w += 1;
-                for &b in b" (L w/pull)\r\n" {
-                    line[w] = b;
-                    w += 1;
-                }
+                w = push_byte(&mut line, w, b'0' + num % 10);
+                w = push_bytes(&mut line, w, b" (L w/pull)\r\n");
                 self.push(&line[..w]);
             }
             if extra {
@@ -496,7 +469,11 @@ impl Tracer {
         }
         let slot = (self.qhead + self.qlen) % QUEUE_SLOTS;
         self.queue[slot] = [0; 64];
-        self.queue[slot][..line.len()].copy_from_slice(line);
+        // r292: truncate an oversize line (CRLF kept) instead of panicking.
+        let n = push_bytes(&mut self.queue[slot], 0, line);
+        if line.len() > n {
+            push_crlf(&mut self.queue[slot], n);
+        }
         self.qlen += 1;
     }
 

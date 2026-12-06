@@ -41,6 +41,7 @@
 //! record set when a new sector is claimed (kws-x1's "a newly claimed
 //! sector starts with all of them").
 
+use crate::console::{push_byte, push_bytes};
 use settings_core::calibration::{Calibration, FIELDS, Found};
 use settings_core::energy_store::{self, Storage};
 use settings_core::{CLAIM, FIRST, FILLER, RECORD, BLANK};
@@ -325,15 +326,9 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
             store_cal(cal.calibration());
             let mut d = [0u8; 40];
             let mut n = 0;
-            for &b in b"[set] stored dim=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[set] stored dim=");
             n = crate::push_dec(&mut d, n, minutes);
-            for &b in b" min\r\n" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" min\r\n");
             log(&d[..n]);
             log_energy();
             log_passthrough();
@@ -394,19 +389,12 @@ fn log_passthrough() {
     let on = PASSTHROUGH.load(core::sync::atomic::Ordering::Relaxed);
     let mut d = [0u8; 32];
     let mut n = 0;
-    for &b in b"[set] pd pass=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[set] pd pass=");
     let label: &[u8] = if on { b"ON" } else { b"OFF" };
-    for &b in label {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, label);
     for &b in b"
 " {
-        d[n] = b;
-        n += 1;
+        n = push_byte(&mut d, n, b);
     }
     log(&d[..n]);
 }
@@ -418,19 +406,10 @@ pub(crate) fn log_tone() {
     let muted = TONE_MUTED.load(core::sync::atomic::Ordering::Relaxed);
     let mut d = [0u8; 32];
     let mut n = 0;
-    for &b in b"[set] button tone=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[set] button tone=");
     let label: &[u8] = if muted { b"OFF" } else { b"ON" };
-    for &b in label {
-        d[n] = b;
-        n += 1;
-    }
-    for &b in b"\r\n" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, label);
+    n = push_bytes(&mut d, n, b"\r\n");
     log(&d[..n]);
 }
 
@@ -441,15 +420,11 @@ fn log_rec() {
     let seconds = settings_core::REC_INTERVALS.get(idx).copied().unwrap_or(1);
     let mut d = [0u8; 32];
     let mut n = 0;
-    for &b in b"[set] rec int=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[set] rec int=");
     n = crate::push_dec(&mut d, n, seconds);
     for &b in b"s
 " {
-        d[n] = b;
-        n += 1;
+        n = push_byte(&mut d, n, b);
     }
     log(&d[..n]);
 }
@@ -463,18 +438,9 @@ fn log_energy() {
         .unwrap_or("OFF");
     let mut d = [0u8; 32];
     let mut n = 0;
-    for &b in b"[set] energy " {
-        d[n] = b;
-        n += 1;
-    }
-    for &b in label.as_bytes() {
-        d[n] = b;
-        n += 1;
-    }
-    for &b in b"\r\n" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[set] energy ");
+    n = push_bytes(&mut d, n, label.as_bytes());
+    n = push_bytes(&mut d, n, b"\r\n");
     log(&d[..n]);
 }
 
@@ -484,30 +450,20 @@ fn log_energy() {
 fn log_cal(prefix: &[u8], cal: Calibration) {
     let mut d = [0u8; 64];
     let mut n = 0;
-    for &b in prefix {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, prefix);
     for (label, value) in [
         (&b" z="[..], i64::from(cal.zero_ua)),
         (&b" c="[..], i64::from(cal.current_ppm)),
         (&b" v="[..], i64::from(cal.voltage_ppm)),
         (&b" zv="[..], i64::from(cal.zero_uv)),
     ] {
-        for &b in label {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, label);
         if value < 0 {
-            d[n] = b'-';
-            n += 1;
+            n = push_byte(&mut d, n, b'-');
         }
         n = crate::push_dec(&mut d, n, value.unsigned_abs() as u32);
     }
-    for &b in b"\r\n" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"\r\n");
     log(&d[..n]);
 }
 
@@ -597,33 +553,20 @@ pub fn save(
             store.next = (slot + RECORD <= flash::SECTOR_SIZE).then_some((sector, slot));
             let mut d = [0u8; 56];
             let mut n = 0;
-            for &b in b"[set] dim=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[set] dim=");
             n = crate::push_dec(&mut d, n, minutes);
-            for &b in b" EN=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" EN=");
             for &b in settings_core::EnergyMemory::ALL
                 .get(energy_idx)
                 .map(|&m| m.label())
                 .unwrap_or("OFF")
                 .as_bytes()
             {
-                d[n] = b;
-                n += 1;
+                n = push_byte(&mut d, n, b);
             }
-            for &b in b" saved s=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" saved s=");
             n = crate::push_dec(&mut d, n, u32::from(sector));
-            for &b in b"\r\n" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"\r\n");
             log(&d[..n]);
             log_cal(b"[set] cal", cal);
         }

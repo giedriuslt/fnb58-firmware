@@ -21,6 +21,7 @@
 //! Coordination (the pd_task convention): atomics + the executor only.
 //! No I2C here — the main loop's meter read publishes VBUS_MV.
 
+use crate::console::{push_bytes, push_crlf};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicU16, Ordering};
 use embassy_time::{block_for, Duration, Instant, Timer};
 use qc_protocol::detect::{Follow, Outcome};
@@ -236,8 +237,7 @@ fn afc_probe(byte: u8) {
         let mut d = [0u8; 1400];
         let mut n = 0;
         let put = |d: &mut [u8; 1400], n: &mut usize, s: &[u8]| {
-            d[*n..*n + s.len()].copy_from_slice(s);
-            *n += s.len();
+            *n = push_bytes(d, *n, s);
         };
         put(&mut d, &mut n, b"[afc] probe 0x");
         n = crate::push_hex8(&mut d, n, u32::from(b));
@@ -362,16 +362,10 @@ fn release_lines_logged() {
 fn log_dec(prefix: &[u8], values: &[u32], infixes: &[&[u8]]) {
     let mut d = [0u8; 96];
     let mut n = 0;
-    for &b in prefix {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, prefix);
     for (i, v) in values.iter().enumerate() {
         n = crate::push_dec(&mut d, n, *v);
-        for &b in infixes[i] {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, infixes[i]);
     }
     log(&d[..n]);
 }
@@ -738,26 +732,13 @@ fn update(
                     // showed the charger's 0.6 V short.
                     let mut d = [0u8; 80];
                     let mut n = 0;
-                    for &b in b"[qc] t=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[qc] t=");
                     n = crate::push_dec(&mut d, n, (now % 100_000) as u32);
-                    for &b in b" fail " {
-                        d[n] = b;
-                        n += 1;
-                    }
-                    d[n..n + name.len()].copy_from_slice(name);
-                    n += name.len();
-                    for &b in b" dm=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b" fail ");
+                    n = push_bytes(&mut d, n, name);
+                    n = push_bytes(&mut d, n, b" dm=");
                     n = crate::push_dec(&mut d, n, u32::from(dm));
-                    for &b in b"mV\r\n" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"mV\r\n");
                     log(&d[..n]);
                     FAILURE.store(
                         match failure {
@@ -993,16 +974,9 @@ fn update(
                     let name = failure_name(failure);
                     let mut d = [0u8; 64];
                     let mut n = 0;
-                    for &b in b"[afc] fail " {
-                        d[n] = b;
-                        n += 1;
-                    }
-                    d[n..n + name.len()].copy_from_slice(name);
-                    n += name.len();
-                    for &b in b"\r\n" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[afc] fail ");
+                    n = push_bytes(&mut d, n, name);
+                    n = push_bytes(&mut d, n, b"\r\n");
                     log(&d[..n]);
                     // r257: the r211 automatic SILENT -> direct-entry retry
                     // is gone. It chased a combo-charger hypothesis that the
@@ -1290,9 +1264,7 @@ fn update(
                     let mut d = [0u8; 128];
                     let mut n = 0;
                     let mut put = |d: &mut [u8; 128], n: &mut usize, b: &[u8]| {
-                        let m = b.len().min(128 - *n);
-                        d[*n..*n + m].copy_from_slice(&b[..m]);
-                        *n += m;
+                        *n = push_bytes(d, *n, b);
                     };
                     put(&mut d, &mut n, tag);
                     put(&mut d, &mut n, b" fail ");
@@ -1331,14 +1303,12 @@ fn update(
                     // r270: with the longest tick gap of the run (ms), to
                     // see how close keep-alives came to the 2 s watchdog.
                     let mut d = [0u8; 64];
-                    let mut n = tag.len().min(16);
-                    d[..n].copy_from_slice(&tag[..n]);
+                    let mut n = push_bytes(&mut d, 0, &tag[..tag.len().min(16)]);
                     let infix: &[u8] = b" stopped, settling gap=";
-                    d[n..n + infix.len()].copy_from_slice(infix);
-                    n += infix.len();
+                    n = push_bytes(&mut d, n, infix);
                     n = crate::push_dec(&mut d, n, SW_MAX_GAP.load(Ordering::Relaxed));
-                    d[n..n + 4].copy_from_slice(b"ms\r\n");
-                    log(&d[..n + 4]);
+                    n = push_bytes(&mut d, n, b"ms\r\n");
+                    log(&d[..n]);
                     return State::Stopping(now);
                 }
                 SwPhase::Detecting => {
@@ -1420,23 +1390,18 @@ fn sw_tag(trigger: &sw::Trigger) -> &'static [u8] {
 
 fn log_tagged(tag: &[u8], rest: &[u8]) {
     let mut d = [0u8; 80];
-    let n = tag.len().min(16);
-    d[..n].copy_from_slice(&tag[..n]);
-    let m = rest.len().min(d.len() - n);
-    d[n..n + m].copy_from_slice(&rest[..m]);
-    log(&d[..n + m]);
+    let n = push_bytes(&mut d, 0, &tag[..tag.len().min(16)]);
+    let n = push_bytes(&mut d, n, rest);
+    log(&d[..n]);
 }
 
 fn log_tagged_mv(tag: &[u8], infix: &[u8], mv: u32) {
     let mut d = [0u8; 64];
-    let n = tag.len().min(16);
-    d[..n].copy_from_slice(&tag[..n]);
-    let mut n = n;
-    d[n..n + infix.len()].copy_from_slice(infix);
-    n += infix.len();
+    let mut n = push_bytes(&mut d, 0, &tag[..tag.len().min(16)]);
+    n = push_bytes(&mut d, n, infix);
     n = crate::push_dec(&mut d, n, mv);
-    d[n..n + 4].copy_from_slice(b"mV\r\n");
-    log(&d[..n + 4]);
+    n = push_bytes(&mut d, n, b"mV\r\n");
+    log(&d[..n]);
 }
 
 /// r269: clear the published detection facts before a new run.
@@ -1466,21 +1431,14 @@ fn sw_publish(trigger: &sw::Trigger) {
     if trigger.fell_back() && !SW_FELL_BACK.load(Ordering::Relaxed) {
         let mut d = [0u8; 64];
         let mut n = 0;
-        for &b in b"[scp] no SCP (" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b"[scp] no SCP (");
         let why: &[u8] = if trigger.scp_adapter().is_some() {
             b"no ratings"
         } else {
             trigger.last_error().unwrap_or("?").as_bytes()
         };
-        d[n..n + why.len()].copy_from_slice(why);
-        n += why.len();
-        for &b in b") - trying FCP\r\n" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, why);
+        n = push_bytes(&mut d, n, b") - trying FCP\r\n");
         log(&d[..n]);
     }
     if let (Some(adapter), 0) = (trigger.fcp_adapter(), FCP_LEVELS[0].load(Ordering::Relaxed)) {
@@ -1589,13 +1547,10 @@ fn failure_code<E>(error: single_wire_protocols::Error<E>) -> u8 {
 fn log_failure(prefix: &[u8], failure: u8) {
     let name = failure_name(failure);
     let mut d = [0u8; 48];
-    let n = prefix.len().min(32);
-    d[..n].copy_from_slice(&prefix[..n]);
-    d[n..n + name.len()].copy_from_slice(name);
-    let n = n + name.len();
-    d[n] = 13;
-    d[n + 1] = 10;
-    log(&d[..n + 2]);
+    let mut n = push_bytes(&mut d, 0, prefix);
+    n = push_bytes(&mut d, n, name);
+    n = push_crlf(&mut d, n);
+    log(&d[..n]);
 }
 
 fn failure_name(failure: u8) -> &'static [u8] {
@@ -1621,8 +1576,7 @@ fn log_afc_reply(reply: &afc::Reply) {
     let mut d = [0u8; 512];
     let mut n = 0;
     let put = |d: &mut [u8; 512], n: &mut usize, s: &[u8]| {
-        d[*n..*n + s.len()].copy_from_slice(s);
-        *n += s.len();
+        *n = push_bytes(d, *n, s);
     };
     if reply.decoded() {
         put(&mut d, &mut n, b"[afc] rx");
@@ -1688,13 +1642,10 @@ fn afc_follow_reply(
     };
     let mut d = [0u8; 48];
     let mut n = 0;
-    let head = b"[afc] adapter offers 0x";
-    d[..head.len()].copy_from_slice(head);
-    n += head.len();
+    n = push_bytes(&mut d, n, b"[afc] adapter offers 0x");
     n = crate::push_hex8(&mut d, n, u32::from(offer));
     let tail = b", re-sending\r\n";
-    d[n..n + tail.len()].copy_from_slice(tail);
-    n += tail.len();
+    n = push_bytes(&mut d, n, tail);
     log(&d[..n]);
     let again = afc::request_byte(phy, offer).map_err(failure_code)?;
     log_afc_reply(&again);

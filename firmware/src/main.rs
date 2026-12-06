@@ -87,7 +87,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r291";
+const BUILD: &[u8] = b"r292";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -141,18 +141,11 @@ async fn main(spawner: Spawner) {
     {
         let mut d = [0u8; 40];
         let mut n = 0;
-        for &b in b"[bl] mux=" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b"[bl] mux=");
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        d[n] = HEX[usize::from(bl_mux & 0xF)];
-        n += 1;
+        n = push_byte(&mut d, n, HEX[usize::from(bl_mux & 0xF)]);
         let verdict: &[u8] = if bl_mux == 1 { b" ok\r\n" } else { b" WRONG\r\n" };
-        for &b in verdict {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, verdict);
         boot_log().push(&d[..n]);
     }
 
@@ -199,14 +192,10 @@ async fn main(spawner: Spawner) {
                 embassy_at32::i2c::trace::set_start_delay(u32::from(delay));
                 let mut d = [0u8; 40];
                 let mut n = 0;
-                for &b in b"[i2c] start delay=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"[i2c] start delay=");
                 n = push_dec(&mut d, n, u32::from(delay));
-                d[n] = b'\r';
-                d[n + 1] = b'\n';
-                console::boot_log().push(&d[..n + 2]);
+                n = push_crlf(&mut d, n);
+                console::boot_log().push(&d[..n]);
             }
             let mut guard = pd_task::BUS.lock().await;
             *guard = pd_task::BusCell(i2c.ok());
@@ -362,37 +351,21 @@ async fn main(spawner: Spawner) {
                 ui.draw_power(&mut lcd, mv, ua, mw).await;
                 let mut line = [b' '; 32];
                 let mut w = 0;
-                for &b in b"r239 " {
-                    line[w] = b;
-                    w += 1;
-                }
+                w = push_bytes(&mut line, w, b"r239 ");
                 let t = temp_deci as i32;
                 if t < 0 {
-                    line[w] = b'-';
-                    w += 1;
+                    w = push_byte(&mut line, w, b'-');
                 }
                 let ta = if t < 0 { -t } else { t };
                 w = push_dec(&mut line, w, (ta / 10) as u32);
-                line[w] = b'.';
-                w += 1;
-                line[w] = b'0' + (ta % 10) as u8;
-                w += 1;
-                line[w] = b'C';
-                w += 1;
-                for &b in b" i1=" {
-                    line[w] = b;
-                    w += 1;
-                }
+                w = push_byte(&mut line, w, b'.');
+                w = push_byte(&mut line, w, b'0' + (ta % 10) as u8);
+                w = push_byte(&mut line, w, b'C');
+                w = push_bytes(&mut line, w, b" i1=");
                 w = push_dec(&mut line, w, n_init1 % 1000);
-                for &b in b" i2=" {
-                    line[w] = b;
-                    w += 1;
-                }
+                w = push_bytes(&mut line, w, b" i2=");
                 w = push_dec(&mut line, w, n_init2 % 1000);
-                for &b in b" p=" {
-                    line[w] = b;
-                    w += 1;
-                }
+                w = push_bytes(&mut line, w, b" p=");
                 w = push_dec(&mut line, w, n_poll % 1000);
                 line[31] = 0;
                 lcd.draw_text(8, 224, &line, 1, 0x7BEF, 0x0000).await;
@@ -452,14 +425,10 @@ async fn main(spawner: Spawner) {
             embassy_at32::i2c::trace::set_start_delay(u32::from(delay));
             let mut d = [0u8; 40];
             let mut n = 0;
-            for &b in b"[i2c] start delay=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[i2c] start delay=");
             n = push_dec(&mut d, n, u32::from(delay));
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            console::boot_log().push(&d[..n + 2]);
+            n = push_crlf(&mut d, n);
+            console::boot_log().push(&d[..n]);
         }
         {
             let mut guard = pd_task::BUS.lock().await;
@@ -547,20 +516,11 @@ async fn main(spawner: Spawner) {
             }
             let mut d = [0u8; 48];
             let mut n = 0;
-            for &b in b"[ui] boot: trigger page row=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[ui] boot: trigger page row=");
             n = push_dec(&mut d, n, u32::from(row));
-            for &b in b" mv=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" mv=");
             n = push_dec(&mut d, n, u32::from(mv));
-            for &b in b"\r\n" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"\r\n");
             say(&d[..n]);
         }
         if settings::passthrough() && !skip {
@@ -587,20 +547,11 @@ async fn main(spawner: Spawner) {
             } else {
                 b"[pd] sniff first attempt seen t="
             };
-            for &b in head {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, head);
             n = push_dec(&mut d, n, embassy_time::Instant::now().as_millis() as u32);
-            for &b in b" waited=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" waited=");
             n = push_dec(&mut d, n, wait_from.elapsed().as_millis() as u32);
-            for &b in b"\r\n" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"\r\n");
             say(&d[..n]);
         } else {
             if settings::passthrough() {
@@ -623,20 +574,11 @@ async fn main(spawner: Spawner) {
                 }
                 let mut d = [0u8; 48];
                 let mut n = 0;
-                for &b in b"[pd] sink boot: stored target k=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"[pd] sink boot: stored target k=");
                 n = push_dec(&mut d, n, u32::from(kind));
-                for &b in b" mv=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b" mv=");
                 n = push_dec(&mut d, n, u32::from(mv));
-                for &b in b"\r\n" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"\r\n");
                 say(&d[..n]);
                 boot_screen = Some((
                     match kind {
@@ -688,20 +630,13 @@ async fn main(spawner: Spawner) {
     if let Some(t) = energy_journal.as_ref().map(|s| s.totals()) {
         let mut d = [0u8; 64];
         let mut n = 0;
-        for &b in b"[en] loaded mah=" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b"[en] loaded mah=");
         n = push_dec(&mut d, n, t.milliamp_hours() as u32);
-        for &b in b" mwh=" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b" mwh=");
         n = push_dec(&mut d, n, t.milliwatt_hours() as u32);
         for &b in b"
 " {
-            d[n] = b;
-            n += 1;
+            n = push_byte(&mut d, n, b);
         }
         say(&d[..n]);
     }
@@ -746,14 +681,10 @@ async fn main(spawner: Spawner) {
                 Ok(v) => {
                     let mut d = [0u8; 96];
                     let mut n = 0;
-                    for &b in b"[meter] rust i2c mfr ODD=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[meter] rust i2c mfr ODD=");
                     n = push_hex8(&mut d, n, v as u32);
-                    d[n] = 13;
-                    d[n + 1] = 10;
-                    say(&d[..n + 2]);
+                    n = push_crlf(&mut d, n);
+                    say(&d[..n]);
                 }
                 Err(_) => say(b"[meter] rust i2c read FAIL\r\n"),
             }
@@ -791,20 +722,14 @@ async fn main(spawner: Spawner) {
         }
         let mut d = [0u8; 80];
         let mut n = 0;
-        for &b in b"[accel] kxtj3 ok g0=" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b"[accel] kxtj3 ok g0=");
         for v in [gravity0.x, gravity0.y, gravity0.z] {
             let u = v as u16;
-            d[n] = b' ';
-            n += 1;
+            n = push_byte(&mut d, n, b' ');
             n = push_hex8(&mut d, n, u32::from(u >> 8));
             n = push_hex8(&mut d, n, u32::from(u & 0xFF));
         }
-        d[n] = b'\r';
-        d[n + 1] = b'\n';
-        n += 2;
+        n = push_crlf(&mut d, n);
         say(&d[..n]);
     } else {
         say(b"[accel] kxtj3 FAIL\r\n");
@@ -978,23 +903,14 @@ async fn main(spawner: Spawner) {
     {
         let mut d = [0u8; 64];
         let mut n = 0;
-        for &b in b"[boot] rst=" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b"[boot] rst=");
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        d[n] = HEX[(rst_flags >> 4) as usize];
-        d[n + 1] = HEX[(rst_flags & 0xF) as usize];
-        n += 2;
-        for &b in b" loop start lext=" {
-            d[n] = b;
-            n += 1;
-        }
-        d[n] = b'0' + lext_ok as u8;
-        n += 1;
-        d[n] = b'\r';
-        d[n + 1] = b'\n';
-        sender.push(&d[..n + 2]);
+        n = push_byte(&mut d, n, HEX[(rst_flags >> 4) as usize]);
+        n = push_byte(&mut d, n, HEX[(rst_flags & 0xF) as usize]);
+        n = push_bytes(&mut d, n, b" loop start lext=");
+        n = push_byte(&mut d, n, b'0' + lext_ok as u8);
+        n = push_crlf(&mut d, n);
+        sender.push(&d[..n]);
         // r164: what the PREVIOUS boot was doing when it vanished (the
         // battery-domain stage cookie; see dbg_stage for the IDs).
         // r187: the whole BPR picture in one line — stage (DT0), the
@@ -1006,37 +922,22 @@ async fn main(spawner: Spawner) {
         let dt2 = dbg_dt(2);
         let mut d = [0u8; 64];
         let mut n = 0;
-        for &b in b"[boot] last stage=" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b"[boot] last stage=");
         n = push_dec(&mut d, n, u32::from(last));
-        for &b in b" boots=" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b" boots=");
         n = push_dec(&mut d, n, u32::from(boots));
-        for &b in b" dt1rb=" {
-            d[n] = b;
-            n += 1;
-        }
-        d[n] = HEX[((dt1_rb >> 12) & 0xF) as usize];
-        d[n + 1] = HEX[((dt1_rb >> 8) & 0xF) as usize];
-        d[n + 2] = HEX[((dt1_rb >> 4) & 0xF) as usize];
-        d[n + 3] = HEX[(dt1_rb & 0xF) as usize];
-        n += 4;
-        for &b in b" dt2=" {
-            d[n] = b;
-            n += 1;
-        }
-        d[n] = HEX[((dt2 >> 12) & 0xF) as usize];
-        d[n + 1] = HEX[((dt2 >> 8) & 0xF) as usize];
-        d[n + 2] = HEX[((dt2 >> 4) & 0xF) as usize];
-        d[n + 3] = HEX[(dt2 & 0xF) as usize];
-        n += 4;
-        d[n] = b'\r';
-        d[n + 1] = b'\n';
-        sender.push(&d[..n + 2]);
+        n = push_bytes(&mut d, n, b" dt1rb=");
+        n = push_byte(&mut d, n, HEX[((dt1_rb >> 12) & 0xF) as usize]);
+        n = push_byte(&mut d, n, HEX[((dt1_rb >> 8) & 0xF) as usize]);
+        n = push_byte(&mut d, n, HEX[((dt1_rb >> 4) & 0xF) as usize]);
+        n = push_byte(&mut d, n, HEX[(dt1_rb & 0xF) as usize]);
+        n = push_bytes(&mut d, n, b" dt2=");
+        n = push_byte(&mut d, n, HEX[((dt2 >> 12) & 0xF) as usize]);
+        n = push_byte(&mut d, n, HEX[((dt2 >> 8) & 0xF) as usize]);
+        n = push_byte(&mut d, n, HEX[((dt2 >> 4) & 0xF) as usize]);
+        n = push_byte(&mut d, n, HEX[(dt2 & 0xF) as usize]);
+        n = push_crlf(&mut d, n);
+        sender.push(&d[..n]);
         dbg_stage(1);
     }
 
@@ -1081,15 +982,9 @@ async fn main(spawner: Spawner) {
                 isr_seen[line as usize] = true;
                 let mut d = [0u8; 32];
                 let mut n = 0;
-                for &b in b"[exti] isr line=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"[exti] isr line=");
                 n = push_dec(&mut d, n, line as u32);
-                for &b in b" ok\r\n" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b" ok\r\n");
                 sender.push(&d[..n]);
             }
         }
@@ -1360,15 +1255,9 @@ async fn main(spawner: Spawner) {
                 lcd.capture = false;
                 let mut d = [0u8; 32];
                 let mut n = 0;
-                for &b in b"[shot] done n=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"[shot] done n=");
                 n = push_dec(&mut d, n, lcd.capture_n);
-                for &b in b"\r\n" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"\r\n");
                 sender.push(&d[..n]);
             }
         }
@@ -1413,17 +1302,12 @@ async fn main(spawner: Spawner) {
             let name = buttons::Buttons::name(i);
             let mut line = [0u8; 64];
             let mut w = 0;
-            for &b in b"[btn] " {
-                line[w] = b;
-                w += 1;
-            }
+            w = push_bytes(&mut line, w, b"[btn] ");
             if down {
-                line[w..w + name.len()].copy_from_slice(name);
-                w += name.len();
+                w = push_bytes(&mut line, w, name);
             }
             for &b in if down { &b" down\r\n"[..] } else { &b" up\r\n"[..] } {
-                line[w] = b;
-                w += 1;
+                w = push_byte(&mut line, w, b);
             }
             sender.push(&line[..w]);
 
@@ -1591,15 +1475,9 @@ async fn main(spawner: Spawner) {
                             pd_task::commit_avs(ui.avs_mv);
                             let mut d = [0u8; 32];
                             let mut n = 0;
-                            for &b in b"[pd] avs req=" {
-                                d[n] = b;
-                                n += 1;
-                            }
+                            n = push_bytes(&mut d, n, b"[pd] avs req=");
                             n = push_dec(&mut d, n, u32::from(ui.avs_mv));
-                            for &b in b"mV\r\n" {
-                                d[n] = b;
-                                n += 1;
-                            }
+                            n = push_bytes(&mut d, n, b"mV\r\n");
                             sender.push(&d[..n]);
                         } else {
                             // r282: no session yet (the boot listener):
@@ -1614,20 +1492,11 @@ async fn main(spawner: Spawner) {
                             pd_task::commit_pps(ui.pps_mv, ui.pps_ma);
                             let mut d = [0u8; 40];
                             let mut n = 0;
-                            for &b in b"[pd] pps req=" {
-                                d[n] = b;
-                                n += 1;
-                            }
+                            n = push_bytes(&mut d, n, b"[pd] pps req=");
                             n = push_dec(&mut d, n, u32::from(ui.pps_mv));
-                            for &b in b"mV " {
-                                d[n] = b;
-                                n += 1;
-                            }
+                            n = push_bytes(&mut d, n, b"mV ");
                             n = push_dec(&mut d, n, u32::from(ui.pps_ma));
-                            for &b in b"mA\r\n" {
-                                d[n] = b;
-                                n += 1;
-                            }
+                            n = push_bytes(&mut d, n, b"mA\r\n");
                             sender.push(&d[..n]);
                         } else {
                             // r282: no session yet (the boot listener):
@@ -1663,23 +1532,14 @@ async fn main(spawner: Spawner) {
                     cal_repeat = Some((bit, dir, now_ms.wrapping_add(500)));
                     let mut d = [0u8; 24];
                     let mut n = 0;
-                    for &b in b"[cal] adj=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[cal] adj=");
                     match ui.cal_wizard.step.entered() {
                         Some(v) => n = push_dec(&mut d, n, v),
                         None => {
-                            for &b in b"-" {
-                                d[n] = b;
-                                n += 1;
-                            }
+                            n = push_bytes(&mut d, n, b"-");
                         }
                     }
-                    for &b in b"\r\n" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"\r\n");
                     sender.push(&d[..n]);
                 }
                 Press::CalSkip => {
@@ -1717,17 +1577,11 @@ async fn main(spawner: Spawner) {
                             Some(refusal) => {
                                 let mut d = [0u8; 40];
                                 let mut n = 0;
-                                for &b in b"[cal] refused " {
-                                    d[n] = b;
-                                    n += 1;
-                                }
+                                n = push_bytes(&mut d, n, b"[cal] refused ");
                                 let msg = refusal.message().as_bytes();
-                                let take = msg.len().min(d.len() - n - 2);
-                                d[n..n + take].copy_from_slice(&msg[..take]);
-                                n += take;
-                                d[n] = b'\r';
-                                d[n + 1] = b'\n';
-                                sender.push(&d[..n + 2]);
+                                n = push_bytes(&mut d, n, msg);
+                                n = push_crlf(&mut d, n);
+                                sender.push(&d[..n]);
                             }
                             None => sender.push(b"[cal] ok\r\n"),
                         }
@@ -1770,14 +1624,10 @@ async fn main(spawner: Spawner) {
                     ui.set_drawn = -1;
                     let mut d = [0u8; 24];
                     let mut n = 0;
-                    for &b in b"[set] row=" {
-                        d[n] = b;
-                        n += 1;
-                    }
-                    d[n] = b'0' + ui.set_row as u8;
-                    d[n + 1] = b'\r';
-                    d[n + 2] = b'\n';
-                    sender.push(&d[..n + 3]);
+                    n = push_bytes(&mut d, n, b"[set] row=");
+                    n = push_byte(&mut d, n, b'0' + ui.set_row as u8);
+                    n = push_crlf(&mut d, n);
+                    sender.push(&d[..n]);
                 }
                 Press::GraphTrace(dir) => {
                     // r227: the graph's focused trace (kws-x1
@@ -1791,18 +1641,11 @@ async fn main(spawner: Spawner) {
                     ui.set_drawn = -1; // n/a but keeps any cached body redraw honest
                     let mut d = [0u8; 32];
                     let mut n = 0;
-                    for &b in b"[graph] trace=" {
-                        d[n] = b;
-                        n += 1;
-                    }
-                    for &b in ui.graph_trace.label().as_bytes() {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[graph] trace=");
+                    n = push_bytes(&mut d, n, ui.graph_trace.label().as_bytes());
                     for &b in b"
 " {
-                        d[n] = b;
-                        n += 1;
+                        n = push_byte(&mut d, n, b);
                     }
                     sender.push(&d[..n]);
                 }
@@ -1816,18 +1659,11 @@ async fn main(spawner: Spawner) {
                     ui.graph_window = all[((index as i16 + dir).rem_euclid(all.len() as i16)) as usize];
                     let mut d = [0u8; 32];
                     let mut n = 0;
-                    for &b in b"[graph] window=" {
-                        d[n] = b;
-                        n += 1;
-                    }
-                    for &b in ui.graph_window.label().as_bytes() {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[graph] window=");
+                    n = push_bytes(&mut d, n, ui.graph_window.label().as_bytes());
                     for &b in b"
 " {
-                        d[n] = b;
-                        n += 1;
+                        n = push_byte(&mut d, n, b);
                     }
                     sender.push(&d[..n]);
                 }
@@ -1843,15 +1679,11 @@ async fn main(spawner: Spawner) {
                     let mv = pd_task::CAPS_MV[ui.profiles_sel].load(Ordering::Relaxed);
                     let mut d = [0u8; 24];
                     let mut n2 = 0;
-                    for &b in b"[pd] sel=" {
-                        d[n2] = b;
-                        n2 += 1;
-                    }
+                    n2 = push_bytes(&mut d, n2, b"[pd] sel=");
                     n2 = push_dec(&mut d, n2, u32::from(mv));
                     for &b in b"mV
 " {
-                        d[n2] = b;
-                        n2 += 1;
+                        n2 = push_byte(&mut d, n2, b);
                     }
                     sender.push(&d[..n2]);
                 }
@@ -1882,25 +1714,13 @@ async fn main(spawner: Spawner) {
                     );
                     let mut d = [0u8; 48];
                     let mut n = 0;
-                    for &b in b"[cable] page " {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[cable] page ");
                     n = push_dec(&mut d, n, shown);
-                    for &b in b"/" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"/");
                     n = push_dec(&mut d, n, count);
-                    for &b in b" s=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b" s=");
                     n = push_dec(&mut d, n, u32::from(ui.cable_page) + 1);
-                    for &b in b"\r\n" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"\r\n");
                     sender.push(&d[..n]);
                 }
                 Press::CableAsk => {
@@ -1929,15 +1749,9 @@ async fn main(spawner: Spawner) {
                     ui.rec_live = (u32::MAX, u16::MAX); // force redraw
                     let mut d = [0u8; 24];
                     let mut n = 0;
-                    for &b in b"[rec] sel=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[rec] sel=");
                     n = push_dec(&mut d, n, ui.rec_sel as u32);
-                    for &b in b"\r\n" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"\r\n");
                     sender.push(&d[..n]);
                 }
                 Press::RecRun(sel) => {
@@ -1957,15 +1771,9 @@ async fn main(spawner: Spawner) {
                                 Ok(()) => {
                                     let mut d = [0u8; 32];
                                     let mut n = 0;
-                                    for &b in b"[rec] start int=" {
-                                        d[n] = b;
-                                        n += 1;
-                                    }
+                                    n = push_bytes(&mut d, n, b"[rec] start int=");
                                     n = push_dec(&mut d, n, seconds);
-                                    for &b in b"s\r\n" {
-                                        d[n] = b;
-                                        n += 1;
-                                    }
+                                    n = push_bytes(&mut d, n, b"s\r\n");
                                     sender.push(&d[..n]);
                                 }
                                 Err(()) => sender.push(b"[rec] start FAIL\r\n"),
@@ -1980,15 +1788,9 @@ async fn main(spawner: Spawner) {
                                 Ok(()) => {
                                     let mut d = [0u8; 32];
                                     let mut n = 0;
-                                    for &b in b"[rec] resume int=" {
-                                        d[n] = b;
-                                        n += 1;
-                                    }
+                                    n = push_bytes(&mut d, n, b"[rec] resume int=");
                                     n = push_dec(&mut d, n, rec::interval());
-                                    for &b in b"s\r\n" {
-                                        d[n] = b;
-                                        n += 1;
-                                    }
+                                    n = push_bytes(&mut d, n, b"s\r\n");
                                     sender.push(&d[..n]);
                                 }
                                 Err(()) => sender.push(b"[rec] resume FAIL\r\n"),
@@ -2018,19 +1820,10 @@ async fn main(spawner: Spawner) {
                         ui.set_drawn = -1;
                         let mut d = [0u8; 32];
                         let mut n = 0;
-                        for &b in b"[set] button tone=" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b"[set] button tone=");
                         let label: &[u8] = if ui.set_tone_muted { b"OFF" } else { b"ON" };
-                        for &b in label {
-                            d[n] = b;
-                            n += 1;
-                        }
-                        for &b in b"\r\n" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, label);
+                        n = push_bytes(&mut d, n, b"\r\n");
                         sender.push(&d[..n]);
                         continue;
                     }
@@ -2048,15 +1841,11 @@ async fn main(spawner: Spawner) {
                             .unwrap_or(1);
                         let mut d = [0u8; 32];
                         let mut n = 0;
-                        for &b in b"[set] rec int=" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b"[set] rec int=");
                         n = push_dec(&mut d, n, seconds);
                         for &b in b"s
 " {
-                            d[n] = b;
-                            n += 1;
+                            n = push_byte(&mut d, n, b);
                         }
                         sender.push(&d[..n]);
                         continue;
@@ -2069,19 +1858,12 @@ async fn main(spawner: Spawner) {
                         ui.set_drawn = -1;
                         let mut d = [0u8; 24];
                         let mut n = 0;
-                        for &b in b"[set] pd pass=" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b"[set] pd pass=");
                         let label: &[u8] = if ui.set_passthrough { b"ON" } else { b"OFF" };
-                        for &b in label {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, label);
                         for &b in b"
 " {
-                            d[n] = b;
-                            n += 1;
+                            n = push_byte(&mut d, n, b);
                         }
                         sender.push(&d[..n]);
                         continue;
@@ -2097,18 +1879,11 @@ async fn main(spawner: Spawner) {
                         next_energy_save = None;
                         let mut d = [0u8; 32];
                         let mut n = 0;
-                        for &b in b"[set] energy " {
-                            d[n] = b;
-                            n += 1;
-                        }
-                        for &b in all[idx].label().as_bytes() {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b"[set] energy ");
+                        n = push_bytes(&mut d, n, all[idx].label().as_bytes());
                         for &b in b"
 " {
-                            d[n] = b;
-                            n += 1;
+                            n = push_byte(&mut d, n, b);
                         }
                         sender.push(&d[..n]);
                         continue;
@@ -2120,15 +1895,9 @@ async fn main(spawner: Spawner) {
                         let minutes = settings::DIM_CHOICES[ui.set_sel];
                         let mut d = [0u8; 32];
                         let mut n = 0;
-                        for &b in b"[set] sel dim=" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b"[set] sel dim=");
                         n = push_dec(&mut d, n, minutes);
-                        for &b in b"\r\n" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b"\r\n");
                         sender.push(&d[..n]);
                         continue;
                     }
@@ -2160,15 +1929,9 @@ async fn main(spawner: Spawner) {
                     };
                     let mut d = [0u8; 32];
                     let mut n = 0;
-                    for &b in prefix {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, prefix);
                     n = push_dec(&mut d, n, mv);
-                    for &b in b"mV\r\n" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"mV\r\n");
                     sender.push(&d[..n]);
                 }
                 Press::RippleTime(dir) => {
@@ -2185,15 +1948,9 @@ async fn main(spawner: Spawner) {
                     ripple::TIMEBASE.store(next as u8, Ordering::Relaxed);
                     let mut d = [0u8; 32];
                     let mut n = 0;
-                    for &b in b"[ripple] tb=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[ripple] tb=");
                     n = push_dec(&mut d, n, u32::from(all[next].us_per_div()));
-                    for &b in b"us\r\n" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"us\r\n");
                     sender.push(&d[..n]);
                 }
                 Press::RippleScale(dir) => {
@@ -2207,23 +1964,14 @@ async fn main(spawner: Spawner) {
                     ui.ripple_scale = all[next];
                     let mut d = [0u8; 32];
                     let mut n = 0;
-                    for &b in b"[ripple] scale=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[ripple] scale=");
                     match all[next].millivolts() {
                         Some(mv) => n = push_dec(&mut d, n, u32::from(mv)),
                         None => {
-                            for &b in b"auto" {
-                                d[n] = b;
-                                n += 1;
-                            }
+                            n = push_bytes(&mut d, n, b"auto");
                         }
                     }
-                    for &b in b"\r\n" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"\r\n");
                     sender.push(&d[..n]);
                 }
                 Press::RippleHold => {
@@ -2231,15 +1979,10 @@ async fn main(spawner: Spawner) {
                     ui.ripple_hold = !ui.ripple_hold;
                     let mut d = [0u8; 24];
                     let mut n = 0;
-                    for &b in b"[ripple] hold=" {
-                        d[n] = b;
-                        n += 1;
-                    }
-                    d[n] = b'0' + u8::from(ui.ripple_hold);
-                    n += 1;
-                    d[n] = b'\r';
-                    d[n + 1] = b'\n';
-                    sender.push(&d[..n + 2]);
+                    n = push_bytes(&mut d, n, b"[ripple] hold=");
+                    n = push_byte(&mut d, n, b'0' + u8::from(ui.ripple_hold));
+                    n = push_crlf(&mut d, n);
+                    sender.push(&d[..n]);
                 }
                 Press::None => {}
             }
@@ -2485,26 +2228,18 @@ async fn main(spawner: Spawner) {
                         // separated) + CRLF; at 24 command bytes that is 62.
                         let mut d = [0u8; 64];
                         let mut w = 0;
-                        for &b in b"[flash] cmd:" {
-                            d[w] = b;
-                            w += 1;
-                        }
+                        w = push_bytes(&mut d, w, b"[flash] cmd:");
                         for &b2 in &cmd_buf[..cmd_len] {
-                            d[w] = b' ';
-                            w += 1;
-                            d[w] = b2;
-                            w += 1;
+                            w = push_byte(&mut d, w, b' ');
+                            w = push_byte(&mut d, w, b2);
                         }
-                        d[w] = b'\r';
-                        d[w + 1] = b'\n';
-                        w += 2;
+                        w = push_crlf(&mut d, w);
                         send_direct(&d[..w]);
                         run_flash_command(&mut flash, &cmd_buf[..cmd_len], &mut sender);
                         cmd_len = 0;
                     }
                 } else if cmd_len < cmd_buf.len() {
-                    cmd_buf[cmd_len] = b;
-                    cmd_len += 1;
+                    cmd_len = push_byte(&mut cmd_buf, cmd_len, b);
                 }
             }
         }
@@ -2518,137 +2253,71 @@ async fn main(spawner: Spawner) {
             // r190: 160 — the QC dp=/dm= fields join the line.
             let mut d = [0u8; 160];
             let mut n = 0;
-            for &b in b"[diag " {
-                d[n] = b;
-                n += 1;
-            }
-            for &b in BUILD {
-                d[n] = b;
-                n += 1;
-            }
-            for &b in b"] t=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[diag ");
+            n = push_bytes(&mut d, n, BUILD);
+            n = push_bytes(&mut d, n, b"] t=");
             n = push_dec(&mut d, n, tick % 100000);
-            for &b in b" q=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" q=");
             n = push_dec(&mut d, n, sender.qlen() as u32);
-            for &b in b" f=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" f=");
             n = push_dec(&mut d, n, sender.take_fails() % 10_000);
-            for &b in b" i=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" i=");
             n = push_dec(&mut d, n, INT_COUNT.load(Ordering::Relaxed) % 100000);
-            for &b in b" pd=" {
-                d[n] = b;
-                n += 1;
-            }
-            for &b in b" ph=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" pd=");
+            n = push_bytes(&mut d, n, b" ph=");
             n = push_dec(&mut d, n, u32::from(pd_task::VIEW.phase.load(Ordering::Relaxed)));
             // r239d: the recorder's live state in every heartbeat.
-            for &b in b" rs=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" rs=");
             n = push_dec(&mut d, n, u32::from(crate::rec::state()));
-            for &b in b" rc=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" rc=");
             n = push_dec(&mut d, n, crate::rec::count());
-            for &b in b" err=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" err=");
             n = push_dec(&mut d, n, u32::from(pd_task::VIEW.error.load(Ordering::Relaxed)));
-            for &b in b" cc=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" cc=");
             let cc1 = pd_task::VIEW.cc1.load(Ordering::Relaxed);
             let cc2 = pd_task::VIEW.cc2.load(Ordering::Relaxed);
             n = push_hex8(&mut d, n, (u32::from(cc1) << 4) | u32::from(cc2));
-            for &b in b" li=" {
-                d[n] = b;
-                n += 1;
-            }
-            d[n] = b'0' + pd_task::VIEW.listen.load(Ordering::Relaxed);
-            n += 1;
-            for &b in b" st=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" li=");
+            n = push_byte(&mut d, n, b'0' + pd_task::VIEW.listen.load(Ordering::Relaxed));
+            n = push_bytes(&mut d, n, b" st=");
             n = push_dec(&mut d, n, u32::from(pd_task::VIEW.boot_step.load(Ordering::Relaxed)));
-            d[n] = b'/';
-            n += 1;
-            d[n] = b'0' + u8::from(pd_task::VIEW.tx_written.load(Ordering::Relaxed));
-            n += 1;
-            d[n] = b'/';
-            n += 1;
+            n = push_byte(&mut d, n, b'/');
+            n = push_byte(&mut d, n, b'0' + u8::from(pd_task::VIEW.tx_written.load(Ordering::Relaxed)));
+            n = push_byte(&mut d, n, b'/');
             n = push_dec(&mut d, n, u32::from(pd_task::VIEW.rx_packets.load(Ordering::Relaxed)));
-            for &b in b" rxe=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" rxe=");
             n = push_dec(&mut d, n, u32::from(pd_task::VIEW.rx_error.load(Ordering::Relaxed)));
             // r190: the QC data-line taps (PA3/PA2) — with a charger
             // connected the idle levels name the charger type (QC2 idle:
             // D+ ≈ 600 mV, D− ≈ 0; floating: both ~0) and prove the taps
             // see the connector at all.
-            for &b in b" dp=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" dp=");
             n = push_dec(&mut d, n, u32::from(qc_task::DP_MV.load(Ordering::Relaxed)));
-            for &b in b" dm=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" dm=");
             n = push_dec(&mut d, n, u32::from(qc_task::DM_MV.load(Ordering::Relaxed)));
             // r191: the published output (the r191 mux= diagnostic field
             // is gone — PB2 stays untouched per user directive).
-            for &b in b" vb=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" vb=");
             n = push_dec(&mut d, n, u32::from(qc_task::VBUS_MV.load(Ordering::Relaxed)));
             // r136: die temperature from the internal sensor (the same
             // reading the PC-link reports carry).
-            for &b in b" T=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" T=");
             match adc::read_temp_deci() {
                 Some(t) => {
                     if t < 0 {
-                        d[n] = b'-';
-                        n += 1;
+                        n = push_byte(&mut d, n, b'-');
                     }
                     let ta = if t < 0 { -t } else { t };
                     n = push_dec(&mut d, n, (ta / 10) as u32);
-                    d[n] = b'.';
-                    d[n + 1] = b'0' + (ta % 10) as u8;
-                    n += 2;
+                    n = push_byte(&mut d, n, b'.');
+                    n = push_byte(&mut d, n, b'0' + (ta % 10) as u8);
                 }
                 None => {
-                    d[n] = b'-';
-                    d[n + 1] = b'-';
-                    n += 2;
+                    n = push_byte(&mut d, n, b'-');
+                    n = push_byte(&mut d, n, b'-');
                 }
             }
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            n += 2;
+            n = push_crlf(&mut d, n);
             sender.push(&d[..n]);
 
             // r199: the ripple capture's own evidence line while its
@@ -2658,21 +2327,12 @@ async fn main(spawner: Spawner) {
             if ui.screen == Screen::Ripple {
                 let mut d = [0u8; 64];
                 let mut n = 0;
-                for &b in b"[ripple]" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"[ripple]");
                 match (&ripple_reading, ripple::REFERENCE.load(Ordering::Relaxed)) {
                     (Some(r), reference) => {
-                        for &b in b" tb=" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b" tb=");
                         n = push_dec(&mut d, n, u32::from(r.timebase.us_per_div()));
-                        for &b in b" pp=" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b" pp=");
                         // The estimator itself rejects a zero/saturated
                         // reference (Some only when it is usable).
                         match r.peak_to_peak_mv(reference, ripple::REFERENCE_MV) {
@@ -2680,57 +2340,33 @@ async fn main(spawner: Spawner) {
                                 n = push_dec(&mut d, n, u32::from(mv));
                             }
                             None => {
-                                for &b in b"--" {
-                                    d[n] = b;
-                                    n += 1;
-                                }
+                                n = push_bytes(&mut d, n, b"--");
                             }
                         }
-                        for &b in b" rms=" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b" rms=");
                         match r.rms_tenths_mv(reference, ripple::REFERENCE_MV) {
                             Some(tenths) => {
                                 n = push_dec(&mut d, n, u32::from(tenths / 10));
-                                d[n] = b'.';
-                                d[n + 1] = b'0' + (tenths % 10) as u8;
-                                n += 2;
+                                n = push_byte(&mut d, n, b'.');
+                                n = push_byte(&mut d, n, b'0' + (tenths % 10) as u8);
                             }
                             None => {
-                                for &b in b"--" {
-                                    d[n] = b;
-                                    n += 1;
-                                }
+                                n = push_bytes(&mut d, n, b"--");
                             }
                         }
-                        for &b in b" mn=" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b" mn=");
                         n = push_dec(&mut d, n, u32::from(r.min));
-                        for &b in b" mx=" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b" mx=");
                         n = push_dec(&mut d, n, u32::from(r.max));
-                        for &b in b" tr=" {
-                            d[n] = b;
-                            n += 1;
-                        }
-                        d[n] = b'0' + u8::from(r.triggered);
-                        n += 1;
+                        n = push_bytes(&mut d, n, b" tr=");
+                        n = push_byte(&mut d, n, b'0' + u8::from(r.triggered));
                     }
                     _ => {
-                        for &b in b" no capture" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b" no capture");
                     }
                 }
-                d[n] = b'\r';
-                d[n + 1] = b'\n';
-                sender.push(&d[..n + 2]);
+                n = push_crlf(&mut d, n);
+                sender.push(&d[..n]);
             }
         }
 
@@ -2829,41 +2465,27 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
         b'q' => {
             let mut d = [0u8; 64];
             let mut n = 0;
-            for &b in b"[pd] count=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[pd] count=");
             n = push_dec(&mut d, n, u32::from(pd_task::CAPS_COUNT.load(Ordering::Relaxed)));
-            for &b in b" pps=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" pps=");
             n = push_dec(
                 &mut d,
                 n,
                 pd_task::PPS_N.load(Ordering::Relaxed) as u32,
             );
-            for &b in b"\r\n" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"\r\n");
             send_direct(&d[..n]);
             for (i, slot) in pd_task::CAPS_RAW.iter().enumerate() {
                 let raw = slot.load(Ordering::Relaxed);
                 let mut d = [0u8; 32];
                 let mut n = 0;
-                d[n] = b'p';
-                n += 1;
-                d[n] = b'1' + i as u8;
-                n += 1;
-                d[n] = b'=';
-                n += 1;
+                n = push_byte(&mut d, n, b'p');
+                n = push_byte(&mut d, n, b'1' + i as u8);
+                n = push_byte(&mut d, n, b'=');
                 for shift in [24u32, 16, 8, 0] {
                     n = push_hex8(&mut d, n, (raw >> shift) & 0xFF);
                 }
-                d[n] = b'\r';
-                d[n + 1] = b'\n';
-                n += 2;
+                n = push_crlf(&mut d, n);
                 send_direct(&d[..n]);
             }
         }
@@ -2874,60 +2496,34 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             let fresh = qc_task::METER_FRESH.load(Ordering::Relaxed);
             let mut d = [0u8; 80];
             let mut n = 0;
-            for &b in b"[cal] z=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[cal] z=");
             if cal.zero_ua < 0 {
-                d[n] = b'-';
-                n += 1;
+                n = push_byte(&mut d, n, b'-');
             }
             n = push_dec(&mut d, n, cal.zero_ua.unsigned_abs() as u32);
-            for &b in b" c=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" c=");
             if cal.current_ppm < 0 {
-                d[n] = b'-';
-                n += 1;
+                n = push_byte(&mut d, n, b'-');
             }
             n = push_dec(&mut d, n, cal.current_ppm.unsigned_abs() as u32);
-            for &b in b" v=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" v=");
             if cal.voltage_ppm < 0 {
-                d[n] = b'-';
-                n += 1;
+                n = push_byte(&mut d, n, b'-');
             }
             n = push_dec(&mut d, n, cal.voltage_ppm.unsigned_abs() as u32);
             // r273: the voltage zero (µV).
-            for &b in b" zv=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" zv=");
             if cal.zero_uv < 0 {
-                d[n] = b'-';
-                n += 1;
+                n = push_byte(&mut d, n, b'-');
             }
             n = push_dec(&mut d, n, cal.zero_uv.unsigned_abs() as u32);
-            for &b in b" raw=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" raw=");
             n = push_dec(&mut d, n, u32::from(bus));
-            d[n] = b'/';
-            n += 1;
+            n = push_byte(&mut d, n, b'/');
             n = push_dec(&mut d, n, u32::from(cur));
-            for &b in b" f=" {
-                d[n] = b;
-                n += 1;
-            }
-            d[n] = b'0' + u8::from(fresh);
-            n += 1;
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            n += 2;
+            n = push_bytes(&mut d, n, b" f=");
+            n = push_byte(&mut d, n, b'0' + u8::from(fresh));
+            n = push_crlf(&mut d, n);
             send_direct(&d[..n]);
         }
         // r253: flip the button click and save it (the SET screen's
@@ -2963,20 +2559,14 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
         b'i' => {
             let mut d = [0u8; 32];
             let mut n = 0;
-            for &b in b"[flash] jedec:" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[flash] jedec:");
             match flash.read_jedec_id() {
                 Ok(id) => {
                     for &b in &id {
-                        d[n] = b' ';
-                        n += 1;
+                        n = push_byte(&mut d, n, b' ');
                         n = push_hex8(&mut d, n, u32::from(b));
                     }
-                    d[n] = b'\r';
-                    d[n + 1] = b'\n';
-                    n += 2;
+                    n = push_crlf(&mut d, n);
                     send_direct(&d[..n]);
                 }
                 Err(_) => sender.push(b"[flash] jedec FAIL
@@ -3003,15 +2593,9 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             }
             let mut d = [0u8; 64];
             let mut n = 0;
-            for &b in b"[i2c] start delay=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[i2c] start delay=");
             n = push_dec(&mut d, n, u32::from(console::dbg_i2c_delay()));
-            for &b in b" cycles\r\n" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" cycles\r\n");
             send_direct(&d[..n]);
         }
         // r254: the trace's second half — where each transfer's longest
@@ -3024,20 +2608,15 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 for entry in entries {
                     let mut d = [0u8; 32];
                     let mut n = 0;
-                    for &b in b"[z2] " {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[z2] ");
                     n = push_hex8(&mut d, n, index as u32);
-                    d[n] = b' ';
-                    n += 1;
+                    n = push_byte(&mut d, n, b' ');
                     n = push_hex16(&mut d, n, entry.gap_start >> 16);
                     n = push_hex16(&mut d, n, entry.gap_start & 0xFFFF);
-                    d[n] = b' ';
-                    d[n + 1] = b'0' + entry.gap_step;
-                    d[n + 2] = b'\r';
-                    d[n + 3] = b'\n';
-                    send_direct(&d[..n + 4]);
+                    n = push_byte(&mut d, n, b' ');
+                    n = push_byte(&mut d, n, b'0' + entry.gap_step);
+                    n = push_crlf(&mut d, n);
+                    send_direct(&d[..n]);
                     index += 1;
                 }
             });
@@ -3060,66 +2639,43 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 for entry in entries {
                     let mut d = [0u8; 64];
                     let mut n = 0;
-                    for &b in b"[zt] " {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[zt] ");
                     n = push_hex8(&mut d, n, index as u32);
-                    for &b in b" " {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b" ");
                     n = push_hex32(&mut d, n, entry.start);
-                    d[n] = b' ';
-                    n += 1;
+                    n = push_byte(&mut d, n, b' ');
                     n = push_hex32(&mut d, n, entry.end);
-                    d[n] = b' ';
-                    n += 1;
+                    n = push_byte(&mut d, n, b' ');
                     n = push_hex8(&mut d, n, u32::from(entry.address));
-                    d[n] = b' ';
-                    n += 1;
+                    n = push_byte(&mut d, n, b' ');
                     n = push_hex8(&mut d, n, u32::from(entry.ops));
-                    d[n] = b' ';
-                    n += 1;
+                    n = push_byte(&mut d, n, b' ');
                     n = push_hex8(&mut d, n, u32::from(entry.lens));
-                    d[n] = b' ';
-                    n += 1;
-                    d[n] = b'0' + entry.result;
-                    d[n + 1] = b' ';
-                    d[n + 2] = b'0' + entry.pins_in;
-                    d[n + 3] = b' ';
-                    d[n + 4] = b'0' + entry.pins_out;
-                    d[n + 5] = b' ';
-                    n += 6;
+                    n = push_byte(&mut d, n, b' ');
+                    n = push_byte(&mut d, n, b'0' + entry.result);
+                    n = push_byte(&mut d, n, b' ');
+                    n = push_byte(&mut d, n, b'0' + entry.pins_in);
+                    n = push_byte(&mut d, n, b' ');
+                    n = push_byte(&mut d, n, b'0' + entry.pins_out);
+                    n = push_byte(&mut d, n, b' ');
                     n = push_hex32(&mut d, n, entry.longest_poll_gap);
-                    d[n] = b' ';
-                    n += 1;
+                    n = push_byte(&mut d, n, b' ');
                     n = push_hex16(&mut d, n, u32::from(entry.sts1));
-                    d[n] = b' ';
-                    n += 1;
+                    n = push_byte(&mut d, n, b' ');
                     n = push_hex16(&mut d, n, u32::from(entry.sts2));
-                    d[n] = b'\r';
-                    d[n + 1] = b'\n';
-                    n += 2;
+                    n = push_crlf(&mut d, n);
                     send_direct(&d[..n]);
                     index += 1;
                 }
             });
             let mut d = [0u8; 64];
             let mut n = 0;
-            for &b in b"[zt] n=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[zt] n=");
             n = push_dec(&mut d, n, index as u32);
-            for &b in b" dropped=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" dropped=");
             n = push_dec(&mut d, n, dropped);
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            send_direct(&d[..n + 2]);
+            n = push_crlf(&mut d, n);
+            send_direct(&d[..n]);
         }
         b'f' => {
             let mut sector: u32 = 0;
@@ -3190,10 +2746,7 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             let sections = crate::cable_page::sections(&data).max(1);
             let mut d = [0u8; 96];
             let mut n = 0;
-            for &b in b"[cable] sections " {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[cable] sections ");
             let mut page = 0;
             loop {
                 if n >= d.len() - 2 {
@@ -3201,14 +2754,12 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 }
                 let next =
                     crate::cable_page::step(&data, page, 1, &pd_task::CABLE_SVID_STORE);
-                d[n] = b'#';
-                n += 1;
+                n = push_byte(&mut d, n, b'#');
                 // Every raw section between this shown one and the next
                 // is a skipped one.
                 let mut skipped = page + 1;
                 while skipped < sections && skipped != next && n < d.len() - 2 {
-                    d[n] = b'.';
-                    n += 1;
+                    n = push_byte(&mut d, n, b'.');
                     skipped += 1;
                 }
                 if next <= page {
@@ -3216,9 +2767,8 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 }
                 page = next;
             }
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            send_direct(&d[..n + 2]);
+            n = push_crlf(&mut d, n);
+            send_direct(&d[..n]);
         }
         b'K' if cmd == b"K" => {
             pd_task::ask_cable();
@@ -3298,43 +2848,32 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             for half in 0..2u8 {
                 let mut d = [0u8; 64];
                 let mut n = 0;
-                for &b in b"[adc] " {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"[adc] ");
                 for ch in half * 4..half * 4 + 4 {
-                    d[n] = b'c';
-                    d[n + 1] = b'0' + ch;
-                    d[n + 2] = b'=';
-                    n += 3;
+                    n = push_byte(&mut d, n, b'c');
+                    n = push_byte(&mut d, n, b'0' + ch);
+                    n = push_byte(&mut d, n, b'=');
                     match adc::probe_raw(ch) {
                         Some(v) => n = push_dec(&mut d, n, u32::from(v)),
                         None => {
-                            d[n] = b'-';
-                            d[n + 1] = b'-';
-                            n += 2;
+                            n = push_byte(&mut d, n, b'-');
+                            n = push_byte(&mut d, n, b'-');
                         }
                     }
-                    d[n] = b' ';
-                    n += 1;
+                    n = push_byte(&mut d, n, b' ');
                 }
                 if half == 1 {
-                    for &b in b"vr=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"vr=");
                     match adc::read_vref_raw() {
                         Some(v) => n = push_dec(&mut d, n, u32::from(v)),
                         None => {
-                            d[n] = b'-';
-                            d[n + 1] = b'-';
-                            n += 2;
+                            n = push_byte(&mut d, n, b'-');
+                            n = push_byte(&mut d, n, b'-');
                         }
                     }
                 }
-                d[n] = b'\r';
-                d[n + 1] = b'\n';
-                send_direct(&d[..n + 2]);
+                n = push_crlf(&mut d, n);
+                send_direct(&d[..n]);
             }
         }
         // r204: ripple self-test — one CH17 (VREFINT) burst through the
@@ -3374,15 +2913,9 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             let rb = request_bootloader();
             let mut d = [0u8; 64];
             let mut n = 0;
-            for &b in b"[app] bootloader requested rb=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[app] bootloader requested rb=");
             n = push_hex8(&mut d, n, u32::from(rb));
-            for &b in b", rebooting\r\n" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b", rebooting\r\n");
             send_direct(&d[..n]);
             cortex_m::asm::delay(192_000 * 100); // ~100 ms CDC drain
             cortex_m::peripheral::SCB::sys_reset();
@@ -3403,37 +2936,19 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             };
             let mut d = [0u8; 64];
             let mut n = 0;
-            for &b in b"[rec] state=" {
-                d[n] = b;
-                n += 1;
-            }
-            for &b in state {
-                d[n] = b;
-                n += 1;
-            }
-            for &b in b" n=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[rec] state=");
+            n = push_bytes(&mut d, n, state);
+            n = push_bytes(&mut d, n, b" n=");
             n = push_dec(&mut d, n, count);
-            for &b in b" int=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" int=");
             n = push_dec(&mut d, n, rec::interval());
-            for &b in b"s cur=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"s cur=");
             n = push_dec(
                 &mut d,
                 n,
                 crate::rec::REC_FIRST + count / crate::rec::SAMPLES_PER_SECTOR,
             );
-            for &b in b"\r\n" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"\r\n");
             send_direct(&d[..n]);
         }
         b'r' if cmd.starts_with(b"rd ") => {
@@ -3471,30 +2986,18 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 let n_dump = vals[1].min(total - first).min(8192);
                 let mut d = [0u8; 40];
                 let mut w = 0;
-                for &b in b"[rec] dump f=" {
-                    d[w] = b;
-                    w += 1;
-                }
+                w = push_bytes(&mut d, w, b"[rec] dump f=");
                 w = push_dec(&mut d, w, first);
-                for &b in b" n=" {
-                    d[w] = b;
-                    w += 1;
-                }
+                w = push_bytes(&mut d, w, b" n=");
                 w = push_dec(&mut d, w, n_dump);
-                for &b in b"\r\n" {
-                    d[w] = b;
-                    w += 1;
-                }
+                w = push_bytes(&mut d, w, b"\r\n");
                 send_direct(&d[..w]);
                 // 6 records (48 hex chars) per 64-byte line.
                 let mut i = first;
                 while i < first + n_dump {
                     let mut line = [0u8; 64];
                     let mut w = 0;
-                    for &b in b"[rec] d " {
-                        line[w] = b;
-                        w += 1;
-                    }
+                    w = push_bytes(&mut line, w, b"[rec] d ");
                     let per = (first + n_dump - i).min(6);
                     let mut ok = true;
                     for _ in 0..per {
@@ -3515,9 +3018,8 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                         sender.push(b"[rec] ERR read\r\n");
                         break;
                     }
-                    line[w] = b'\r';
-                    line[w + 1] = b'\n';
-                    send_direct(&line[..w + 2]);
+                    w = push_crlf(&mut line, w);
+                    send_direct(&line[..w]);
                 }
             }
         }
@@ -3555,14 +3057,9 @@ fn send_sector_dump(flash: &mut flash::Flash, sector: u32) {
     // f-command before the queued echo could reach the wire.
     let mut d = [0u8; 32];
     let mut n = 0;
-    for &b in b"[flash] sector " {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[flash] sector ");
     n = push_dec(&mut d, n, sector);
-    d[n] = b'\r';
-    d[n + 1] = b'\n';
-    n += 2;
+    n = push_crlf(&mut d, n);
     send_direct(&d[..n]);
 
     // SAFETY: single task; only this command handler touches the buffer.
@@ -3581,19 +3078,14 @@ fn send_sector_dump(flash: &mut flash::Flash, sector: u32) {
         let addr = (sector as usize * flash::SECTOR_SIZE) + li * 16;
         // 6-hex-digit address (no alloc: format! would need it).
         for shift in [20u8, 16, 12, 8, 4, 0] {
-            line[n] = HEX[((addr as u32) >> shift & 0xF) as usize];
-            n += 1;
+            n = push_byte(&mut line, n, HEX[((addr as u32) >> shift & 0xF) as usize]);
         }
-        line[n] = b':';
-        n += 1;
+        n = push_byte(&mut line, n, b':');
         for &b in chunk {
-            line[n] = b' ';
-            n += 1;
+            n = push_byte(&mut line, n, b' ');
             n = push_hex8(&mut line, n, u32::from(b));
         }
-        line[n] = b'\r';
-        line[n + 1] = b'\n';
-        n += 2;
+        n = push_crlf(&mut line, n);
         send_direct(&line[..n]);
     }
 }

@@ -8,6 +8,7 @@
 //! transaction; each transfer spins to completion inside its lease, so the
 //! session's SenderResponseTimer survives even a 31-byte FIFO read).
 
+use crate::console::{push_byte, push_bytes, push_crlf};
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
@@ -489,19 +490,12 @@ fn publish(observation: Observation) {
             if LAST_PSRDY_MV.swap(mv, Ordering::Relaxed) != mv {
                 let mut d = [0u8; 40];
                 let mut n = 0;
-                for &b in b"[pd] psrdy v=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"[pd] psrdy v=");
                 n = crate::push_dec(&mut d, n, u32::from(mv));
-                for &b in b"mV ma=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"mV ma=");
                 n = crate::push_dec(&mut d, n, u32::from(spr.selected_ma.unwrap_or(0)));
-                d[n] = b'\r';
-                d[n + 1] = b'\n';
-                crate::pd_log(&d[..n + 2]);
+                n = push_crlf(&mut d, n);
+                crate::pd_log(&d[..n]);
             }
         }
     }
@@ -516,36 +510,21 @@ fn publish(observation: Observation) {
         if step != 0 && LAST_CABLE_STEP.swap(step, Ordering::Relaxed) != step {
             let mut d = [0u8; 48];
             let mut n = 0;
-            for &b in b"[cable] step=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[cable] step=");
             n = crate::push_dec(&mut d, n, u32::from(step));
-            for &b in b" c=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" c=");
             let cause = spr.map_or(0, |spr| spr.sink_tx_cause);
-            d[n] = if cause.is_ascii_alphabetic() { cause } else { b'-' };
-            n += 1;
-            for &b in b" vc=" {
-                d[n] = b;
-                n += 1;
-            }
-            d[n] = b'0' + u8::from(spr.is_some_and(|spr| spr.vconn_on));
-            n += 1;
-            for &b in b" st0=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_byte(&mut d, n, if cause.is_ascii_alphabetic() { cause } else { b'-' });
+            n = push_bytes(&mut d, n, b" vc=");
+            n = push_byte(&mut d, n, b'0' + u8::from(spr.is_some_and(|spr| spr.vconn_on)));
+            n = push_bytes(&mut d, n, b" st0=");
             n = crate::push_hex8(
                 &mut d,
                 n,
                 u32::from(fusb302_pd::phy::LAST_GATE_STATUS0.load(Ordering::Relaxed)),
             );
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            crate::pd_log(&d[..n + 2]);
+            n = push_crlf(&mut d, n);
+            crate::pd_log(&d[..n]);
         }
     }
     VIEW.boot_step.store(observation.boot_step, Ordering::Relaxed);
@@ -854,28 +833,17 @@ async fn publish_sniff(
 ) {
     let mut head = [0u8; 24];
     let mut n = 0;
-    for &b in b"SNIFF CC" {
-        head[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut head, n, b"SNIFF CC");
     match cc {
         Some(c) => {
-            head[n] = b'0' + c;
-            n += 1;
+            n = push_byte(&mut head, n, b'0' + c);
         }
         None => {
-            head[n] = b'-';
-            n += 1;
+            n = push_byte(&mut head, n, b'-');
         }
     }
-    for &b in rp_label(rp) {
-        head[n] = b;
-        n += 1;
-    }
-    for &b in b" M:" {
-        head[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut head, n, rp_label(rp));
+    n = push_bytes(&mut head, n, b" M:");
     n = crate::push_dec(&mut head, n, log.messages.min(9999));
     head[n] = 0;
     let mut rows = [[0u8; 24]; 7];
@@ -961,19 +929,12 @@ fn sniff_first_done(outcome: u8) {
     }
     let mut d = [0u8; 48];
     let mut n = 0;
-    for &b in b"[pd] sniff first attempt t=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[pd] sniff first attempt t=");
     n = crate::push_dec(&mut d, n, embassy_time::Instant::now().as_millis() as u32);
-    for &b in b" r=" {
-        d[n] = b;
-        n += 1;
-    }
-    d[n] = outcome;
-    d[n + 1] = b'\r';
-    d[n + 2] = b'\n';
-    crate::pd_log(&d[..n + 3]);
+    n = push_bytes(&mut d, n, b" r=");
+    n = push_byte(&mut d, n, outcome);
+    n = push_crlf(&mut d, n);
+    crate::pd_log(&d[..n]);
     SNIFF_FIRST.store(true, Ordering::Release);
 }
 
@@ -1036,14 +997,10 @@ async fn sniff_attempt(waiting: u8) -> Attempt {
         Err(failure) => {
             let mut d = [0u8; 32];
             let mut n = 0;
-            for &b in b"[pd] snapshot FAIL reg=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[pd] snapshot FAIL reg=");
             n = crate::push_hex8(&mut d, n, u32::from(failure.register));
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            crate::pd_log(&d[..n + 2]);
+            n = push_crlf(&mut d, n);
+            crate::pd_log(&d[..n]);
             return Attempt::Fail;
         }
     };
@@ -1106,10 +1063,7 @@ fn log_start_failure<E>(failure: &fusb302_pd::sniffer::StartFailure<E>) {
     let mut d = [0u8; 64];
     let mut n = 0;
     let put = |d: &mut [u8; 64], n: &mut usize, s: &[u8]| {
-        for &b in s {
-            d[*n] = b;
-            *n += 1;
-        }
+        *n = push_bytes(d, *n, s);
     };
     put(&mut d, &mut n, b"[pd] sniff start FAIL e=");
     put(&mut d, &mut n, &[kind]);
@@ -1425,41 +1379,27 @@ async fn listen_attempt(log_fail: bool) -> Listen {
 fn log_offer(caps: &pd_protocol::pd_rx::Advertisements) {
     let mut d = [0u8; 160];
     let mut n = 0;
-    for &b in b"[pd] offer" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[pd] offer");
     for (i, object) in caps.objects.iter().take(usize::from(caps.count)).enumerate() {
         if n + 24 > d.len() {
             break;
         }
-        for &b in b" p" {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b" p");
         n = crate::push_dec(&mut d, n, i as u32 + 1);
-        d[n] = b'=';
-        n += 1;
+        n = push_byte(&mut d, n, b'=');
         if let Some((mv, ma)) = object.fixed {
             n = crate::push_dec(&mut d, n, u32::from(mv));
-            for &b in b"mV" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"mV");
             n = crate::push_dec(&mut d, n, u32::from(ma));
-            for &b in b"mA" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"mA");
         } else {
             for shift in [24u32, 16, 8, 0] {
                 n = crate::push_hex8(&mut d, n, (object.raw >> shift) & 0xFF);
             }
         }
     }
-    d[n] = b'\r';
-    d[n + 1] = b'\n';
-    crate::pd_log(&d[..n + 2]);
+    n = push_crlf(&mut d, n);
+    crate::pd_log(&d[..n]);
 }
 
 fn usb_host() -> bool {
@@ -1499,17 +1439,12 @@ async fn listen() {
                     if last_wait.is_none() {
                         let mut d = [0u8; 48];
                         let mut n = 0;
-                        for &b in b"[pd] listen: wait for source cc=" {
-                            d[n] = b;
-                            n += 1;
-                        }
+                        n = push_bytes(&mut d, n, b"[pd] listen: wait for source cc=");
                         n = crate::push_hex8(&mut d, n, u32::from(cc[0]));
-                        d[n] = b',';
-                        n += 1;
+                        n = push_byte(&mut d, n, b',');
                         n = crate::push_hex8(&mut d, n, u32::from(cc[1]));
-                        d[n] = b'\r';
-                        d[n + 1] = b'\n';
-                        crate::pd_log(&d[..n + 2]);
+                        n = push_crlf(&mut d, n);
+                        crate::pd_log(&d[..n]);
                     }
                     last_wait = Some(cc);
                     Timer::after_millis(100).await;
@@ -1528,21 +1463,11 @@ async fn listen() {
         {
             let mut d = [0u8; 48];
             let mut n = 0;
-            for &b in b"[pd] listen: source on CC" {
-                d[n] = b;
-                n += 1;
-            }
-            d[n] = b'0' + sniffer.selected();
-            n += 1;
-            for &b in b" t=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[pd] listen: source on CC");
+            n = push_byte(&mut d, n, b'0' + sniffer.selected());
+            n = push_bytes(&mut d, n, b" t=");
             n = crate::push_dec(&mut d, n, attach_at.as_millis().min(9_999_999) as u32);
-            for &b in b"ms\r\n" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"ms\r\n");
             crate::pd_log(&d[..n]);
         }
         // A source already there when listening began is the dead-line
@@ -1969,20 +1894,11 @@ async fn session() {
                     diag_fails = diag_fails.saturating_add(1);
                     let mut d = [0u8; 40];
                     let mut n = 0;
-                    for &b in b"[pd] diag FAIL n=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[pd] diag FAIL n=");
                     n = crate::push_dec(&mut d, n, diag_fails);
-                    for &b in b" err=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b" err=");
                     n = crate::push_dec(&mut d, n, u32::from(code));
-                    for &b in b"\r\n" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"\r\n");
                     crate::pd_log(&d[..n]);
                     if diag_fails >= 3 {
                         diag_fails = 0;
@@ -2027,29 +1943,23 @@ async fn session() {
             const HEX: &[u8; 16] = b"0123456789abcdef";
             let mut d = [0u8; 40];
             let mut n = 0;
-            for &b in b"[pd] diag cc=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[pd] diag cc=");
             for &status in &report.status {
-                d[n] = HEX[(status >> 4) as usize];
-                d[n + 1] = HEX[(status & 0xF) as usize];
-                d[n + 2] = b',';
-                n += 3;
+                n = push_byte(&mut d, n, HEX[(status >> 4) as usize]);
+                n = push_byte(&mut d, n, HEX[(status & 0xF) as usize]);
+                n = push_byte(&mut d, n, b',');
             }
             d[n - 1] = b' ';
-            for &b in b"li=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"li=");
             // r145: same meaning as VIEW.listen (traffic seen), not
             // merely "the listen ran".
-            d[n] = b'0'
-                + u8::from(report.listen.is_some_and(|l| l.traffic.is_some()));
-            n += 1;
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            crate::pd_log(&d[..n + 2]);
+            n = push_byte(
+                &mut d,
+                n,
+                b'0' + u8::from(report.listen.is_some_and(|l| l.traffic.is_some())),
+            );
+            n = push_crlf(&mut d, n);
+            crate::pd_log(&d[..n]);
         }
 
         // --- The sink session on the fresh attach: the engine selects the
@@ -2104,27 +2014,15 @@ async fn session() {
                         });
                     let mut d = [0u8; 48];
                     let mut n = 0;
-                    for &b in b"[cable] report s=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"[cable] report s=");
                     n = crate::push_dec(&mut d, n, status);
-                    for &b in b" n=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b" n=");
                     n = crate::push_dec(&mut d, n, count);
-                    for &b in b" rev=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b" rev=");
                     n = crate::push_dec(&mut d, n, rev);
                     // r271: the SOP' Soft_Reset outcome — 0 not sent, 1 no
                     // GoodCRC (no e-marker answered), 2 no Accept, 3 accepted.
-                    for &b in b" sync=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b" sync=");
                     n = crate::push_dec(
                         &mut d,
                         n,
@@ -2135,10 +2033,7 @@ async fn session() {
                             pd_protocol::pd_cable_modes::Sync::Accepted => 3,
                         }),
                     );
-                    for &b in b"\r\n" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"\r\n");
                     crate::pd_log(&d[..n]);
                 }
                 if selection.has_pending() || selection.request_in_flight() {
@@ -2268,18 +2163,11 @@ async fn session() {
                                 }
                                 let mut d = [0u8; 32];
                                 let mut n = 0;
-                                for &b in b"[cable] mode svid=" {
-                                    d[n] = b;
-                                    n += 1;
-                                }
+                                n = push_bytes(&mut d, n, b"[cable] mode svid=");
                                 for shift in [12u16, 8, 4, 0] {
-                                    d[n] = b"0123456789ABCDEF"[((svid >> shift) & 15) as usize];
-                                    n += 1;
+                                    n = push_byte(&mut d, n, b"0123456789ABCDEF"[((svid >> shift) & 15) as usize]);
                                 }
-                                for &b in b"\r\n" {
-                                    d[n] = b;
-                                    n += 1;
-                                }
+                                n = push_bytes(&mut d, n, b"\r\n");
                                 crate::pd_log(&d[..n]);
                             }
                         }
@@ -2499,10 +2387,7 @@ async fn session() {
             let code = error.as_ref().map_or(0, error_code);
             let mut d = [0u8; 48];
             let mut n = 0;
-            for &b in b"[pd] start err=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[pd] start err=");
             n = crate::push_dec(&mut d, n, u32::from(code));
             // r239f probe: WHICH device NAKed and why.
             if let Some(pd_phy::Error::Bus {
@@ -2511,25 +2396,15 @@ async fn session() {
                 source,
             }) = error
             {
-                for &b in b" bus a=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b" bus a=");
                 n = crate::push_hex8(&mut d, n, u32::from(address));
-                for &b in b" r=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b" r=");
                 n = crate::push_hex8(&mut d, n, u32::from(register));
-                for &b in b" src=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b" src=");
                 n = crate::push_dec(&mut d, n, i2c_src_code(source));
             }
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            crate::pd_log(&d[..n + 2]);
+            n = push_crlf(&mut d, n);
+            crate::pd_log(&d[..n]);
         }
         let mut engine_code = 0u16;
         // r154/r159: fresh refusal + DPM debug markers per attempt.
@@ -2656,16 +2531,11 @@ async fn session() {
             if let Some(contract) = trace.borrow().contract.clone() {
                 let mut d = [0u8; 32];
                 let mut n = 0;
-                for &b in b"[pd] rdo=" {
-                    d[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut d, n, b"[pd] rdo=");
                 for shift in [24u32, 16, 8, 0] {
                     n = crate::push_hex8(&mut d, n, (contract.request.0 >> shift) & 0xFF);
                 }
-                d[n] = b'\r';
-                d[n + 1] = b'\n';
-                n += 2;
+                n = push_crlf(&mut d, n);
                 crate::pd_log(&d[..n]);
             }
         }
@@ -2678,14 +2548,9 @@ async fn session() {
         if let Some(caps) = phy.observation.capabilities {
             let mut d = [0u8; 24];
             let mut n = 0;
-            for &b in b"[pd] caps n=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[pd] caps n=");
             n = crate::push_dec(&mut d, n, u32::from(caps.count));
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            n += 2;
+            n = push_crlf(&mut d, n);
             crate::pd_log(&d[..n]);
             // r236: the store now runs LIVE in publish() (a persistent
             // contract never reaches this post-session logging); this
@@ -2699,34 +2564,20 @@ async fn session() {
                 // offer ambiguous by hand.
                 let mut d = [0u8; 48];
                 let mut n = 0;
-                for &b in b"[pd] p" {
-                    d[n] = b;
-                    n += 1;
-                }
-                d[n] = b'1' + i as u8;
-                n += 1;
-                d[n] = b'=';
-                n += 1;
+                n = push_bytes(&mut d, n, b"[pd] p");
+                n = push_byte(&mut d, n, b'1' + i as u8);
+                n = push_byte(&mut d, n, b'=');
                 for shift in [24u32, 16, 8, 0] {
                     n = crate::push_hex8(&mut d, n, (object.raw >> shift) & 0xFF);
                 }
                 if let Some((mv, ma)) = object.fixed {
-                    d[n] = b' ';
-                    n += 1;
+                    n = push_byte(&mut d, n, b' ');
                     n = crate::push_dec(&mut d, n, u32::from(mv));
-                    for &b in b"mV" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"mV");
                     n = crate::push_dec(&mut d, n, u32::from(ma));
-                    for &b in b"mA" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"mA");
                 }
-                d[n] = b'\r';
-                d[n + 1] = b'\n';
-                n += 2;
+                n = push_crlf(&mut d, n);
                 crate::pd_log(&d[..n]);
             }
         }
@@ -2749,61 +2600,34 @@ async fn session() {
             // now as a crash.
             let mut d = [0u8; 160];
             let mut n = 0;
-            for &b in b"[pd] engine code=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b"[pd] engine code=");
             n = crate::push_dec(&mut d, n, u32::from(code));
             if let Some(spr) = phy.observation.spr {
-                for &b in b" w=" {
-                    d[n] = b;
-                    n += 1;
-                }
-                d[n] = b'0' + u8::from(spr.tx_written);
-                n += 1;
-                for &b in b" g=" {
-                    d[n] = b;
-                    n += 1;
-                }
-                d[n] = b'0' + u8::from(spr.tx_goodcrc);
-                n += 1;
-                for &b in b" c=" {
-                    d[n] = b;
-                    n += 1;
-                }
-                d[n] = if spr.sink_tx_cause.is_ascii_alphabetic() {
+                n = push_bytes(&mut d, n, b" w=");
+                n = push_byte(&mut d, n, b'0' + u8::from(spr.tx_written));
+                n = push_bytes(&mut d, n, b" g=");
+                n = push_byte(&mut d, n, b'0' + u8::from(spr.tx_goodcrc));
+                n = push_bytes(&mut d, n, b" c=");
+                let cause = if spr.sink_tx_cause.is_ascii_alphabetic() {
                     spr.sink_tx_cause
                 } else {
                     b'-'
                 };
-                n += 1;
-                for &b in b" r=" {
-                    d[n] = b;
-                    n += 1;
-                }
-                match spr.request_id {
-                    Some(id) => d[n] = b'0' + (id & 7),
-                    None => d[n] = b'-',
-                }
-                n += 1;
+                n = push_byte(&mut d, n, cause);
+                n = push_bytes(&mut d, n, b" r=");
+                let rid = match spr.request_id {
+                    Some(id) => b'0' + (id & 7),
+                    None => b'-',
+                };
+                n = push_byte(&mut d, n, rid);
                 // r154: the phy's last refused-transmission gate
                 // (see fusb302-pd phy.rs LAST_TX_REFUSAL).
-                for &b in b" x=" {
-                    d[n] = b;
-                    n += 1;
-                }
-                d[n] = b'0' + fusb302_pd::phy::LAST_TX_REFUSAL.load(Ordering::Relaxed);
-                n += 1;
+                n = push_bytes(&mut d, n, b" x=");
+                n = push_byte(&mut d, n, b'0' + fusb302_pd::phy::LAST_TX_REFUSAL.load(Ordering::Relaxed));
                 if let Some(timeout) = spr.tx_timeout {
-                    for &b in b" t=1 s1=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b" t=1 s1=");
                     n = crate::push_hex8(&mut d, n, u32::from(timeout.status1));
-                    for &b in b" ia=" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b" ia=");
                     n = crate::push_hex8(&mut d, n, u32::from(timeout.flags));
                 }
             }
@@ -2813,10 +2637,7 @@ async fn session() {
             // own SinkWaitCap-timeout Hard Reset is invisible to x=),
             // d = session wall-clock ms (465 = SinkWaitCap death,
             // 1000+ = the engine HR spiral, instant = begin failure).
-            for &b in b" h=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" h=");
             match phy.observation.rx_last_header {
                 Some(h) => {
                     for shift in [12u16, 8, 4, 0] {
@@ -2824,31 +2645,18 @@ async fn session() {
                     }
                 }
                 None => {
-                    for &b in b"----" {
-                        d[n] = b;
-                        n += 1;
-                    }
+                    n = push_bytes(&mut d, n, b"----");
                 }
             }
-            for &b in b" n=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" n=");
             n = crate::push_dec(&mut d, n, u32::from(phy.observation.rx_packets));
-            for &b in b" s=" {
-                d[n] = b;
-                n += 1;
-            }
-            d[n] = b'0' + u8::from(phy.hard_reset_sent());
-            n += 1;
+            n = push_bytes(&mut d, n, b" s=");
+            n = push_byte(&mut d, n, b'0' + u8::from(phy.hard_reset_sent()));
             // r158: the caps-arrival timestamp (boot_step_ms = the step-5
             // ms from session start) - the hardware race decider: caps
             // late in a ~130 ms session means the charger's announce->HR
             // window beat us; caps early means the engine stalled.
-            for &b in b" m=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" m=");
             n = crate::push_dec(&mut d, n, u32::from(phy.observation.boot_step_ms));
             // r159: the vendored crate's debug markers, straight from the
             // [patch]ed pd-protocol-debug build: f=last fail code (3
@@ -2857,37 +2665,25 @@ async fn session() {
             // target.request ok flag, v=the requested target mV. On the host
             // repro f=0 q=1 g=0 with caps delivered; hardware divergence
             // names the exact predicate.
-            for &b in b" f=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" f=");
             n = crate::push_dec(
                 &mut d,
                 n,
                 u32::from(pd_protocol::pd_spr::DEBUG_LAST_FAIL.load(Ordering::Relaxed)),
             );
-            for &b in b" g=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" g=");
             n = crate::push_dec(
                 &mut d,
                 n,
                 u32::from(pd_protocol::pd_spr::DEBUG_REQ_GATE.load(Ordering::Relaxed)),
             );
-            for &b in b" q=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" q=");
             n = crate::push_dec(
                 &mut d,
                 n,
                 u32::from(pd_protocol::pd_spr::DEBUG_REQ_OK.load(Ordering::Relaxed)),
             );
-            for &b in b" v=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" v=");
             n = crate::push_dec(
                 &mut d,
                 n,
@@ -2898,45 +2694,31 @@ async fn session() {
             // 3 request done); e= Session::transmit entry, p= the pre-TX
             // poll - both as ms after session start (0xffffffff/0 = the
             // step never ran).
-            for &b in b" st=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" st=");
             n = crate::push_dec(
                 &mut d,
                 n,
                 u32::from(pd_protocol::pd_spr::DEBUG_STAGE.load(Ordering::Relaxed)),
             );
-            for &b in b" e=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" e=");
             {
                 let at = fusb302_pd::phy::TX_ENTER_MS.load(Ordering::Relaxed);
                 if at == 0 {
-                    d[n] = b'-';
-                    n += 1;
+                    n = push_byte(&mut d, n, b'-');
                 } else {
                     n = crate::push_dec(&mut d, n, at.wrapping_sub(session_t0_ms));
                 }
             }
-            for &b in b" p=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" p=");
             {
                 let at = fusb302_pd::phy::PRE_TX_MS.load(Ordering::Relaxed);
                 if at == 0 {
-                    d[n] = b'-';
-                    n += 1;
+                    n = push_byte(&mut d, n, b'-');
                 } else {
                     n = crate::push_dec(&mut d, n, at.wrapping_sub(session_t0_ms));
                 }
             }
-            for &b in b" d=" {
-                d[n] = b;
-                n += 1;
-            }
+            n = push_bytes(&mut d, n, b" d=");
             n = crate::push_dec(
                 &mut d,
                 n,
@@ -2945,9 +2727,8 @@ async fn session() {
                     .as_millis()
                     .min(99_999) as u32,
             );
-            d[n] = b'\r';
-            d[n + 1] = b'\n';
-            crate::pd_log(&d[..n + 2]);
+            n = push_crlf(&mut d, n);
+            crate::pd_log(&d[..n]);
         }
         if let Some(failure) = &error {
             let code = error_code(failure);

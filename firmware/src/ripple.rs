@@ -32,6 +32,7 @@
 //! The ratiometric reference is ADC1's own VREFINT read (CH17) before
 //! each burst — simpler than kws-x1's cross-ADC borrow, same idea.
 
+use crate::console::{push_byte, push_bytes, push_crlf};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 
 use embassy_at32::dma::{self, Direction, Request, Unit, Width};
@@ -195,40 +196,21 @@ fn m2m_run() {
     let (src_ref, dst_ref) = unsafe { (&*core::ptr::addr_of!(M2M_SRC), &*core::ptr::addr_of!(M2M_DST)) };
     let mut d = [0u8; 64];
     let mut n = 0;
-    for &b in b"[ripple] m2m d=" {
-        d[n] = b;
-        n += 1;
-    }
-    d[n] = b'0' + u8::from(done);
-    d[n + 1] = b' ';
-    n += 2;
-    for &b in b"cnt=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[ripple] m2m d=");
+    n = push_byte(&mut d, n, b'0' + u8::from(done));
+    n = push_byte(&mut d, n, b' ');
+    n = push_bytes(&mut d, n, b"cnt=");
     n = crate::push_dec(&mut d, n, u32::from(cnt));
-    for &b in b" s0=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b" s0=");
     n = crate::push_hex16(&mut d, n, src_ref[0] >> 16);
     n = crate::push_hex16(&mut d, n, src_ref[0] & 0xFFFF);
-    for &b in b" d0=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b" d0=");
     n = crate::push_hex16(&mut d, n, dst_ref[0] >> 16);
     n = crate::push_hex16(&mut d, n, dst_ref[0] & 0xFFFF);
-    for &b in b" d7=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b" d7=");
     n = crate::push_hex16(&mut d, n, dst_ref[7] >> 16);
     n = crate::push_hex16(&mut d, n, dst_ref[7] & 0xFFFF);
-    for &b in b"\r\n" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"\r\n");
     crate::pd_log(&d[..n]);
 }
 
@@ -407,68 +389,34 @@ fn dump_fail(fail: Fail, samples: &[u16; SAMPLE_COUNT]) {
     };
     let mut d = [0u8; 64];
     let mut n = 0;
-    for &b in b"[ripple] fail " {
-        d[n] = b;
-        n += 1;
-    }
-    for &b in cause {
-        d[n] = b;
-        n += 1;
-    }
-    for &b in b" c2=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[ripple] fail ");
+    n = push_bytes(&mut d, n, cause);
+    n = push_bytes(&mut d, n, b" c2=");
     // Eight hex digits: CTRL2's trigger-enable bits live at bit 20 and
     // above — the r202 4-digit dump hid them and briefly misread as a
     // missing config (c2=0101 was only the register's low half).
     n = crate::push_hex16(&mut d, n, adc.ctrl2().read().bits() >> 16);
     n = crate::push_hex16(&mut d, n, adc.ctrl2().read().bits() & 0xFFFF);
-    for &b in b" sts=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b" sts=");
     n = crate::push_hex8(&mut d, n, adc.sts().read().bits());
-    for &b in b" ch=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b" ch=");
     n = crate::push_hex16(&mut d, n, dma1.channel(0).ctrl().read().bits());
-    for &b in b" cnt=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b" cnt=");
     n = crate::push_dec(&mut d, n, u32::from(dma1.channel(0).dtcnt().read().bits()));
-    for &b in b"\r\n" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"\r\n");
     crate::pd_log(&d[..n]);
 
     let mut d = [0u8; 64];
     let mut n = 0;
-    for &b in b"[ripple] fail sel=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[ripple] fail sel=");
     n = crate::push_hex16(&mut d, n, dma1.dma_src_sel0().read().bits());
-    d[n] = b'/';
-    n += 1;
+    n = push_byte(&mut d, n, b'/');
     n = crate::push_hex16(&mut d, n, dma1.dma_src_sel1().read().bits());
-    for &b in b" s0=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b" s0=");
     n = crate::push_dec(&mut d, n, u32::from(samples[0]));
-    for &b in b" s1023=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b" s1023=");
     n = crate::push_dec(&mut d, n, u32::from(samples[SAMPLE_COUNT - 1]));
-    for &b in b"\r\n" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"\r\n");
     crate::pd_log(&d[..n]);
 }
 
@@ -479,28 +427,16 @@ fn log_dma_wide(channel: &dma::Channel, buffer: *const u32) {
     let ch = dma1.channel(usize::from(DMA_CHANNEL - 1));
     let mut d = [0u8; 64];
     let mut n = 0;
-    for &b in b"[ripple] dma pa=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"[ripple] dma pa=");
     n = crate::push_hex16(&mut d, n, ch.paddr().read().bits() >> 16);
     n = crate::push_hex16(&mut d, n, ch.paddr().read().bits() & 0xFFFF);
-    for &b in b" ma=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b" ma=");
     n = crate::push_hex16(&mut d, n, ch.maddr().read().bits() >> 16);
     n = crate::push_hex16(&mut d, n, ch.maddr().read().bits() & 0xFFFF);
-    for &b in b" sa=" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b" sa=");
     n = crate::push_hex16(&mut d, n, (buffer as u32) >> 16);
     n = crate::push_hex16(&mut d, n, (buffer as u32) & 0xFFFF);
-    for &b in b"\r\n" {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, b"\r\n");
     crate::pd_log(&d[..n]);
 }
 
@@ -740,20 +676,15 @@ pub async fn run() {
 fn log_dec(prefix: &[u8], values: &[u32]) {
     let mut d = [0u8; 64];
     let mut n = 0;
-    for &b in prefix {
-        d[n] = b;
-        n += 1;
-    }
+    n = push_bytes(&mut d, n, prefix);
     for (i, &v) in values.iter().enumerate() {
         if i > 0 {
-            d[n] = b' ';
-            n += 1;
+            n = push_byte(&mut d, n, b' ');
         }
         n = crate::push_dec(&mut d, n, v);
     }
-    d[n] = b'\r';
-    d[n + 1] = b'\n';
-    crate::pd_log(&d[..n + 2]);
+    n = push_crlf(&mut d, n);
+    crate::pd_log(&d[..n]);
 }
 
 /// DMA1 channel 1 completion: feed the HAL's waker (console.rs owns the

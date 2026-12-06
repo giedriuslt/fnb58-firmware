@@ -120,14 +120,9 @@ impl BootLog {
             if self.len == 0 {
                 let mut note = [0u8; 48];
                 let mut n = 0;
-                for &b in b"[log] boot ring sent drop=" {
-                    note[n] = b;
-                    n += 1;
-                }
+                n = push_bytes(&mut note, n, b"[log] boot ring sent drop=");
                 n = push_dec(&mut note, n, self.dropped);
-                note[n] = b'\r';
-                note[n + 1] = b'\n';
-                n += 2;
+                n = push_crlf(&mut note, n);
                 send_direct(&note[..n]);
                 self.flushed = true;
                 return true;
@@ -171,12 +166,19 @@ impl Sender {
     }
 
     pub(crate) fn push(&mut self, line: &[u8]) {
-        if self.qlen == self.queue.len() || line.len() > 128 {
-            return; // backlog or oversize: drop, the next report suffices
+        if self.qlen == self.queue.len() {
+            return; // backlog: drop, the next report suffices
         }
+        // r292: an oversize line is TRUNCATED (CRLF kept) instead of
+        // silently dropped — the head of a long line is still evidence.
         let slot = (self.qhead + self.qlen) % self.queue.len();
         self.queue[slot] = [0; 128];
-        self.queue[slot][..line.len()].copy_from_slice(line);
+        if line.len() <= 128 {
+            self.queue[slot][..line.len()].copy_from_slice(line);
+        } else {
+            let n = push_bytes(&mut self.queue[slot], 0, &line[..126]);
+            push_crlf(&mut self.queue[slot], n);
+        }
         self.qlen += 1;
     }
 
@@ -213,8 +215,60 @@ impl Sender {
     }
 }
 
+// --- r292: truncating line builders -------------------------------------
+//
+// Every console line is hand-assembled into a fixed stack buffer. Before
+// r292 each byte went in with a bare `d[n] = b; n += 1;` and a too-small
+// buffer (a longer label, a wider number, an echoed command) panicked
+// with an index-out-of-bounds — the panic handler then halted the board.
+// All writers below are total: bytes that do not fit are DROPPED, the
+// returned position never exceeds `buf.len()`, so `&buf[..pos]` is always
+// a valid slice. A truncated line still ends in CRLF (push_crlf overwrites
+// the last two bytes when the buffer is full), so it prints as its own
+// console line instead of gluing onto the next one.
+
+/// Append one byte if it fits; returns the new position (<= buf.len()).
+#[inline]
+pub(crate) fn push_byte(buf: &mut [u8], pos: usize, b: u8) -> usize {
+    if pos < buf.len() {
+        buf[pos] = b;
+        pos + 1
+    } else {
+        pos.min(buf.len())
+    }
+}
+
+/// Append as much of `s` as fits. A literal that ends in CRLF keeps its
+/// CRLF even when its body is cut (the line stays a line).
+pub(crate) fn push_bytes(buf: &mut [u8], pos: usize, s: &[u8]) -> usize {
+    let pos = pos.min(buf.len());
+    let room = buf.len() - pos;
+    if s.len() <= room {
+        buf[pos..pos + s.len()].copy_from_slice(s);
+        return pos + s.len();
+    }
+    buf[pos..].copy_from_slice(&s[..room]);
+    if s.ends_with(b"\r\n") {
+        push_crlf(buf, buf.len())
+    } else {
+        buf.len()
+    }
+}
+
+/// Terminate the line with CRLF. If there is no room, the last two bytes
+/// are overwritten so a truncated line still ends the console line.
+pub(crate) fn push_crlf(buf: &mut [u8], pos: usize) -> usize {
+    if buf.len() < 2 {
+        return pos.min(buf.len());
+    }
+    let p = pos.min(buf.len() - 2);
+    buf[p] = b'\r';
+    buf[p + 1] = b'\n';
+    p + 2
+}
+
 /// Append decimal representation of `v` to `buf` at `pos`, returning the
-/// new position (uncapped by design; callers size buffers generously).
+/// new position. r292: truncating (digits past the end are dropped).
 pub(crate) fn push_dec(buf: &mut [u8], pos: usize, v: u32) -> usize {
     let mut tmp = [0u8; 10];
     let mut n = 0;
@@ -231,18 +285,16 @@ pub(crate) fn push_dec(buf: &mut [u8], pos: usize, v: u32) -> usize {
     }
     let mut p = pos;
     for k in (0..n).rev() {
-        buf[p] = tmp[k];
-        p += 1;
+        p = push_byte(buf, p, tmp[k]);
     }
     p
 }
 
-/// Append `v` as two lowercase hex digits.
+/// Append `v` as two lowercase hex digits (truncating).
 pub(crate) fn push_hex8(buf: &mut [u8], pos: usize, v: u32) -> usize {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    buf[pos] = HEX[((v >> 4) & 0xF) as usize];
-    buf[pos + 1] = HEX[(v & 0xF) as usize];
-    pos + 2
+    let pos = push_byte(buf, pos, HEX[((v >> 4) & 0xF) as usize]);
+    push_byte(buf, pos, HEX[(v & 0xF) as usize])
 }
 
 /// r200: four hex digits — a full 16-bit register (push_hex8 prints
@@ -422,19 +474,11 @@ fn SysTick() {
         if seq != 0 && seq == last && !WATCH_FIRED.swap(true, Ordering::Relaxed) {
             let mut d = [0u8; 40];
             let mut w = 0;
-            for &b in b"[watch] main=" {
-                d[w] = b;
-                w += 1;
-            }
+            w = push_bytes(&mut d, w, b"[watch] main=");
             w = push_dec(&mut d, w, u32::from(MAIN_STAGE.load(Ordering::Relaxed)));
-            for &b in b" pd=" {
-                d[w] = b;
-                w += 1;
-            }
+            w = push_bytes(&mut d, w, b" pd=");
             w = push_dec(&mut d, w, u32::from(PD_STAGE.load(Ordering::Relaxed)));
-            d[w] = b'\r';
-            d[w + 1] = b'\n';
-            w += 2;
+            w = push_crlf(&mut d, w);
             unsafe {
                 fnb58_usb_send(d.as_ptr(), w as u16);
             }
@@ -577,19 +621,12 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     if let Some(location) = info.location() {
         let mut d = [0u8; 96];
         let mut w = 0;
-        for &b in b"[panic] " {
-            d[w] = b;
-            w += 1;
-        }
+        w = push_bytes(&mut d, w, b"[panic] ");
         // Keep the tail of long workspace paths.
         let file = location.file().as_bytes();
         let file = &file[file.len().saturating_sub(70)..];
-        for &b in file {
-            d[w] = b;
-            w += 1;
-        }
-        d[w] = b':';
-        w += 1;
+        w = push_bytes(&mut d, w, file);
+        w = push_byte(&mut d, w, b':');
         let mut digits = [0u8; 6];
         let mut t = 0;
         let mut line_no = location.line();
@@ -600,12 +637,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         }
         while t > 0 {
             t -= 1;
-            d[w] = digits[t];
-            w += 1;
+            w = push_byte(&mut d, w, digits[t]);
         }
-        d[w] = b'\r';
-        d[w + 1] = b'\n';
-        w += 2;
+        w = push_crlf(&mut d, w);
         // r163: retry like send_direct — a boot-time panic fires before
         // the host opens the port, and the single send was silently
         // lost, leaving every halt unexplained.
@@ -630,35 +664,21 @@ unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
     let cfsr = core::ptr::read_volatile(0xE000ED28u32 as *const u32);
     let mut d = [0u8; 64];
     let mut w = 0;
-    for &b in b"[fault] pc=" {
-        d[w] = b;
-        w += 1;
-    }
+    w = push_bytes(&mut d, w, b"[fault] pc=");
     for shift in [24u32, 16, 8, 0] {
         w = push_hex8(&mut d, w, (pc >> shift) & 0xFF);
     }
-    for &b in b" lr=" {
-        d[w] = b;
-        w += 1;
-    }
+    w = push_bytes(&mut d, w, b" lr=");
     for shift in [24u32, 16, 8, 0] {
         w = push_hex8(&mut d, w, (lr >> shift) & 0xFF);
     }
-    for &b in b" cfsr=" {
-        d[w] = b;
-        w += 1;
-    }
+    w = push_bytes(&mut d, w, b" cfsr=");
     for shift in [24u32, 16, 8, 0] {
         w = push_hex8(&mut d, w, (cfsr >> shift) & 0xFF);
     }
-    for &b in b" stage=" {
-        d[w] = b;
-        w += 1;
-    }
+    w = push_bytes(&mut d, w, b" stage=");
     w = push_dec(&mut d, w, u32::from(dbg_last_stage()));
-    d[w] = b'\r';
-    d[w + 1] = b'\n';
-    w += 2;
+    w = push_crlf(&mut d, w);
     for _ in 0..50_000 {
         if unsafe { fnb58_usb_send(d.as_ptr(), w as u16) } == 0 {
             break;

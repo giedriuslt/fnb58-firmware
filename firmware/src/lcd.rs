@@ -12,6 +12,7 @@
 //! polling, executor-blocking like the C driver was; 12 MHz SCK is
 //! ~0.7 us/byte).
 
+use crate::console::{push_byte, push_bytes, push_crlf};
 use crate::console;
 use embassy_at32::gpio::{AlternatePin, Drive, OutputPin, Port};
 use embassy_at32::spi::{Divider, Mode, Spi};
@@ -101,19 +102,14 @@ impl Lcd {
         self.capture_n += 1;
         let mut d = [0u8; 32];
         let mut n = 0;
-        for &b in b"F " {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b"F ");
         for v in [x0, y0, x1, y1] {
             n = console::push_dec(&mut d, n, u32::from(v));
-            d[n] = b' ';
-            n += 1;
+            n = push_byte(&mut d, n, b' ');
         }
         n = console::push_hex16(&mut d, n, u32::from(color));
-        d[n] = b'\r';
-        d[n + 1] = b'\n';
-        crate::console::send_direct(&d[..n + 2]);
+        n = push_crlf(&mut d, n);
+        crate::console::send_direct(&d[..n]);
     }
 
     /// r223: stream one glyph primitive (`C x y s <fg4> <bg4> <hh>`) —
@@ -126,28 +122,20 @@ impl Lcd {
         self.capture_n += 1;
         let mut d = [0u8; 32];
         let mut n = 0;
-        for &b in b"C " {
-            d[n] = b;
-            n += 1;
-        }
+        n = push_bytes(&mut d, n, b"C ");
         for v in [x, y] {
             n = console::push_dec(&mut d, n, u32::from(v));
-            d[n] = b' ';
-            n += 1;
+            n = push_byte(&mut d, n, b' ');
         }
         n = console::push_dec(&mut d, n, u32::from(scale));
-        d[n] = b' ';
-        n += 1;
+        n = push_byte(&mut d, n, b' ');
         n = console::push_hex16(&mut d, n, u32::from(fg));
-        d[n] = b' ';
-        n += 1;
+        n = push_byte(&mut d, n, b' ');
         n = console::push_hex16(&mut d, n, u32::from(bg));
-        d[n] = b' ';
-        n += 1;
+        n = push_byte(&mut d, n, b' ');
         n = console::push_hex8(&mut d, n, u32::from(ch));
-        d[n] = b'\r';
-        d[n + 1] = b'\n';
-        crate::console::send_direct(&d[..n + 2]);
+        n = push_crlf(&mut d, n);
+        crate::console::send_direct(&d[..n]);
     }
 
     /// Integer square root (corner radii and dot radii are single
@@ -542,9 +530,8 @@ impl Lcd {
                 } else {
                     bg
                 };
-                buf[i] = (color >> 8) as u8;
-                buf[i + 1] = color as u8;
-                i += 2;
+                i = push_byte(&mut buf, i, (color >> 8) as u8);
+                i = push_byte(&mut buf, i, color as u8);
             }
         }
 
