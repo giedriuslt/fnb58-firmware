@@ -140,10 +140,10 @@ pub fn init() {
 
 /// r201: bring up ADC3 for the D+/D− taps — the same one-shot
 /// software-trigger pattern as ADC1, on its own register set. No lock:
-/// only one context ever reads taps — the QC task (qc_task and its
-/// afc_phy sampler) in console mode, or the PC-link report loop in
-/// main.rs (r293), where the QC task never spawns — and ADC1's bursts
-/// cannot reach these registers.
+/// only the QC task's single context reads taps (qc_task and its
+/// afc_phy sampler) — in both USB modes since r295; the PC-link stream
+/// takes the QC task's published DP_MV/DM_MV instead of reading ADC3 —
+/// and ADC1's bursts cannot reach these registers.
 /// PA2/PA3 also move to true analog mode here (they sampled fine as
 /// floating digital inputs, but analog mode removes the Schmitt
 /// trigger's loading).

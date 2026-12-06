@@ -87,7 +87,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r294";
+const BUILD: &[u8] = b"r295";
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -101,6 +101,98 @@ use embassy_time::with_timeout;
 // The cortex_m_rt::interrupt attribute macro expands references to the
 // device's `interrupt` module — bring it into scope for the handlers.
 use embassy_at32::pac::at32f403a::interrupt;
+
+// --- the TPA626 meter on the shared I2C1 bus (INA226 protocol) ---
+use embedded_hal_async::i2c::Operation;
+use embedded_hal_async::i2c::I2c as _;
+
+async fn tpa_write(bus: &mut embassy_at32::i2c::I2c, reg: u8, val: u16) -> Result<(), embassy_at32::i2c::Error> {
+    let mut wr = [reg, (val >> 8) as u8, val as u8];
+    bus.transaction(0x40, &mut [Operation::Write(&mut wr)]).await
+}
+async fn tpa_read(bus: &mut embassy_at32::i2c::I2c, reg: u8) -> Result<u16, embassy_at32::i2c::Error> {
+    let mut reg_buf = [reg];
+    let mut buf = [0u8; 2];
+    bus.transaction(
+        0x40,
+        &mut [Operation::Write(&mut reg_buf), Operation::Read(&mut buf)],
+    )
+    .await?;
+    Ok(((buf[0] as u16) << 8) | buf[1] as u16)
+}
+
+/// r295: the OpenFNB58 stream (PC-link mode, r134 protocol), now a task
+/// beside the normal UI instead of a separate UI loop. 25 reports/s of
+/// `AA 04` + 4 x 15-byte samples: voltage u32/100000 V, current
+/// u32/100000 A, D+ u16/1000 V, D- u16/1000 V, unknown u8 (0), temp
+/// u16/10 C.
+///
+/// Samples: one meter read per 10 ms tick (100/s), through the applied
+/// calibration at the register's native resolution — the same
+/// calibration the screen uses (settings::applied, loaded by the normal
+/// boot). While pd_task::BUSY (a PD exchange's answer window) the tick
+/// repeats the previous sample instead of taking the shared bus, the
+/// main loop meter's own gate. D+/D- come from the QC task's published
+/// taps (qc_task::DP_MV/DM_MV, 20 Hz): ADC3 has no lock, so the QC task
+/// stays its only reader. Temperature: one internal-sensor read per
+/// report (ADC1, locked). Host commands (INIT1/INIT2/POLL) are
+/// CRC-checked and drained, not acted on — the stream runs from
+/// enumeration.
+#[embassy_executor::task]
+async fn pc_link_stream() {
+    let mut report = [0u8; 64];
+    report[0] = 0xAA;
+    report[1] = 0x04;
+    let mut temp_deci: u16 = 0;
+    let (mut uv, mut ua): (i64, i64) = (0, 0);
+    let mut slot = 0usize;
+    let mut cmd = [0u8; 64];
+    let mut ticker = embassy_time::Ticker::every(Duration::from_millis(10));
+    loop {
+        ticker.next().await;
+        if !pd_task::BUSY.load(Ordering::Relaxed) {
+            let mut guard = pd_task::BUS.lock().await;
+            if let Some(bus) = guard.0.as_mut()
+                && let (Ok(v), Ok(i)) = (tpa_read(bus, 0x02).await, tpa_read(bus, 0x04).await)
+            {
+                let cal = settings::applied();
+                uv = cal.microvolts(v);
+                ua = cal.microamps(i);
+            }
+        }
+        let off = 2 + slot * 15;
+        report[off..off + 4].copy_from_slice(&((uv.max(0) / 10) as u32).to_le_bytes()); // V * 100000
+        let amps_100k = if ua > 0 { (ua / 10) as u32 } else { 0 };
+        report[off + 4..off + 8].copy_from_slice(&amps_100k.to_le_bytes()); // A * 100000
+        let dp = qc_task::DP_MV.load(Ordering::Relaxed);
+        let dm = qc_task::DM_MV.load(Ordering::Relaxed);
+        report[off + 8..off + 10].copy_from_slice(&dp.to_le_bytes()); // D+ V * 1000
+        report[off + 10..off + 12].copy_from_slice(&dm.to_le_bytes()); // D- V * 1000
+        // off + 12: the unknown byte, a 0 sentinel (never written).
+        slot += 1;
+        if slot == 4 {
+            slot = 0;
+            if let Some(t) = adc::read_temp_deci() {
+                temp_deci = t.clamp(0, 6553) as u16;
+            }
+            for s in 0..4 {
+                let off = 2 + s * 15;
+                report[off + 13..off + 15].copy_from_slice(&temp_deci.to_le_bytes());
+            }
+            // Retry for one busy cycle, then drop: at 25 Hz a lost
+            // report costs 40 ms of the stream, stalling costs more.
+            for _ in 0..2 {
+                if unsafe { fnb58_hid_tx(report.as_ptr()) } == 0 {
+                    break;
+                }
+            }
+        }
+        // Drain host commands. INIT1/INIT2/POLL/trigger all find the
+        // stream already running, so none is acted on (r134); the
+        // CRC-8 check (crc8_fnb58) only mattered for the old LCD tallies.
+        while unsafe { fnb58_hid_rx(cmd.as_mut_ptr()) } == 64 {}
+    }
+}
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
@@ -157,6 +249,12 @@ async fn main(spawner: Spawner) {
     // 0x83/0x03, 64-byte reports) instead of the CDC console. The
     // console stays the default — no button, no change. BACK = PB9,
     // to-GND switch with an internal pull-up.
+    // r295: the mode changes ONLY the USB personality. The boot below is
+    // the normal one (settings + calibration, every screen and button,
+    // the PD/QC/ripple tasks, energy, REC); the OpenFNB58 stream runs
+    // in its own task (pc_link_stream) next to the normal UI. The CDC
+    // console (commands, log lines) is absent while HID is enumerated.
+    // BACK held also skips a stored passthrough boot (r264), as before.
     let pc_link = {
         use embassy_at32::gpio::{InputPin, Port};
         let back = unsafe { InputPin::new_pull_up(Port::B, 9).expect("PB9 claim") };
@@ -170,240 +268,6 @@ async fn main(spawner: Spawner) {
         }
         held
     };
-
-    if pc_link {
-        // I2C1 up for the TPA626 meter only — NO PD task: the OK press
-        // that selected this mode must not trigger a PD session, and
-        // the PC link is a data stream, not a trigger (r120 safe mode).
-        {
-            use embassy_at32::gpio::{AlternatePin, Drive, Port};
-            use embassy_at32::i2c::{I2c, Speed};
-            let _scl = unsafe { AlternatePin::new_open_drain(Port::B, 6, Drive::Moderate) };
-            let _sda = unsafe { AlternatePin::new_open_drain(Port::B, 7, Drive::Moderate) };
-            let i2c = unsafe { I2c::new_i2c1(clocks.pclk1_hz, Speed::Standard) };
-            // r254: the I2C driver's trace — time it from the bus's
-            // creation (the AFC PHY starts the same counter when its task
-            // runs; twice is harmless) and apply the timing knob (console
-            // 'y', kept in the battery domain). Trace builds only.
-            #[cfg(feature = "i2c-trace")]
-            {
-                embassy_at32::i2c::trace::enable_cycle_counter();
-                let delay = console::dbg_i2c_delay();
-                embassy_at32::i2c::trace::set_start_delay(u32::from(delay));
-                let mut d = [0u8; 40];
-                let mut n = 0;
-                n = push_bytes(&mut d, n, b"[i2c] start delay=");
-                n = push_dec(&mut d, n, u32::from(delay));
-                n = push_crlf(&mut d, n);
-                console::boot_log().push(&d[..n]);
-            }
-            let mut guard = pd_task::BUS.lock().await;
-            *guard = pd_task::BusCell(i2c.ok());
-        }
-
-        // USB as the FNB58 vendor HID device (fnb58_hid.c).
-        unsafe {
-            cortex_m::peripheral::NVIC::unmask(interrupt::USBFS_L_CAN1_RX0);
-            cortex_m::peripheral::NVIC::unmask(interrupt::USBFS_H_CAN1_TX);
-            fnb58_usb_init_hid();
-        }
-        for _ in 0..30 {
-            if unsafe { fnb58_usb_configured() } == 1 {
-                break;
-            }
-            Timer::after_millis(100).await;
-        }
-
-        // The mode is visible and audible on the device as well: the
-        // power screen with a PC-LINK status line, a higher boot beep
-        // than the console's 500 Hz.
-        let mut buzzer = unsafe { buzzer::Buzzer::new() };
-        let spi = unsafe {
-            embassy_at32::spi::Spi::new_spi2(
-                embassy_at32::spi::Mode::Mode0,
-                embassy_at32::spi::Divider::Div4,
-            )
-        };
-        let mut lcd = unsafe { lcd::Lcd::new(spi) };
-        lcd.init().await;
-        let mut ui = Ui::new();
-        ui.enter(&mut lcd, Screen::Power).await;
-        buzzer.buzz(700, 60);
-        // r294: buttons in PC-link mode — OK resets the session peaks
-        // (the console overview's OK). BACK, held through boot to pick
-        // this mode, stays muted until its first release (r265).
-        let mut btns = buttons::Buttons::new();
-
-        // TPA626 streaming config: no averaging, 588 us conversions —
-        // every 10 ms sample is fresh (the console's power screen uses
-        // AVG=64, which refreshes only ~7x/s). Same calibration.
-        {
-            let mut guard = pd_task::BUS.lock().await;
-            if let Some(bus) = guard.0.as_mut() {
-                let _ = tpa_write(bus, 0x00, 0x0337).await; // AVG=1, 588us+588us, cont
-                // r221b: CAL=2048 — one current-register count = 2.5 uV of
-                // shunt = 250 uA through the user-confirmed 10 mOhm (2x20
-                // mOhm parallel), so the register spans +/-8.19 A = the
-                // 0-7 A range (r46's CAL=10240 capped it at 1.638 A).
-                let cal: u16 = (5_120_000u32 / 2500u32) as u16; // 10 mOhm, 250 uA LSB
-                let _ = tpa_write(bus, 0x05, cal).await;
-            }
-        }
-
-        // OpenFNB58 stream: 25 reports/s of AA 04 + 4 x 15-byte samples
-        // (voltage u32/100000 V, current u32/100000 A, D+ u16/1000 V,
-        // D- u16/1000 V, unknown u8, temp u16/10 C). V/A come from the
-        // TPA626, temperature from the internal sensor (refreshed every
-        // report), D+/D- from the ADC3 line taps (PA3/PA2, r201; read
-        // every sample, r293). The unknown byte stays a 0 sentinel.
-        let mut report = [0u8; 64];
-        report[0] = 0xAA;
-        report[1] = 0x04;
-        // Tenths of a degree C (the report field's own unit); None reads
-        // keep the previous value.
-        let mut temp_deci: u16 = 0;
-        // r293: D+/D- in mV (the report field's own unit, u16/1000 V);
-        // None reads keep the previous value, like the temperature.
-        // ADC3 has no lock: this loop is its only reader in PC-link
-        // mode (the QC task never spawns here).
-        let (mut dp_mv, mut dm_mv): (u16, u16) = (0, 0);
-        let mut slot = 0usize;
-        let mut lcd_tick = 0u32;
-        // Command tallies, shown on the LCD status line: whether the
-        // host's INIT1/INIT2/POLL reports actually reach the device.
-        let (mut n_init1, mut n_init2, mut n_poll) = (0u32, 0u32, 0u32);
-        let mut cmd = [0u8; 64];
-        let mut ticker = embassy_time::Ticker::every(Duration::from_millis(10));
-        // First paint: the mode is on screen before the host connects.
-        // r294: in the hint bar's slot (Ui::draw_status), which the
-        // overview's console hint would otherwise occupy.
-        ui.draw_status(&mut lcd, b"PC LINK").await;
-        loop {
-            ticker.next().await;
-            if let Some((buttons::OK, true)) = btns.poll() {
-                qc_task::reset_peaks();
-                buzzer.buzz(1000, 20);
-            }
-            // One meter sample into the next report slot, through the
-            // applied calibration at the register's native resolution
-            // (r221; the display conversions truncate 1.25 mV steps to
-            // 1 mV and 50 µA steps to 1 mA — the report keeps 10 µV /
-            // 100 µA fields).
-            let (uv, ia) = {
-                let mut guard = pd_task::BUS.lock().await;
-                match guard.0.as_mut() {
-                    Some(bus) => match (tpa_read(bus, 0x02).await, tpa_read(bus, 0x04).await) {
-                        (Ok(v), Ok(i)) => {
-                            let cal = settings::applied();
-                            (cal.microvolts(v), cal.microamps(i))
-                        }
-                        _ => (0, 0),
-                    },
-                    None => (0, 0),
-                }
-            };
-            let off = 2 + slot * 15;
-            report[off..off + 4].copy_from_slice(&((uv / 10) as u32).to_le_bytes()); // V * 100000
-            let amps_100k = if ia > 0 { (ia / 10) as u32 } else { 0 };
-            report[off + 4..off + 8].copy_from_slice(&amps_100k.to_le_bytes()); // A * 100000
-            // r293: D+ / D- (off+8..off+12, u16 LE mV) live from the
-            // ADC3 taps, one 4-sample read each per meter sample. The
-            // unknown byte (off+12) stays a 0 sentinel (buffer starts
-            // zeroed, never rewritten).
-            if let Some(mv) = adc::read_line_mv(3) {
-                dp_mv = mv;
-            }
-            if let Some(mv) = adc::read_line_mv(2) {
-                dm_mv = mv;
-            }
-            report[off + 8..off + 10].copy_from_slice(&dp_mv.to_le_bytes()); // D+ V * 1000
-            report[off + 10..off + 12].copy_from_slice(&dm_mv.to_le_bytes()); // D- V * 1000
-            slot += 1;
-            if slot == 4 {
-                slot = 0;
-                // Temperature: one sensor read per report, stamped into
-                // all four samples (u16 LE, tenths of a degree C).
-                if let Some(t) = adc::read_temp_deci() {
-                    temp_deci = t.clamp(0, 6553) as u16;
-                }
-                for s in 0..4 {
-                    let off = 2 + s * 15;
-                    report[off + 13..off + 15].copy_from_slice(&temp_deci.to_le_bytes());
-                }
-                // Retry for one busy cycle, then drop: at 25 Hz a lost
-                // report costs 40 ms of the stream, stalling costs more.
-                for _ in 0..2 {
-                    if unsafe { fnb58_hid_tx(report.as_ptr()) } == 0 {
-                        break;
-                    }
-                }
-            }
-
-            // Host commands (INIT1/INIT2/POLL/trigger). The stream runs
-            // from enumeration, so every one of them finds the device
-            // already doing what it asks — they are counted, not acted
-            // on. CRC-8: poly 0x39, init 0x42 over bytes 1..62 vs 63.
-            if unsafe { fnb58_hid_rx(cmd.as_mut_ptr()) } == 64
-                && cmd[0] == 0xAA
-                && crc8_fnb58(&cmd[1..63]) == cmd[63]
-            {
-                match cmd[1] {
-                    0x81 => n_init1 += 1,
-                    0x82 => n_init2 += 1,
-                    0x83 => n_poll += 1,
-                    _ => {}
-                }
-            }
-
-            // Live LCD values, ~4 Hz, from the latest sample (the
-            // protocol field scales convert straight back to mV/uA),
-            // plus the PC-LINK status line: die temperature (the same
-            // value the reports carry) and the host command tallies.
-            // Fixed-width 31-char line (spaces then NUL at the end) at
-            // scale 1 so the ~30-char worst case fits the 320px screen
-            // and every overdraw erases ghosts, like ui.rs Line12::pad.
-            lcd_tick += 1;
-            if lcd_tick % 25 == 0 {
-                // Live LCD values from the calibrated sample. r294: the
-                // overview (r224+) takes mV, mA and mW — the console's
-                // cal.millivolts / cal.milliamps units — so the sample's
-                // µA scale down here (passing µA showed the current and
-                // its MAX 1000x and overflowed the 7-cell field).
-                let mv = (uv / 1000) as u32;
-                let ma = (ia / 1000) as i32;
-                let mw = ((mv as i64 * ma as i64) / 1000) as i32;
-                qc_task::observe_peak(mv, ma, mw);
-                // r294: the overview's D+/D- card reads the QC task's
-                // published taps; that task never runs here, so publish
-                // this loop's own reads.
-                qc_task::DP_MV.store(dp_mv, core::sync::atomic::Ordering::Relaxed);
-                qc_task::DM_MV.store(dm_mv, core::sync::atomic::Ordering::Relaxed);
-                ui.draw_power(&mut lcd, mv, ma, mw).await;
-                // r294: the PC-LINK status line REPLACES the hint bar
-                // (y 225..238, scale 2, 26 cells). The old line drew at
-                // y 224 scale 1 straight over the r278 hint bar, in
-                // lowercase the font has no glyphs for ("r239 ... i1=
-                // p=") — the garbage at the foot of the screen. Glyphs
-                // used here: A-Z 0-9 . : space. temp_deci is clamped
-                // to 0..6553 (never negative). Worst case
-                // "PC 655.3C I:999 999 P:999" = 25 cells.
-                let mut line = [b' '; 26];
-                let mut w = 0;
-                w = push_bytes(&mut line, w, b"PC ");
-                let t = u32::from(temp_deci);
-                w = push_dec(&mut line, w, t / 10);
-                w = push_byte(&mut line, w, b'.');
-                w = push_byte(&mut line, w, b'0' + (t % 10) as u8);
-                w = push_bytes(&mut line, w, b"C I:");
-                w = push_dec(&mut line, w, n_init1 % 1000);
-                w = push_byte(&mut line, w, b' ');
-                w = push_dec(&mut line, w, n_init2 % 1000);
-                w = push_bytes(&mut line, w, b" P:");
-                w = push_dec(&mut line, w, n_poll % 1000);
-                ui.draw_status(&mut lcd, &line[..w]).await;
-            }
-        }
-    }
 
     // --- r138: the PD session starts AT BOOT, before USB ---
     // The charger is still announcing its capabilities for ~10 s after
@@ -484,9 +348,14 @@ async fn main(spawner: Spawner) {
         cortex_m::peripheral::NVIC::unmask(interrupt::USBFS_H_CAN1_TX);
     }
 
-    // Vendor USB init (CDC class).
-    unsafe {
-        fnb58_usb_init();
+    // Vendor USB init: the CDC console, or (r295, BACK held) the FNB58
+    // HID measurement interface. console::USB_HID turns every CDC send
+    // into a no-op first, so no log path waits on an absent endpoint.
+    if pc_link {
+        console::USB_HID.store(true, Ordering::Relaxed);
+        unsafe { fnb58_usb_init_hid() };
+    } else {
+        unsafe { fnb58_usb_init() };
     }
 
     // r138: no USB wait. Enumeration proceeds in the USB interrupts while
@@ -679,27 +548,18 @@ async fn main(spawner: Spawner) {
     // r121: boot beep — audible confirmation of the PA8 buzzer (pin 29).
     // r138: dwell cut 1500 -> 300 ms; the loop (and so the boot-log flush)
     // starts that much sooner, and ui.enter below redraws anyway.
-    buzzer.buzz(500, 30);
+    // r295: PC-link keeps its own higher beep (r134's 700 Hz) so the
+    // mode is audible at plug-in.
+    if pc_link {
+        buzzer.buzz(700, 60);
+    } else {
+        buzzer.buzz(500, 30);
+    }
     Timer::after_millis(300).await;
 
     // --- the meter leases the shared I2C1 bus per read (r113) ---
-    use embedded_hal_async::i2c::Operation;
-    use embedded_hal_async::i2c::I2c as _;
-
-    async fn tpa_write(bus: &mut embassy_at32::i2c::I2c, reg: u8, val: u16) -> Result<(), embassy_at32::i2c::Error> {
-        let mut wr = [reg, (val >> 8) as u8, val as u8];
-        bus.transaction(0x40, &mut [Operation::Write(&mut wr)]).await
-    }
-    async fn tpa_read(bus: &mut embassy_at32::i2c::I2c, reg: u8) -> Result<u16, embassy_at32::i2c::Error> {
-        let mut reg_buf = [reg];
-        let mut buf = [0u8; 2];
-        bus.transaction(
-            0x40,
-            &mut [Operation::Write(&mut reg_buf), Operation::Read(&mut buf)],
-        )
-        .await?;
-        Ok(((buf[0] as u16) << 8) | buf[1] as u16)
-    }
+    // (tpa_read / tpa_write live at module scope since r295: the
+    // PC-link stream task reads the meter too.)
 
     // Identify + configure the TPA626 (INA226 protocol).
     {
@@ -720,14 +580,25 @@ async fn main(spawner: Spawner) {
                 }
                 Err(_) => say(b"[meter] rust i2c read FAIL\r\n"),
             }
-            let _ = tpa_write(bus, 0x00, 0x4897).await; // AVG=64, cont
-            // r221b: CAL=2048 — see the PC-link write above; the register
-            // spans +/-8.19 A through the confirmed 10 mOhm (0-7 A range).
+            // r295: PC-link streams 100 samples/s, so it keeps r134's
+            // streaming config (0x0337: AVG=4, VBUS 1.1 ms, shunt 4.2 ms,
+            // continuous — a fresh result every ~21 ms) instead of AVG=64
+            // (~140 ms per result, which the stream would only repeat).
+            // The screen reads the same registers, so its values are less
+            // smoothed in this mode.
+            let config = if pc_link { 0x0337 } else { 0x4897 }; // else AVG=64, cont
+            let _ = tpa_write(bus, 0x00, config).await;
+            // r221b: CAL=2048 — the register spans +/-8.19 A through the
+            // confirmed 10 mOhm (0-7 A range).
             let cal: u16 = (5_120_000u32 / 2500u32) as u16; // 10 mOhm, 250 uA LSB
             let _ = tpa_write(bus, 0x05, cal).await;
         }
     }
     say(b"[meter] rust tpa configured\r\n");
+    // r295: the OpenFNB58 stream, beside the normal UI.
+    if pc_link {
+        spawner.spawn(pc_link_stream().expect("one pc-link stream task"));
+    }
 
     // --- r123: KXTJ3 accelerometer for the screen-flip detection ---
     let accel_ok = {
@@ -2410,7 +2281,9 @@ async fn main(spawner: Spawner) {
         // r138: once the host connects, the boot ring is flushed first
         // (bounded chunks per tick; a busy endpoint retries next tick);
         // live queue lines follow, so the console reads in boot order.
-        if boot_log().flush_step(unsafe { fnb58_usb_configured() } == 1) {
+        // r295: PC-link mode has no CDC endpoint: the ring is never
+        // flushed and drain() just drops the queued lines.
+        if pc_link || boot_log().flush_step(unsafe { fnb58_usb_configured() } == 1) {
             sender.drain();
         }
     }

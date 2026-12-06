@@ -30,6 +30,13 @@ unsafe extern "C" {
     pub(crate) fn fnb58_hid_rx(buffer: *mut u8) -> u16;
 }
 
+/// r295: the USB is the FNB58 HID interface (PC-link mode), not the CDC
+/// console. Set once at boot, before the USB init. Every CDC send then
+/// returns at once: the C glue rejects them in HID mode, and
+/// send_direct's bounded retry would otherwise spin ~0.5 s per line.
+pub(crate) static USB_HID: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Called from the vendor IRQ handlers.
 #[unsafe(no_mangle)]
 extern "C" fn fnb58_usbd_event_hook() {}
@@ -190,6 +197,12 @@ impl Sender {
         if self.qlen == 0 {
             return;
         }
+        // r295: no CDC in PC-link mode — drop the line (not a fail).
+        if USB_HID.load(Ordering::Relaxed) {
+            self.qhead = (self.qhead + 1) % self.queue.len();
+            self.qlen -= 1;
+            return;
+        }
         let line = self.queue[self.qhead];
         let len = line.iter().position(|&b| b == 0).unwrap_or(line.len());
         // SAFETY: single-threaded; the send is an endpoint buffer copy.
@@ -307,6 +320,9 @@ pub(crate) fn push_hex16(buf: &mut [u8], pos: usize, v: u32) -> usize {
 /// Send one line directly, retrying while the previous USB packet is
 /// still in flight (bounded).
 pub(crate) fn send_direct(line: &[u8]) {
+    if USB_HID.load(Ordering::Relaxed) {
+        return;
+    }
     for _ in 0..50_000 {
         if unsafe { fnb58_usb_send(line.as_ptr(), line.len() as u16) } == 0 {
             return;
