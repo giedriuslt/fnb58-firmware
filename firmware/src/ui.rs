@@ -3492,11 +3492,12 @@ impl Ui {
             a.push(b"A");
             a.pad();
             lcd.draw_text(110, y, a.bytes(), 2, GRAY, BLACK).await;
+            // 4 cells ("100W" at most, x 210..257): a 12-cell pad ran
+            // past the panel's right edge and under the ACTIVE badge.
             let mut w = Line12::new();
             w.num_u32(u32::from(mv) * u32::from(ma) / 1_000_000, 0);
             w.push(b"W");
-            w.pad();
-            lcd.draw_text(210, y, w.bytes(), 2, GRAY, BLACK).await;
+            field(lcd, 210, y, w.bytes(), 4, false, 2, GRAY).await;
             if contracted && mv == contract_mv {
                 // The ACTIVE badge (kws-x1's green rounded outline).
                 lcd.rounded_outline(258, y - 2, 312, y + 16, 5, GREEN).await;
@@ -3576,14 +3577,16 @@ impl Ui {
             } else {
                 interval
             };
-            let mut l = Line12::new();
-            l.push(b"INT ");
-            l.num_u32(shown, 0);
-            l.push(b"s  USED ");
-            l.num_u32(crate::rec::used_sectors() * 4, 0);
-            l.push(b"K");
-            l.pad();
-            lcd.draw_text(12, 152, l.bytes(), 1, GRAY, BLACK).await;
+            // 24 cells: the longest line, "INT 60s  USED 16300K", is 20
+            // (a 12-character Line12 cut the USED number off).
+            let mut b = [0u8; 24];
+            let mut n = 0;
+            n = push_bytes(&mut b, n, b"INT ");
+            n = crate::push_dec(&mut b, n, shown);
+            n = push_bytes(&mut b, n, b"s  USED ");
+            n = crate::push_dec(&mut b, n, crate::rec::used_sectors() * 4);
+            n = push_bytes(&mut b, n, b"K");
+            field(lcd, 12, 152, &b[..n], 24, false, 1, GRAY).await;
             // The action menu: outlined boxes, the cursor's in yellow.
             // r239e: the confirm dialog shows NO/YES instead.
             if self.rec_menu && state != crate::rec::CLEARING {

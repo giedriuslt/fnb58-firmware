@@ -213,7 +213,7 @@ stay **unverified**.
   (AFC/FCP/SCP wire layer), plus `trigger-core::single_wire` for the FCP/SCP
   driver.
 - **LCD**: `lcd.rs`, SPI2 at 12 MHz, ST7789V init, a 5×7 font (upper case,
-  digits and a few lower-case letters; there is no `Z`, `#` or full lower
+  digits and a few lower-case letters; there is no `Z` and no full lower
   case), rounded outlines, lines and column writes. Every primitive goes
   through `fill_window`/`draw_char`, which is what the screenshot capture
   hooks.
