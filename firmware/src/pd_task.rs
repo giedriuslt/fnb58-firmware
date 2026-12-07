@@ -2046,11 +2046,12 @@ async fn session() {
                 // the query waits for it; a PD 2.0 peer never drops the
                 // contract for a query that cannot follow (kws-x1's
                 // `!pd3` drop).
-                let pd3 = observation
-                    .spr
-                    .and_then(|spr| spr.peer_revision)
-                    == Some(3);
-                if CABLE_ASK.swap(false, Ordering::Relaxed) {
+                let peer_revision = observation.spr.and_then(|spr| spr.peer_revision);
+                let pd3 = peer_revision == Some(3);
+                // r304: an ask that started the session itself waits for
+                // the peer's revision (the first idle poll can come before
+                // it is known, and used to drop the ask as "needs PD3.0").
+                if peer_revision.is_some() && CABLE_ASK.swap(false, Ordering::Relaxed) {
                     if !pd3 {
                         crate::pd_log(b"[cable] ask: needs PD3.0\r\n");
                     } else if selection.request_cable() {
