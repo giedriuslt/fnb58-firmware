@@ -42,8 +42,10 @@ scriptable USB console.
 
 - **PD passthrough sniffer**: sits between a charger and a device without
   transmitting and shows their negotiation live.
-- **Cable e-marker read** (identity, speed, current rating, alt modes;
-  experimental).
+- **Cable e-marker read** (identity, speed, current rating, alt modes).
+  The read needs the cable plugged in so it talks on the tester's CC1. If
+  it doesn't, the CABLE screen shows TURN CABLE OVER: flip the plug at the
+  tester end.
 
 **Connectivity and safety**
 
