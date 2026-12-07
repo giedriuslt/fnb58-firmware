@@ -87,7 +87,11 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r304";
+const BUILD: &[u8] = b"r305";
+/// r305: the most missed REC slots one late pass fills with its reading
+/// before the recorder re-anchors its timeline instead (one minute at
+/// the 1 s interval; each fill is one 4-byte program).
+const REC_CATCHUP_MAX: u64 = 60;
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -523,7 +527,11 @@ async fn main(spawner: Spawner) {
     let mut energy_save_ok = energy_journal.is_some();
     let mut next_energy_save: Option<u64> = None;
     // r239: the recorder's next-due instant (the meter block's cadence
-    // drives it; None = not recording).
+    // drives it; None = not recording). r305: an ABSOLUTE timeline —
+    // sample n is due at anchor + n x interval and the next due instant
+    // advances by whole intervals, never from the write time, so the
+    // log's n x interval axis no longer drifts long. START and RESUME
+    // reset it (a pause stretches nothing, as before).
     let mut next_rec_at: Option<u64> = None;
     // r227: the graph's per-second history (RAM only, kws-x1
     // main.rs:1084 — no flash wear, a restart clears it).
@@ -1694,6 +1702,8 @@ async fn main(spawner: Spawner) {
                                 .unwrap_or(1);
                             match rec::start(&mut flash, seconds.min(255) as u8) {
                                 Ok(()) => {
+                                    // r305: a fresh timeline anchor.
+                                    next_rec_at = None;
                                     let mut d = [0u8; 32];
                                     let mut n = 0;
                                     n = push_bytes(&mut d, n, b"[rec] start int=");
@@ -1711,6 +1721,10 @@ async fn main(spawner: Spawner) {
                         (rec::STOPPED, b"RESUME") => {
                             match rec::resume(&mut flash) {
                                 Ok(()) => {
+                                    // r305: re-anchor — a STOP + RESUME
+                                    // between two meter reads must not
+                                    // count the pause as missed slots.
+                                    next_rec_at = None;
                                     let mut d = [0u8; 32];
                                     let mut n = 0;
                                     n = push_bytes(&mut d, n, b"[rec] resume int=");
@@ -2001,8 +2015,14 @@ async fn main(spawner: Spawner) {
         // Meter: 200 ms cadence (screen values; TPA conversion window).
         // r172: gated on BUSY — a persistent contract must keep the
         // power screen live.
+        // r305: a due REC sample pulls the read forward onto its due
+        // instant instead of waiting for the next 200 ms read (the
+        // sample's timing error drops to the loop's latency).
+        let rec_due = rec::state() == rec::RUNNING
+            && next_rec_at
+                .map_or(false, |t| embassy_time::Instant::now().as_millis() >= t);
         if !pd_task::BUSY.load(Ordering::Relaxed)
-            && now_ms.wrapping_sub(next_meter_ms) as i32 >= 0
+            && (now_ms.wrapping_sub(next_meter_ms) as i32 >= 0 || rec_due)
         {
             // r281: by the clock, 200 ms from this read (a late pass
             // does not try to catch up).
@@ -2076,24 +2096,47 @@ async fn main(spawner: Spawner) {
                     // !BUSY gate keeps the rollover sector erase off a
                     // PD exchange.
                     if rec::state() == rec::RUNNING {
-                        let due = match next_rec_at {
-                            None => {
-                                next_rec_at =
-                                    Some(now64 + u64::from(rec::interval()) * 1000);
-                                false
+                        // r305: the absolute timeline. A pass more than
+                        // one interval late (a long PD exchange, a
+                        // blocking erase) fills each missed slot with
+                        // this reading so n x interval stays true; past
+                        // REC_CATCHUP_MAX slots it re-anchors loudly
+                        // instead (the axis then shifts by the gap).
+                        let step = u64::from(rec::interval().max(1)) * 1000;
+                        match next_rec_at {
+                            None => next_rec_at = Some(now64 + step),
+                            Some(t) if now64 >= t => {
+                                let missed = (now64 - t) / step;
+                                let fill = missed.min(REC_CATCHUP_MAX);
+                                let rec_mv = mv.min(u16::MAX as u32) as u16;
+                                let rec_ma = ua.unsigned_abs().min(u16::MAX as u32) as u16;
+                                for _ in 0..=fill {
+                                    if rec::state() != rec::RUNNING {
+                                        break; // FLASH FULL stopped it
+                                    }
+                                    rec::sample(&mut flash, rec_mv, rec_ma);
+                                }
+                                if missed > fill {
+                                    next_rec_at = Some(now64 + step);
+                                    let mut d = [0u8; 48];
+                                    let mut n = 0;
+                                    n = push_bytes(&mut d, n, b"[rec] gap ");
+                                    n = push_dec(&mut d, n, missed.min(u64::from(u32::MAX)) as u32);
+                                    n = push_bytes(&mut d, n, b" slots, re-anchored\r\n");
+                                    sender.push(&d[..n]);
+                                } else {
+                                    next_rec_at = Some(t + (missed + 1) * step);
+                                    if missed > 0 {
+                                        let mut d = [0u8; 40];
+                                        let mut n = 0;
+                                        n = push_bytes(&mut d, n, b"[rec] late, filled ");
+                                        n = push_dec(&mut d, n, missed as u32);
+                                        n = push_crlf(&mut d, n);
+                                        sender.push(&d[..n]);
+                                    }
+                                }
                             }
-                            Some(t) => now64 >= t,
-                        };
-                        if due {
-                            rec::sample(
-                                &mut flash,
-                                mv.min(u16::MAX as u32) as u16,
-                                ua.unsigned_abs().min(u16::MAX as u32) as u16,
-                            );
-                            next_rec_at = Some(
-                                embassy_time::Instant::now().as_millis()
-                                    + u64::from(rec::interval()) * 1000,
-                            );
+                            Some(_) => {}
                         }
                     } else {
                         next_rec_at = None;
