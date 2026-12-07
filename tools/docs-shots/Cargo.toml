@@ -1,0 +1,28 @@
+[package]
+name = "docs-shots"
+version = "0.1.0"
+edition = "2024"
+description = "Renders the README's screenshots: compiles the firmware's real ui.rs on the host against a recording fake LCD and a realistic bench state."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace: a host tool, not part of the firmware build.
+[workspace]
+
+[dependencies]
+settings-core = { path = "../../settings-core" }
+ripple-core = { path = "../../ripple-core" }
+trigger-core = { path = "../../trigger-core" }
+qc-protocol = { path = "../../pd-protocol-debug/qc-protocol" }
+pd-protocol = { path = "../../pd-protocol-debug/pd-protocol" }
+embassy-sync = "0.8.0"
+critical-section = { version = "1", features = ["std"] }
+png = "0.17"
+
+# The firmware workspace's patches (the vendored crates).
+[patch."https://github.com/kralonur/embedded-charging-protocols-rs"]
+pd-protocol = { path = "../../pd-protocol-debug/pd-protocol" }
+single-wire-protocols = { path = "../../vendor/single-wire-protocols" }
+
+[patch."https://github.com/kralonur/usbpd"]
+usbpd-traits = { path = "../../vendor/usbpd-traits" }

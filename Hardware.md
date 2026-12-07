@@ -1,0 +1,723 @@
+# FNB58 hardware and firmware internals
+
+This is the engineering reference for the open FNB58 firmware: the board as it
+was probed, the peripherals and buses, how each feature drives them, the
+storage layout, the console, and the flash layout and recovery paths. For a
+short introduction and flashing steps, see [README.md](README.md).
+
+The firmware is built on [`embassy-at32`](https://github.com/giedriuslt/at32f403a-embassy-rs)
+and ported from [kws-x1-standalone-rs](https://github.com/kralonur/kws-x1-standalone-rs);
+wherever a feature is a port, its kws-x1 behaviour is kept unless this document
+says otherwise.
+
+Facts are marked **(unverified)** where they are a user observation or an
+inference that has not been confirmed on the bench.
+
+## Board summary
+
+| Part | Function |
+|---|---|
+| Artery **AT32F403A** (LQFP48, 1 MiB flash, 224 KiB SRAM) | MCU, 192 MHz from the 8 MHz HEXT crystal; 32.768 kHz LEXT crystal present |
+| TPA626 (INA226-compatible) @ I²C 0x40 | Bus voltage and current, 10 mΩ shunt |
+| FUSB302B @ I²C 0x22, INT_N on PC13 | USB PD PHY on the CC lines |
+| KXTJ3-1057 @ I²C 0x0E | Accelerometer (automatic 180° screen flip) |
+| W25Q128 (16 MiB SPI NOR, JEDEC EF 40 18) | Settings, energy journal, offline recorder |
+| ST7789V 320×240 panel on SPI2 | Display (write-only: no MISO from the panel) |
+| RS2228 analog switch, SELECT on PB2 | DUT data-line routing (passthrough by default) |
+| D+/D− front end: DAC drive (100 Ω) + ADC taps (1 kΩ) | QC / AFC / FCP / SCP triggering and line readout |
+| Diode clamp + 100 kΩ pull-up node on PA6/PA7 | Ripple pickup |
+| 4 × 20 Ω load bank behind a 3400 MOSFET on PB5 | Built-in ~1 A @ 5 V load (not used by the firmware) |
+| Buzzer on PA8, backlight on PB3 | Click feedback, PWM dimming |
+| Four buttons: LEFT PA15, OK PB4, RIGHT PB8, BACK PB9 | To GND, internal pull-ups |
+| Micro-B connector on PA11/PA12 | The tester's own USB (console / PC link / bootloader); never routed through the RS2228 |
+
+The FNB58 is **VBUS-powered**: it runs from the charger or the PC it is
+plugged into. This shapes several PD decisions below (releasing the CC
+pull-downs on charger-only power can cut the meter's own supply).
+
+There is a physical **PD switch** on the FNB58 that disconnects the CC lines
+from the FUSB302. With it off the PHY sees no Rp on either CC and nothing PD
+related works; check it first when PD shows nothing.
+
+## Hardware pin map (LQFP48, probed on the real board)
+
+`Side` = where the pin sits on the board (probing reference). Functions marked
+✓ are verified on hardware; "unclaimed" pins have no known connection. Notes
+¹–⁶ follow the table.
+
+| Pin | Name | Side | Function |
+|-----|------|------|----------|
+| 1 | VBAT | Left | ✓ VBAT (DS) — user probe: tied to the supply; must be the 3.3 V rail, not VBUS (VBAT max 3.6 V), see ¹ |
+| 2 | PC13 | Left | ✓ FUSB302 INT_N (open-drain, EXINT13 falling) |
+| 3 | PC14 / LEXT_IN | Left | ✓ 32 kHz crystal (confirmed present) |
+| 4 | PC15 / LEXT_OUT | Left | ✓ 32 kHz crystal |
+| 5 | PD0 / HEXT_IN | Left | ✓ 8 MHz main crystal |
+| 6 | PD1 / HEXT_OUT | Left | ✓ 8 MHz main crystal |
+| 7 | NRST | Left | reset input |
+| 8 | VSSA / VREF− | Left | analog ground |
+| 9 | VDDA / VREF+ | Left | analog supply |
+| 10 | PA0 / WKUP | Left | unclaimed |
+| 11 | PA1 | Left | unclaimed |
+| 12 | PA2 | Left | ✓ D− read tap — **ADC3**_IN2 (ADC123_IN2), 1 kΩ from D− |
+| 13 | PA3 | Bottom | ✓ D+ read tap — **ADC3**_IN3 (ADC123_IN3), 1 kΩ from D+ |
+| 14 | PA4 | Bottom | ✓ D− drive — DAC1_OUT via 100 Ω (QC levels, AFC/FCP/SCP single wire) |
+| 15 | PA5 | Bottom | ✓ D+ drive — DAC2_OUT via 100 Ω (QC levels, 0.6 V during AFC/FCP/SCP) |
+| 16 | PA6 | Bottom | ✓ ripple pickup — ADC1_IN6, diode/~1.8 V clamp + 100 k pull-up node (idles ≈1.79 V) |
+| 17 | PA7 | Bottom | ✓ shorted to PA6 (same clamp node; ADC12_IN7 reads the same level); purpose **unverified** — likely a second ADC input for interleaved sampling, see ² |
+| 18 | PB0 | Bottom | unclaimed |
+| 19 | PB1 | Bottom | unclaimed |
+| 20 | PB2 / BOOT1 | Bottom | ✓ RS2228 USB-mux SELECT — DUT data lines: undriven = passthrough; also the BOOT1 strap (DS); the other position's purpose is **unknown**, see ³ |
+| 21 | PB10 | Bottom | user probe: tied to VCC; purpose **unknown** (strap or pull-up?) — never drive low, see ⁶ |
+| 22 | PB11 | Bottom | ✓ LCD DC |
+| 23 | VSS_1 | Bottom | ground |
+| 24 | VDD_1 | Bottom | digital supply |
+| 25 | PB12 | Right | ✓ LCD CS (active low) |
+| 26 | PB13 | Right | ✓ SPI2 SCK (LCD + W25Q128 shared) |
+| 27 | PB14 | Right | ✓ SPI2 MISO (W25Q128 flash) |
+| 28 | PB15 | Right | ✓ SPI2 MOSI (LCD + W25Q128 shared) |
+| 29 | PA8 | Right | ✓ buzzer (2 kHz square wave) |
+| 30 | PA9 | Right | USART1_TX (DS; also the ROM bootloader's UART) — likely the Bluetooth module link on BT units, **unverified** (this unit has no BT module), see ⁴ |
+| 31 | PA10 | Right | USART1_RX (default AF) — as pin 30 |
+| 32 | PA11 | Right | ✓ USB D− |
+| 33 | PA12 | Right | ✓ USB D+ |
+| 34 | PA13 | Right | ✓ W25Q128 flash CS (also SWDIO — SWJ is disabled at boot) |
+| 35 | VSS_2 | Right | ground |
+| 36 | VDD_2 | Right | digital supply |
+| 37 | PA14 | Top | SWCLK at reset; no board connection known — free GPIO once SWJ is disabled, see ⁵ |
+| 38 | PA15 | Top | ✓ LEFT button (to GND, internal pull-up) |
+| 39 | PB3 | Top | ✓ LCD backlight — **TMR2 CH2 PWM** (IOMUX TMR2 remap 01) |
+| 40 | PB4 | Top | ✓ OK button (to GND, internal pull-up) |
+| 41 | PB5 | Top | ✓ load-bank MOSFET gate (FET SMD-marked 3400): HIGH = bank ON |
+| 42 | PB6 | Top | ✓ I2C1 SCL (TPA626, FUSB302, KXTJ3) |
+| 43 | PB7 | Top | ✓ I2C1 SDA |
+| 44 | BOOT0 | Top | boot selector: high at reset = mask-ROM USB DFU |
+| 45 | PB8 | Top | ✓ RIGHT button (to GND, internal pull-up) |
+| 46 | PB9 | Top | ✓ BACK button (to GND, internal pull-up) |
+| 47 | VSS_3 | Top | ground |
+| 48 | VDD_3 | Top | digital supply |
+
+Still unclaimed: PA0, PA1, PB0, PB1 (pins 10, 11, 18, 19) and PA14 once SWJ is
+off. **PB5 (pin 41) is the load-bank FET gate, active-high**: driving PB5 high
+(or enabling a pull-up) turns the whole 4×20 Ω bank on (~1 A at 5 V, ~5 W) and
+heats the board. The firmware never touches it. **Never drive unclaimed pins
+blindly.**
+
+### I²C and SPI buses
+
+I2C1 (PB6/PB7): TPA626 power monitor @ 0x40 (manufacturer ID 0x5549, die ID
+0x2260), FUSB302B PD PHY @ 0x22 (INT_N = PC13), KXTJ3-1057 accelerometer @
+0x0E (WHO_AM_I 0x35). Address 0x0C also answers: it is the TPA626's SMBus Alert
+Response Address.
+
+SPI2 (PB13/PB14/PB15): the LCD (CS = PB12) and the W25Q128 (CS = PA13) share
+the bus. The panel's data line is write-only, so the framebuffer can never be
+read back; screenshots are made by streaming draw primitives instead (see
+*Screenshot tool*).
+
+### Pin notes
+
+Sources: the firmware and bootloader code, the vendor AT32F403A_407 firmware
+library, the tester itself, and the **AT32F403A datasheet V2.04** (2023-10-17,
+<https://www.arterychip.com/download/DS/DS_AT32F403A_V2.04_EN.pdf>; "DS"
+below). Short-shift (interleave) timing rules live in the reference manual and
+stay **unverified**.
+
+1. **VBAT (pin 1)** — DS pinout: LQFP48 pin 1 is VBAT. User probe: tied to the
+   supply, reported as VBUS. DS §2 power supply: VBAT = 1.8–3.6 V, fed "from
+   VDD when the external battery or super capacitor is not present"; the
+   main-supply absolute maximum is 4.0 V (DS Table 8). So it cannot be tied to
+   a 5–20 V VBUS directly; it is almost certainly the 3.3 V VDD rail (itself
+   regulated from VBUS), the datasheet's no-battery wiring. This matches the
+   code-side evidence: the battery-domain `run-bootloader` cookie survives soft
+   resets but not power removal. **To confirm:** meter pin 1 to GND with the
+   tester powered; expect ≈3.3 V.
+2. **PA7 (pin 17) = PA6, interleaved sampling** — the short is confirmed on the
+   bench: console `a` read `c6=2238 c7=2242` counts (VREFINT 1473 → VDDA ≈
+   3.34 V, both ≈ 1.82 V, the clamp node's idle). DS pin table: PA6 =
+   ADC12_IN6, PA7 = ADC12_IN7 (both FTa), so ADC1 and ADC2 can each own a pin of
+   the same node.
+   - **Per-ADC limits (DS Table 50)**: fADC 0.6–28 MHz, sampling rate up to
+     **2 MHz**, total conversion = sample time + 12.5 cycles (14–252 cycles;
+     0.5 µs at 28 MHz), CADC 10 pF. DS §2.16 lists "interleaved sample and
+     hold" among the ADC's combined modes.
+   - **Two ADCs interleaved = 4 MSPS, consistent with the stock "4 MHz"
+     claim.** The vendor library has the mode
+     (`adc_combine_mode_select(ADC_ORDINARY_SHORTSHIFT_ONLY_MODE)`, ADC1
+     CTRL1.MSSEL); ADC1's data register carries ADC2's result in bits 31:16,
+     and the vendor example moves it with ADC1's DMA1 channel 1 as 32-bit
+     words, so ADC2 having no DMA request of its own is not an obstacle.
+   - **What this firmware's clocks allow**: ADCCLK = APB2 / {2, 4, 6, 8, 12,
+     16}, APB2 ≤ 120 MHz, and USB = PLL / {1 … 4} must be 48 MHz. No
+     USB-compatible PLL frequency gives an APB2 of 56 or 112 MHz, so 28 MHz is
+     out of reach while USB runs; the best in-spec ADC clock is 24 MHz
+     (192 MHz / APB2 96 MHz / 4) → 1.71 MSPS per ADC, **≈3.4 MSPS
+     interleaved**. The ripple scope currently runs a 12 MHz ADC clock.
+   - **Analog limit (DS Tables 51/52)**: for an error under ¼ LSB at 28 MHz, a
+     1.5-cycle sample allows RAIN ≤ 0.1 kΩ and 7.5 cycles ≤ 0.6 kΩ. The pickup
+     node is a diode clamp with a 100 k pull-up, so only the AC path feeding it
+     can charge the sample capacitor at these speeds; measure waveform fidelity
+     before trusting such captures.
+   - **Verdict**: feasible (≈3.4 MSPS at the current clocks), not implemented.
+3. **PB2 (pin 20), RS2228 USB-mux SELECT** — DS: PB2 is also **BOOT1**, sampled
+   at reset with BOOT0, and DS footnote 9 suggests pulling it down when booting
+   from flash. BOOT0 DFU works on this unit, consistent with it reading low at
+   reset. The firmware never drives PB2 (floating input), and the observed
+   default is passthrough (the stock behaviour), so **low/undriven =
+   passthrough** is the likely polarity (inferred, not measured). The other
+   position routes the DUT data lines to a measurement path into the MCU, not a
+   USB device connection; its landing pins and purpose are **unknown**
+   (cable/e-marker simulation is a guess). Never drive PB2 blindly.
+4. **PA9/PA10 (pins 30/31)** — DS: USART1_TX/RX by default, and the **mask-ROM
+   bootloader's USART1 interface** (the ROM can be flashed over these pins as
+   well as over USB). That they go to the Bluetooth module on BT-equipped units
+   is an inference; this unit has no BT module.
+5. **PA14 (pin 37), SWCLK** — DS: JTCK-SWCLK after reset, plain PA14 once
+   remapped. Both the bootloader and the app set IOMUX `SWJTAG_GMUX = 100`
+   (SWJ fully disabled) early at boot; PA13 (SWDIO) already serves as the
+   W25Q128 CS on that basis. Recovery never needs SWD (mask-ROM DFU and the USB
+   bootloader cover it). Caveats: from reset until the remap the pin is SWCLK
+   with its internal pull-down, and no board connection is known; do a
+   continuity check before driving it.
+6. **PB10 (pin 21)** — DS: an ordinary 5 V-tolerant GPIO (USART3_TX / I2C2_SCL
+   by default), not a supply pin. User probe: tied to VCC. Nothing in the
+   firmware uses it. Possible explanations, none confirmed: an unused pin tied
+   high, a hardware-variant strap read by the stock firmware, or the pull-up of
+   an unpopulated I2C2/USART3 line. **To tell apart:** with the tester
+   unpowered, measure pin 21 to pin 24 (VDD_1): ~0 Ω is a hard tie, hundreds of
+   ohms to tens of kΩ a pull-up. **Never configure PB10 as a push-pull output
+   driving low.**
+
+## Firmware architecture
+
+- **Async Rust on embassy-at32**: clocks (192 MHz PLL from HEXT, USB at PLL/4),
+  GPIO, EXINT, DMA, ADC, DAC, timers, the UI, the buttons, the console queue,
+  the accelerometer driver (`kxtj3.rs`), the buzzer (`buzzer.rs`).
+- **USB**: the vendor AT32 C USB device stack (`usbd_core` with the CDC and
+  custom-HID classes), compiled in by `build.rs` with thin glue in
+  `firmware/c/fnb58_usb.c` and `fnb58_hid.c`. The class (CDC console or HID PC
+  link) is chosen at boot.
+- **I²C1**: the HAL's `i2c::I2c` driver on PB6/PB7 runs every transaction. The
+  meter, the PD PHY and the accelerometer share it; the PD stack takes one mutex
+  lease per transaction (`GatedBus`), transfers spin to completion inside the
+  lease.
+- **USB PD**: the vendored [`fusb302-pd`](https://github.com/kralonur/kws-x1-standalone-rs/tree/master/fusb302-pd)
+  crate with `pd-protocol` (the Selection/Trial/Limits sink engine, cable
+  discovery and the passive sniffer) and `usbpd-traits`, pinned to kws-x1's
+  revisions; `usbpd-traits` is vendored with the SenderResponseTimer widened to
+  100 ms (a bench charger accepts re-requests slower than the spec's 24–30 ms).
+  The board supplies `pd_phy.rs` (power-on baseline, VBUS via the TPA626) and
+  the sink policy (`trigger-core`'s `FnbLimits`). The PD session runs as its
+  own embassy task; the UI renders its published view.
+- **Legacy triggers**: `qc_task.rs` on the D+/D− front end, with the vendored
+  pure-logic crates `qc-protocol` (QC2/QC3) and `single-wire-protocols`
+  (AFC/FCP/SCP wire layer), plus `trigger-core::single_wire` for the FCP/SCP
+  driver.
+- **LCD**: `lcd.rs`, SPI2 at 12 MHz, ST7789V init, a 5×7 font (upper case,
+  digits and a few lower-case letters; there is no `Z`, `#` or full lower
+  case), rounded outlines, lines and column writes. Every primitive goes
+  through `fill_window`/`draw_char`, which is what the screenshot capture
+  hooks.
+- **Interrupts**: buttons and FUSB302 INT_N run on EXINT; the ISR latches a line
+  bit and wakes the main loop through a signal; the main loop also has a 10 ms
+  fallback tick. PD RX reacts to INT edges.
+- **Host-tested crates** (`cargo test -p …` on the host): `settings-core`
+  (record format, calibration, energy store, power history), `ripple-core`
+  (capture analysis and FFT), `trigger-core` (sink limits, APDO decoding, AVS
+  editor, trigger picker, FCP/SCP driver), `qc-protocol`,
+  `single-wire-protocols`.
+
+## Boot, buttons and USB modes
+
+| At power-on | Result |
+|---|---|
+| nothing held | Normal boot: USB **CDC console** (2E3C:5740) |
+| **BACK** held | **PC-link mode**: USB HID (2E3C:5558, OpenFNB58 protocol); also skips the PD passthrough sniffer for this boot |
+| **OK** held | Stays in the **USB bootloader** (update mode) |
+| **BOOT0** high | AT32 **mask-ROM DFU** (2E3C:DF11) |
+
+The bootloader shows a banner and beeps once; the app's boot beeps differ by
+mode (console 500 Hz, PC link 700 Hz).
+
+Navigation: LEFT/RIGHT walk the screen cycle (OVERVIEW, TRIGGER, ENERGY, REC,
+GRAPH, PD SNIFF, CABLE, RIPPLE, SET, CAL); OK opens a screen's focus or menu;
+BACK steps back out. The bottom hint row always shows what the buttons do on
+the current screen. Every press clicks unless BUTTON TONE is off.
+
+**Screen orientation**: the KXTJ3 decides between the normal and the
+180°-rotated panel from the **sign of its X axis**, absolutely (upright x ≈
+−1 g, upside down x ≈ +1 g). Flat, short-end and mid-tilt poses keep the
+current orientation; the boot orientation is applied before the first frame.
+
+**Backlight**: PB3 runs as TMR2 CH2 PWM at 20 kHz. After the DIM IDLE time
+without a button press (default 1 min) the backlight dims to 20 %; any press
+restores it. PC-link mode keeps full brightness.
+
+## USB PD
+
+### Boot: listen, don't contract
+
+At boot the PD task **listens** to the charger's offer without contracting: the
+power-on Rd stays on both CCs, RX is on, auto-GoodCRC is off and nothing is
+ever transmitted. The charger's Source_Capabilities are recorded (PD PROFILES,
+PPS, AVS and the TRIGGER picker all read them) but not acknowledged, so the
+charger gives up on PD and the legacy D+/D− protocols (QC, AFC, FCP, SCP) stay
+triggerable over the same cable. The listener keeps running after boot: a
+charger plugged in later is caught by its Rp, and an unplug (Rp gone for
+300 ms) re-arms it. A silent charger already attached at start gets one 400 ms
+Rd release after 3 s (only when the tester is powered from a PC).
+
+### Requesting a voltage
+
+OK on PD PROFILES, PPS or AVS (or the console `P`/`W`/`V` commands) starts the
+sink session: the request is latched before the contract, the session issues a
+Hard Reset and the contract lands at the chosen target. Later changes are
+PD-native re-requests from Ready (no reset).
+
+On **charger-only power** the Hard Reset cuts VBUS and with it the tester. So
+before the reset the target is stored in the settings word (boot bits); the
+next boot clears it first, then runs the sink session for it and opens the page
+that armed it, in edit mode on the stored voltage. A target the charger cannot
+serve falls back to 5 V. Because the target is cleared before use, a failure
+costs at most one extra reboot, never a boot loop.
+
+A legacy trigger (QC2/QC3/AFC/FCP/SCP) while a PD session owns the lines shows
+a **PD ACTIVE / REBOOT?** window instead of failing: OK stores the trigger page
+and row the same way, resets, and the next boot opens that page in listen mode
+(nothing fires on its own); BACK closes the window.
+
+### PD pages
+
+- **PD PROFILES**: the fixed PDOs as rows (volts in the overview's level colour,
+  amps, watts), the held one marked ACTIVE. OK opens the selector, LEFT/RIGHT
+  preview, OK requests.
+- **PPS**: the advertised SPR PPS ranges, then SET VOLTAGE and CURRENT LIMIT
+  (±20 mV / ±50 mA per press, faster while held; clamped to the range and the
+  1 A PPS minimum) and the OUTPUT row. PPS works as the first contract; where
+  ranges overlap the higher-current APDO wins, and the current cap follows the
+  APDO covering the chosen voltage.
+- **AVS** (SPR Adjustable Voltage Supply, PD 3.2 Tables 6.15/6.22): the AVS
+  ranges with their two currents, SET VOLTAGE in 100 mV steps (500 mV held),
+  the current follows the APDO. EPR is not requested (the emulated e-marker
+  reports a 20 V cable). **No AVS charger has been on the bench: the on-device
+  AVS request is untested.**
+- **TRIGGER** (the picker): one row per protocol (PD PROFILES, PD PPS, PD AVS,
+  QC 2.0, QC 3.0, AFC, HUAWEI FCP, HUAWEI SCP) with OFFERED / NONE for the PD
+  kinds the caps carry and ACTIVE on the protocol holding the output. OK opens
+  the cursor, OK again opens that protocol's page; BACK on an unfocused page
+  returns to the picker.
+
+### CABLE e-marker read
+
+On the CABLE screen, OK asks for an e-marker read (console `K`). It needs a
+PD 3.0 charger. Above 5 V the meter drops to fixed 5 V first and asks after
+300 ms. VCONN goes only to CC2, so the read runs only while CC1 is the talking
+line; Rd stays on CC1 during the read (`PDWN1 | VCONN_CC2 | MEAS_CC1`), so the
+charger never sees a detach. The result is shown in sections (identity
+summary, raw VDOs, SVIDs and modes, manufacturer info, statuses); LEFT/RIGHT
+skip sections the cable left empty, and console `Kp` prints the section map.
+Log: `[cable] step=<n> c=<cause> vc=<vconn> st0=<STATUS0>` per step, then
+`[cable] report s=<0 id,1 nak,2 busy,3 timeout,4 deferred> n= rev= sync=`.
+A read of a real e-marker is not bench-verified yet.
+
+### PD passthrough sniffer
+
+The SET screen's **PD PASS** row selects kws-x1's receive-only passthrough
+sniffer for the next boot: the meter releases its CC pull-downs (Rd), listens
+on the CC line it shares with the downstream device without ever transmitting
+or acknowledging, and the **PD SNIFF** screen shows the last seven messages
+(head `SNIFF CC<n> RP<level> M:<count>`). Bench-verified with a charger and a
+downstream PD sink (9/15/20 V contracts heard).
+
+- Rd is released first and verified, then the sniffer starts on the CC that
+  carries an Rd-loaded Rp.
+- With no Rp (nothing plugged in, meter on PC power) or a source without a
+  device and without VBUS, it waits with Rd off and retries every 100 ms:
+  **SNIFF WAIT SOURCE** / **SNIFF WAIT DEVICE**.
+- **Sink fallback**: a source with VBUS on and no device Rd is the charger-only
+  case, where releasing Rd would cut the meter's own power; Rd is restored at
+  once and the normal PD flow runs for this boot (**SNIFFER IDLE**). The main
+  loop waits up to 300 ms for the sniffer's first decision, so Rd is off only
+  for ~25 ms in that case.
+- Holding **BACK** at plug-in skips passthrough for that boot.
+- A runtime error parks the sniffer with Rd still off: **SNIFFER STOPPED -
+  REBOOT**. The meter and accelerometer keep running.
+- Console `pp` toggles PD PASS.
+- **Known limit:** on external power with the charger attached at boot and no
+  device, the FUSB302's power-on Rd has already made the charger turn VBUS on,
+  which looks exactly like charger-only power, so the boot falls back to the
+  sink. Attach the device first, or the charger after boot.
+
+## Legacy fast-charge triggers (D+/D−)
+
+All of these run through the data-line front end: **PA5 (DAC2) drives D+ and
+PA4 (DAC1) drives D− via 100 Ω; PA3/PA2 read D+/D− via 1 kΩ on ADC3** (kept
+off ADC1 so the timing-critical reads never collide with ripple bursts).
+Levels are VDDA-ratiometric DAC codes (0.6 V ≈ 745, 3.3 V = 4095).
+**Release = DAC channel power-down**, not pad-mode switching: the DAC output
+buffer drives its pad in every GPIO mode on this part. The QC/AFC task is the
+only ADC3 reader; it publishes D+/D− at ~20 Hz for the overview and the PC
+link.
+
+Every result is checked closed-loop against the TPA626 bus voltage: FOLLOWED /
+IGNORED per request. Failures are named on the page: `NODCP` (the DCP short
+was never seen), `NOENTRY` (seen, never released), `NO VBUS`, `PD BUSY`,
+`SILENT`, `WIRE`, `REFUSED`, `NOT OFFERED`, `NOT FCP`, `NO SCP/FCP`, `PROTECT`,
+`READBACK`, `NO SETPOINT`.
+
+### QC 2.0 / QC 3.0
+
+- **Entry**: D+ held at 0.6 V, D− released; the charger shorts D− to D+ during
+  its glitch window and then pulls it low to accept requests.
+- **QC2**: 5 / 9 / 12 / 20 V rows.
+- **QC3 continuous mode**: 3.6–20 V in the protocol's native 200 mV steps; each
+  1 ms pulse (Up = both High, Down = both Mid) moves the output one step.
+  After entering QC3 the firmware waits 200 ms (slow chargers take up to ~60 ms
+  to switch mode), then **verifies VBUS** after it settles and corrects up to
+  5 lost pulses when it is ≥150 mV off, learning the charger's own offset (some
+  sit ~50 mV under target). If a correction runs out, the counted position is
+  resynced to the measured VBUS. The QC3 page shows the counted setpoint.
+  LEFT/RIGHT repeat while held (500 ms delay, then every 100 ms).
+- **Leaving continuous mode** holds the 5 V pair long enough to outlast the
+  pulse filter before the next request.
+
+### Samsung AFC
+
+After the DCP handshake, D+ stays at 0.6 V and a single-wire exchange runs on
+D− (160 µs UI, DWT cycle-counter timing, a 1.8 V ping level, cached DAC codes).
+Rows 5 / 9 / 12 V; 5 V is the stop. The request is repeated until VBUS follows
+(up to 10 exchanges, one per 50 ms tick), as Samsung's own driver does.
+
+- **9 V** = byte `0x46`, **12 V** = byte `0x79` (12 V / 2.1 A in the AFC
+  V_I_Byte layout: high nibble = voltage code, low nibble = current code). A
+  bench Samsung charger echoes only `0x79` for 12 V and stays silent after
+  every other `0x7X`.
+- If an adapter answers with a capability list, the firmware re-sends the
+  list's byte for the target voltage, or reports `NOT OFFERED`. (This path
+  follows Samsung's MUIC driver logic; no list-sending adapter has been on the
+  bench yet.)
+- A FAIL row shows the highest D− level the receive windows saw (`AFC FAIL
+  SILENT 120mV` = nothing answered).
+- Console `ar` then `A12` scans all 16 bytes for a voltage with a raw D− edge
+  log; useful when a charger refuses (e.g. it offers 12 V only at a lower
+  current).
+- The 12 V byte is an fnb58 extension of the vendored `single-wire-protocols`
+  crate (`vendor/single-wire-protocols`, `V12_CURRENT_CODE` in `src/afc.rs`);
+  upstream defines only 5 V and 9 V.
+
+### Huawei FCP / SCP
+
+Both run on the AFC PHY (the same D− transport) with the vendored
+`single-wire-protocols` wire layer (160 µs UI, odd-parity MSB-first bytes,
+CRC-8 poly 0x39, ACK 0x08 / NACK 0x03, three attempts per read; a damaged or
+missing write reply is retried, a NACK is not). The trigger logic is
+`trigger-core/src/single_wire.rs`, host-tested at the wire level.
+
+- **Entry** is Huawei's `sc8545` sequence: lines released, D+ 0.6 V (BC1.2
+  VDP_SRC), wait for the charger to short and then release D−, 80 ms settle,
+  first ping. Console `Fd` switches the exchange's D+ to 2.8 V (VDP_SRC_SCP,
+  as kws-x1) for an adapter that stays silent; it is opt-in.
+- **FCP**: reads the listed levels (0x21, 0x30…, 100 mV units) and power
+  (0x22); a request (5/9/12 V rows; a listed level within 600 mV serves a row)
+  clears status, writes the voltage, reads it back and enables the output. A
+  row the adapter does not list ends `NOT OFFERED` before any write.
+- **SCP**: reads Type0 (0x7e) or legacy type B (0x80/0x81), then the ratings;
+  enables protocol mode with a 2 s watchdog, writes the bounds and the
+  setpoint (target clamped to the ratings, snapped to the adapter's step, 2 A
+  limit capped by the current and power ratings). A **keepalive** reads the
+  control, watchdog and fault registers every 500 ms (one per 50 ms tick); a
+  mismatch is `PROTECT`. An adapter that is not programmable SCP falls back to
+  FCP on the same link (`SCP>FCP`, `VIA FCP`).
+- **Not done**: SCP authentication (some adapters allow more than 10 V only
+  after it) and current-limit editing.
+- Some USB-A chargers lock their fast charge until replug after being probed
+  for FCP/SCP.
+
+## Meter and calibration
+
+The TPA626 runs with CAL = 2048 on the 10 mΩ shunt: 250 µA per current count,
+a **±8.19 A** span (0–7 A with margin), 1.25 mV bus LSB, AVG = 64 in console
+mode (AVG = 4 in PC-link mode, for a 10 ms poll). Power is computed in firmware
+from the calibrated V × I; the meter works in both directions and shows current
+as a magnitude. The meter is polled on a 200 ms clock (not per loop pass) so
+heavy screens cannot starve it.
+
+**Calibration (CAL screen)**: the landing card shows the applied offsets and
+gains with the live reading. OK picks a page:
+
+- **VOLTAGE**: short the input, OK takes the offset (RIGHT skips it and keeps
+  the applied one); then apply ≥ 4 V and walk the entered value to a reference
+  meter (LEFT/RIGHT ±1, held ±10), OK applies and saves.
+- **CURRENT**: no load, OK takes the offset (refused above 20 mA); then a
+  steady load ≥ 0.5 A, walk to the reference, OK applies and saves.
+
+Gain corrections are ppm, refused beyond ±5 %. Calibration applies to the
+display, the recorder, the energy totals and the PC-link stream; the protocol
+paths stay raw. Console `c` prints the applied fields and the raw registers.
+Do the voltage gain at low current (board-level shunt drop).
+
+## Ripple scope
+
+A port of kws-x1's ripple tab. Analysis is the host-tested `ripple-core` crate
+(statistics, rising-edge trigger with hysteresis, 112-column min/max envelope,
+DC-removed RMS, smoothed peak-to-peak, Hann-windowed FFT with 224 bars behind
+the trace and 3 labelled peaks, 9 AUTO/LOCK mV/div scales, 5 timebases
+20–500 µs/div).
+
+- **Acquisition**: PA6 on **ADC1 + DMA1 channel 1**, shared with the internal
+  channels. The AT32F403A gives ADC2 no DMA request (RM Table 9-5) and ADC3
+  cannot see PA6, and the chip runs the fixed DMA request mapping. The
+  ratiometric reference is ADC1's own VREFINT read before each burst.
+- **Front end**: a diode clamp with a 100 k pull-up that idles at ≈1.8 V; the
+  analysis is mean-centred, so the bias drops out. Voltages are pin-referred
+  and deliberately not bus-calibrated (as kws-x1).
+- **Deviations** (hardware-forced): no PGA (gain 1); the AT32's 8 discrete
+  sample windows replace the HC32's free cycle count; 2-px envelope bars; a
+  numbered peak list; no long-press reset.
+- **Buttons**: OK cycles the focus (time → scale → run/hold), LEFT/RIGHT adjust,
+  BACK closes. A hold lasts only while the screen shows.
+- Console: a `[ripple] tb= pp= rms= mn= mx= tr=` line on the 2 s heartbeat
+  while the screen is shown; failures log with a register dump.
+
+## Storage (W25Q128)
+
+| Sectors (4 KiB) | Contents |
+|---|---|
+| 0–17 | Settings store (rotating records) |
+| 18–19 | Energy journal (two-sector pair) |
+| 20 | Offline recorder meta |
+| 21–4095 | Offline recorder samples |
+
+The stock firmware's littlefs lived on this chip; the regions are claimed (and
+erased) on first use.
+
+**Settings store**: a port of kws-x1's rotating-record scheme (record format in
+`settings-core`): a sector is claimed with `KWST` at its base, 8-byte
+`[word, !word]` records append after the claim, the scan walks claims
+oldest-first with the later record winning, and only the newest sector ever
+has room (an erase happens once per ~10,240 records, never during a save). The
+settings word: idle-dim minutes in bits 7..0 (0/1/2/5/10), energy-save index in
+bits 10..8, PD PASS in bit 11, REC interval index in bits 14..12, the
+button-click **mute** flag in bit 15 (zero = click on, so old records keep the
+click), and the one-shot boot target in bits 16..29. Calibration fields ride
+beside it as separate tagged records.
+
+**Energy journal**: kws-x1's `energy_store` durability core ("EN02" pair,
+sequence + word complements + COMMIT records, power-cut recovery past torn
+records). The ENERGY SAVE setting picks the checkpoint interval: OFF (RAM only)
+or 5/10/30/60 s. The ENERGY screen shows CHARGE (Ah), ENERGY (Wh) and TIME; OK
+resets them.
+
+**Offline recorder (REC screen)**: calibrated V/I samples, 4 bytes each (u16
+mV, u16 mA, little-endian), 1024 per sector: ~4.17 M samples (~48 days at
+1 s). The interval (SET: REC INT, 1-2-3-5-10-20-30-60 s) is captured at START;
+RESUME keeps the log's own interval, so a log is single-interval. A log
+interrupted by power loss (no `FEND` mark in the meta) resumes automatically at
+boot; the write position is recovered by a binary search over sector
+blankness. CLEAR erases one used sector per main-loop tick (UI stays live).
+Export: console `ri` / `rd <first> <count>`, or
+`python tools/fnb58-rec-export.py COMx out.csv` (columns t_s, v_v, a_a, w_w).
+
+**GRAPH** history is RAM only: one-second averages for 10 minutes (1/2/5/10 min
+windows; power, voltage or current trace; auto-scaled full scale). An empty
+second is a blank column.
+
+## I²C driver: waiting for the bus before START
+
+Firmware images used to fail their first bus transfers deterministically per
+build. The cause was in the HAL driver: a transfer returns as soon as it has
+*requested* its STOP; a START requested at the exact instant the controller
+completes that STOP is dropped, and after the second such loss the controller
+issues no START at all until reset. Which transfer pairs hit that instant is a
+sub-microsecond property of the code layout, hence "deterministic per image".
+The fix, `I2c::wait_bus_free`, waits for the controller's BUSY flag to clear
+(its own STOP seen) before every first START. `cargo build --features
+i2c-trace` adds a transfer trace (console `z`/`z2`) and a start-delay knob
+(`y<n>`) used to prove it; release builds leave them out.
+
+## Console (USB CDC, 115200 8N1)
+
+The boot log is replayed when a host connects. Each command is a line
+(`<cmd>` + Enter) and is echoed as `[flash] cmd: …` first. The console queue is
+non-blocking: a slow host delays lines instead of losing them. Log lines are
+built with truncating `push_*` helpers, so an over-long line is cut, never a
+panic.
+
+| Command | Action |
+|---|---|
+| `x` | advance one screen (remote navigation) |
+| `T`, `T0`…`T7` | open the TRIGGER picker, or a protocol page by its picker row |
+| `shot` | stream a screenshot of the current screen (see below) |
+| `P<mV>` | PD fixed request (an advertised voltage) |
+| `W<mV>[,<mA>]` | PD PPS request |
+| `V<mV>` | PD SPR AVS request |
+| `q` | dump the charger's raw Source_Capabilities words |
+| `K`, `Kp` | CABLE e-marker read; print the section map |
+| `Q5` `Q9` `Q12` `Q20` | QC2 request |
+| `C<mV>` | QC3 continuous-mode target (e.g. `C9000`) |
+| `A5` `A9` `A12` | AFC request (`A5` stops) |
+| `ar` | AFC byte scan for the next `A…` request |
+| `F5` `F9` `F12` | Huawei FCP request (`F5` stops) |
+| `S<mV>` | Huawei SCP setpoint (`S5000` stops) |
+| `Fd` | toggle the FCP/SCP D+ level (0.6 V / 2.8 V) |
+| `af` `ad` `ap` | AFC diagnostics: handshake commit, direct entry, ping-width sweep |
+| `c` | applied calibration and raw meter registers |
+| `pp` | toggle PD PASS (saved) |
+| `bt` | toggle the button click (saved) |
+| `b` | toggle the backlight dim now |
+| `a`, `rs`, `r2`, `m` | ADC pin scan, ripple DMA burst checks, DMA engine test |
+| `ri`, `rd <first> <count>` | recorder info / hex dump |
+| `i`, `f<sector>` | W25Q128 JEDEC ID, 4 KiB sector dump |
+| `reboot` | soft reset into the app |
+| `run-bootloader` | soft reset into the USB bootloader |
+| `z` `z2` `y<n>` | I²C trace and start delay (`i2c-trace` builds only) |
+
+## PC link (OpenFNB58 protocol)
+
+**Hold BACK while plugging in** and the tester enumerates as the stock FNB58
+measurement interface instead of the console: VID `2E3C`, PID `5558`, one HID
+interface, interrupt endpoints `0x83`/`0x03`, 64-byte reports. Everything else
+boots exactly as in normal mode (all screens, buttons, PD/QC/ripple and
+triggers work); only USB differs, so there is no console, no COM port and no
+screenshots in this mode, and flashing needs a normal boot.
+
+The wire protocol is the one [OpenFNB58](https://github.com/yeckel/OpenFNB58)
+implements (its `fnb58.py` and Qt app work unmodified): host commands are
+64-byte reports `AA <cmd> … CRC8` (CRC-8 poly 0x39 init 0x42 over bytes 1–62,
+in byte 63): `81` INIT1, `82` INIT2, `83` POLL. The device streams from
+enumeration, 25 reports/s of `AA 04` + 4 × 15-byte samples: voltage
+u32/100 000 V, current u32/100 000 A, D+ u16/1000 V, D− u16/1000 V, an unknown
+byte (0), temperature u16/10 °C. In this mode the meter is polled every 10 ms
+with AVG = 4 (so the on-screen readings are a little noisier). Voltage and
+current are calibrated; temperature is the MCU's internal die sensor (VREFINT
+corrected); D+/D− come from the ADC3 taps. Trigger commands (`85`/`86`) are
+accepted and ignored.
+
+Windows pitfall: if WinUSB/libusb was ever bound to `2E3C:5558`, hidapi sees
+nothing; uninstall the device and driver, then replug.
+
+## Screenshot tool
+
+The panel cannot be read back, so the console `shot` command forces a full
+repaint of the current screen with the LCD's capture sink on and streams one
+line per draw primitive (`F x0 y0 x1 y1 cccc` fills, `C x y s fg bg hh`
+glyphs), ending with `[shot] done`. `tools/fnb58-shot.py` replays the stream
+into a 320×240 PNG:
+
+```sh
+python tools/fnb58-shot.py COM6 out.png    # pip install pyserial
+```
+
+Navigate first (buttons, or console `x` / `T<n>`). A PD exchange in flight
+refuses the shot (`[shot] refused: pd busy`). The tool carries its own copy of
+the 5×7 font; keep it in sync with `lcd.rs` when glyphs are added.
+
+The README's screenshots are rendered without hardware by `tools/docs-shots`,
+which compiles the firmware's real `ui.rs` against a recording fake of the LCD
+and sets the firmware's state to a realistic bench scene
+(`cargo run --manifest-path tools/docs-shots/Cargo.toml -- docs/screens`).
+
+## Build
+
+```sh
+./make-bin.sh rNNN          # cargo build --release + rust-objcopy (Git Bash)
+                            # -> fnb58-bl-rNNN.bin   (bootloader, <= 16 KiB guard, padded)
+                            # -> fnb58-app-rNNN.bin  (firmware, linked at 0x08004000)
+                            # -> fnb58-full-rNNN.bin (1 MiB install image, trailer embedded) + md5s
+python tools/make-bin-dev.py  # Windows-native twin for test builds: fnb58-{bl,app,full}-dev.bin
+```
+
+`build.rs` needs the Arm GNU toolchain and the ArteryTek AT32F403A/407
+firmware library for the vendor C USB stack (`ARM_GCC_BIN`, `AT32_FW_LIB`;
+fallbacks `../armgcc` and a sibling `AT32F403A_407_Firmware_Library`). The HAL
+is a git dependency pinned to a revision. The build tag shown on the SET screen
+is `BUILD` in `firmware/src/main.rs`. GitHub Actions builds every push and
+uploads the bins and ELFs as an artifact.
+
+## Flash layout and bootloader
+
+| Region | Range | Contents |
+|---|---|---|
+| Bootloader | 0x08000000..0x08004000 | `bootloader/`: USB CDC update port (16 KiB slot, ~12 KiB used) |
+| App | 0x08004000..0x080FF800 | this firmware (`firmware/memory.x`) |
+| Trailer | 0x080FF800..0x08100000 | image-valid metadata: magic `FNB5`, size, CRC-32, ~CRC |
+
+The bootloader jumps to the app only when the trailer's CRC matches the app
+bytes in flash **and** the vector table fits this layout (SP in SRAM, Thumb
+reset vector within 4 KiB past 0x08004000); otherwise it stays in update mode,
+so a foreign or half-written image can never hang it. The app sets `VTOR` to
+its base first thing. The bootloader's own sectors are hard-refused by its
+flash driver, and the trailer is written only after the device's CRC of the
+written region matches the host's, so an interrupted upload always leaves
+update mode reachable.
+
+The bootloader runs the vendor CDC stack (2E3C:5740, same IDs as the app
+console) and serves a text protocol: `INFO` / `BEGIN <size>` / back-to-back
+2056-byte CRC-checked blocks, one per 2 KiB sector / `COMMIT <size> <crc8>` /
+`RESET`; every failure is a `[bl] ERR` / `[bl] NAK` line. The app enters it on
+`run-bootloader` by setting a battery-domain cookie (BPR DT2 = 0xB007) and
+soft-resetting; holding OK at power-on enters it by hand.
+
+### App update (USB bootloader)
+
+```sh
+python tools/fnb58-flash.py COM6 fnb58-app-rNNN.bin   # pip install pyserial
+```
+
+The flasher sends `run-bootloader` itself if the app is running, waits for the
+re-enumeration (rescanning if Windows renumbers the port), and writes nothing
+until the device answers `INFO` with a `[bl]` line. It reads the app base from
+that line and refuses an image whose reset vector is not within 4 KiB past it:
+an app linked for another layout would pass every CRC and never boot.
+`--adopt fnb58-app-rNNN.bin` writes a trailer for an app installed by other
+means; `--info-only` just queries.
+
+### Mask-ROM DFU (bootloader changes, recovery)
+
+**BOOT0 (pin 44) high at power-on**: the AT32 mask ROM enumerates as a DfuSe
+device (2E3C:DF11, needs the WinUSB driver). It cannot be erased, so this path
+always works.
+
+```sh
+python tools/fnb58-dfu.py fnb58-full-rNNN.bin   # pip install libusb1
+```
+
+Before any erase the tool dumps the whole 1 MiB flash to
+`fnb58-full-predump-<timestamp>.bin` (checked: valid vector table, bootloader
+slot reads back identically twice) and stops without erasing if the chip is
+read-protected (FAP). Then it erases the sectors the image covers, programs the
+non-blank ones on DFU alt 0 and verifies the whole range. Release BOOT0 and
+power-cycle afterwards. The first erase after power-on can report
+`errFIRMWARE` once; the tool retries. Flags: `--backup-only`, `--no-backup`,
+`--backup-dir`. To roll back, flash a predump image with the same tool.
+
+### First install on a stock FNB58 (read-protected flash)
+
+A stock FNB58 almost certainly has flash access protection (FAP) enabled. The
+ROM DFU then refuses to read, erase or program the main flash, and lifting FAP
+takes an option-byte erase that **mass-erases the whole chip**. Use Artery's
+**Artery ISP Programmer** over the same BOOT0 USB DFU connection: disable the
+access protection (this wipes the FNIRSI firmware), then download
+`fnb58-full-rNNN.bin` to 0x08000000. From then on use `fnb58-flash.py` for
+updates. `tools/fnb58-dfu.py` detects FAP and refuses rather than corrupting
+anything.
+
+**There is no way back to stock**: the erase destroys the FNIRSI firmware and
+its proprietary USB bootloader, and the vendor `.ufn` update files are useless
+without it. Re-flashing this firmware is always possible via BOOT0 DFU, which
+is also why SWD is not needed and both images disable SWJ.
+
+## Open items
+
+1. PD passthrough: tell external power from VBUS power, so a charger attached
+   at boot without a device can wait instead of falling back to the sink.
+2. AVS on a real AVS charger; a real cable e-marker read; PD 2.0 chargers.
+3. QC3: a load that drags VBUS during verification (untested); the page shows
+   the counted setpoint, not the corrected output.
+4. SCP authentication and current-limit editing.
+5. Ripple at the stock rate: ADC1+ADC2 short-shift interleave on PA6/PA7
+   (≈3.4 MSPS at the current clocks — pin note 2).
+6. RTC on the 32 kHz crystal; KXTJ3 tap/wake features.
+7. Composite USB (CDC + HID) so the PC link no longer needs BACK at plug-in.
+8. Pin follow-ups: meter VBAT (pin 1); resistance from PB10 (pin 21) to VDD;
+   the RS2228 measure-path landing pins; a continuity check on PA14. The
+   USART1 (PA9/PA10) Bluetooth link needs a BT-equipped unit.
