@@ -1754,6 +1754,10 @@ async fn session() {
                         unsafe { i2c_unwedge() };
                         first = true; // the loop top skips its own wait
                         boot_wake = false; // no second auto-wake
+                        // r306: release BUS before the settle wait —
+                        // held, it blocked the main loop's meter read
+                        // (UI, console) for the whole 1.5 s.
+                        drop(guard);
                         Timer::after_millis(1500).await;
                         continue;
                     }
@@ -1800,6 +1804,10 @@ async fn session() {
                         unsafe { i2c_unwedge() };
                         first = true; // the loop top skips its own wait
                         boot_wake = false; // no second auto-wake
+                        // r306: release BUS before the settle wait —
+                        // held, it blocked the main loop's meter read
+                        // (UI, console) for the whole 1.5 s.
+                        drop(guard);
                         Timer::after_millis(1500).await;
                         continue;
                     }
@@ -1841,6 +1849,10 @@ async fn session() {
                             unsafe { i2c_unwedge() };
                             first = true; // the loop top skips its own wait
                             boot_wake = false; // no second auto-wake
+                            // r306: release BUS before the settle wait —
+                            // held, it blocked the main loop's meter read
+                            // (UI, console) for the whole 1.5 s.
+                            drop(guard);
                             Timer::after_millis(1500).await;
                             continue;
                         }
@@ -1924,6 +1936,10 @@ async fn session() {
                             unsafe { i2c_unwedge() };
                             first = true; // the loop top skips its own wait
                             boot_wake = false; // no second auto-wake
+                            // r306: release BUS before the settle wait —
+                            // held, it blocked the main loop's meter read
+                            // (UI, console) for the whole 1.5 s.
+                            drop(guard);
                             Timer::after_millis(1500).await;
                             continue;
                         }

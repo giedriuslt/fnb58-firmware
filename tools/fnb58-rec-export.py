@@ -14,7 +14,8 @@ Usage:
   python fnb58-rec-export.py COM7 --info-only
 
 CSV columns: t_s (sample index x the log's interval), v_v, a_a, w_w
-(power derives from the record, mv x ma / 1e6). The interval comes from
+(power derives from the record, mv x ma / 1e6). A gap slot (no reading
+was taken: a meter failure or a long PD exchange) has t_s only. The interval comes from
 the log's own meta (`ri` reports it) — a resumed log keeps its original
 interval, so the axis is always sample-count x interval.
 """
@@ -30,6 +31,9 @@ except ImportError:
 
 RECORDS_PER_LINE = 6
 CHUNK = 600  # records per `rd` command (100 lines)
+# r306: a GAP record (mV 0xFFFF, mA 0) - a timeline slot with no reading
+# (firmware/src/rec.rs GAP_MV); exported with empty value columns.
+GAP_MV = 0xFFFF
 
 
 class Port:
@@ -140,17 +144,24 @@ def main():
             n = emit.i
             emit.i += 1
             t = (first + n) * interval
-            f.write(
-                f"{t},{mv / 1000:.3f},{ma / 1000:.3f},{mv * ma / 1_000_000:.6f}\n"
-            )
+            if mv == GAP_MV and ma == 0:
+                # r306: a GAP record - no reading for this slot.
+                f.write(f"{t},,,\n")
+                emit.gaps += 1
+            else:
+                f.write(
+                    f"{t},{mv / 1000:.3f},{ma / 1000:.3f},{mv * ma / 1_000_000:.6f}\n"
+                )
             pct = (n * 100) // total
             if pct != last_pct and pct % 5 == 0:
                 print(f"  {pct}%")
                 last_pct = pct
 
         emit.i = 0
+        emit.gaps = 0
         dump(port, first, total, emit)
-    print(f"done: {emit.i} records -> {args.csv}")
+    gaps = f", {emit.gaps} gap slots (empty rows)" if emit.gaps else ""
+    print(f"done: {emit.i} records -> {args.csv}{gaps}")
 
 
 if __name__ == "__main__":

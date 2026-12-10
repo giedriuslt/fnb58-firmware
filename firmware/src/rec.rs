@@ -10,6 +10,8 @@
 //!                       magnitudes, the overview's own display units),
 //!                       1024 per 4 KiB sector; sample n lives at a fixed
 //!                       address, so the write cursor IS the sample count.
+//!                       r306: mV 0xFFFF + mA 0 marks a GAP (no reading
+//!                       for that slot; see GAP_MV).
 //! Capacity 4,075 sectors x 1024 = 4,172,800 samples (~48 days at 1 s).
 //!
 //! Time axis: sample n was taken n x interval seconds after the log's
@@ -328,6 +330,19 @@ pub fn sample(flash: &mut Flash, mv: u16, ma: u16) {
         return;
     }
     COUNT.store(n + 1, Ordering::Relaxed);
+}
+
+/// r306: the mV value of a GAP record — a slot of the timeline with no
+/// reading (the meter failed, or a long PD exchange held the bus past
+/// it). The word is mV 0xFFFF, mA 0: no real reading has 65.535 V (the
+/// TPA tops out near 41 V), and it is not the blank word, so the boot
+/// cursor scan still counts it as written. The exporter leaves the
+/// slot's values empty.
+pub const GAP_MV: u16 = 0xFFFF;
+
+/// r306: write a GAP record into the next slot (see [`GAP_MV`]).
+pub fn sample_gap(flash: &mut Flash) {
+    sample(flash, GAP_MV, 0);
 }
 
 /// One record's raw word, for the console dump.

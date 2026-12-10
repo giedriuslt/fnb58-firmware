@@ -28,10 +28,16 @@ impl Buzzer {
     /// toggle; ~192 cycles per microsecond at the 192 MHz clock).
     pub fn buzz(&mut self, hz: u32, ms: u32) {
         // Half-period in microseconds, then in ~cycles for asm::delay.
+        if hz == 0 {
+            return;
+        }
         let half_us = 1_000_000 / hz / 2;
         let half_cycles = half_us * 192;
-        let toggles = hz * ms / 500; // 2 toggles per period
-        for _ in 0..toggles {
+        // r306: one loop pass is a FULL period (high + low), so the pass
+        // count is hz x ms / 1000; the old /500 ("2 toggles per period")
+        // counted half-periods and played twice the asked duration.
+        let periods = (u64::from(hz) * u64::from(ms) / 1000) as u32;
+        for _ in 0..periods {
             self.pin.set_high();
             cortex_m::asm::delay(half_cycles);
             self.pin.set_low();

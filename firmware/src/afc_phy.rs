@@ -187,6 +187,30 @@ fn spin_us(us: u32) {
     }
 }
 
+/// r306: run `f` with interrupts masked, then hand the SysTick time
+/// driver the ticks the mask swallowed. The driver counts SysTick
+/// exceptions (one tick each); a 10-70 ms masked FCP/SCP transaction
+/// pends only ONE, so embassy time fell behind by the rest and every
+/// timer, the energy integration and SW_MAX_GAP ran slow. The SysTick
+/// wraps inside the window are counted from its phase at entry (CVR)
+/// and the DWT cycles spent (both on the 192 MHz core clock); the one
+/// left pending fires on unmask as usual. Needs [`init`] (the DWT).
+pub fn masked<R>(f: impl FnOnce() -> R) -> R {
+    use cortex_m::peripheral::SYST;
+    let (r, wraps) = cortex_m::interrupt::free(|_| {
+        let period = SYST::get_reload() + 1;
+        let phase = period - 1 - SYST::get_current(); // cycles since the last wrap
+        let start = cycles();
+        let r = f();
+        let spent = cycles().wrapping_sub(start);
+        (r, (phase + spent) / period)
+    });
+    for _ in 1..wraps {
+        embassy_at32::time_driver::systick_tick();
+    }
+    r
+}
+
 /// The raw DWT cycle count (r290 probe settle).
 pub fn now_cycles() -> u32 {
     cycles()

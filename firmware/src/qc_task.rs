@@ -233,7 +233,7 @@ fn afc_probe(byte: u8) {
     for &b in &list {
         let mut edges = [0u32; 160];
         let mut phy = DmWire::new();
-        let r = cortex_m::interrupt::free(|_| afc::probe(&mut phy, b, 50_000, &mut edges));
+        let r = crate::afc_phy::masked(|| afc::probe(&mut phy, b, 50_000, &mut edges));
         let mut d = [0u8; 1400];
         let mut n = 0;
         let put = |d: &mut [u8; 1400], n: &mut usize, s: &[u8]| {
@@ -1316,8 +1316,10 @@ fn update(
             // (`err=TIMING`), and writes are never retried, so a session
             // died on its voltage write. A transaction is ~10-15 ms (up
             // to ~70 ms with three read attempts); USB and the DMA'd ADC
-            // ride it out, the executor's timers catch up.
-            let phase = cortex_m::interrupt::free(|_| trigger.poll(&mut phy, now));
+            // ride it out, the executor's timers catch up. r306: masked()
+            // gives the time driver back the SysTick ticks the window
+            // swallowed (it lost all but one before).
+            let phase = crate::afc_phy::masked(|| trigger.poll(&mut phy, now));
             let (samples, min, max, ping) = crate::afc_phy::take_envelope();
             if matches!(phase, SwPhase::Detecting | SwPhase::Failed(_)) && samples > 0 {
                 publish_rx_peak(max, samples);

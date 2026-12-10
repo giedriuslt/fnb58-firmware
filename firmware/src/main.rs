@@ -87,11 +87,15 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r305";
-/// r305: the most missed REC slots one late pass fills with its reading
-/// before the recorder re-anchors its timeline instead (one minute at
-/// the 1 s interval; each fill is one 4-byte program).
+const BUILD: &[u8] = b"r306";
+/// r305: the most missed REC slots one late pass fills before the
+/// recorder re-anchors its timeline instead (one minute at the 1 s
+/// interval; each fill is one 4-byte program). r306: the fills are GAP
+/// records (rec::sample_gap), no longer copies of the late reading.
 const REC_CATCHUP_MAX: u64 = 60;
+/// r306: boot-relative ms at which the main loop reads the LEXT stable
+/// flag once (the old busy-wait probe's bound).
+const LEXT_CHECK_MS: u32 = 2_000;
 
 use crate::ui::Press;
 use crate::ui::Screen;
@@ -770,11 +774,15 @@ async fn main(spawner: Spawner) {
     // 200 mV / 100 mV step per repeat, like the presses): (button bit,
     // dir, screen, next-repeat ms).
     let mut step_repeat: Option<(u8, i16, Screen, u32)> = None;
-    // LEXT probe: enable the 32.768 kHz crystal oscillator on PC14/PC15
-    // and wait for its stable flag. If the board has the RTC crystal
-    // footprint populated, lextstblf sets within a second; with nothing
+    // LEXT probe: enable the 32.768 kHz crystal oscillator on PC14/PC15;
+    // its stable flag is checked later. If the board has the RTC crystal
+    // footprint populated, lextstbl sets within a second; with nothing
     // fitted it never does.
-    let lext_ok = {
+    // r306: no longer a busy-wait here — up to 2 s of asm::delay froze
+    // the executor (the boot PD listener spawned above included) on
+    // every boot of a crystal-less board. The main loop reads the flag
+    // once at LEXT_CHECK_MS and logs "[boot] lext=N".
+    {
         let crm = unsafe { embassy_at32::pac::at32f403a::CRM::steal() };
         let pwc = unsafe { embassy_at32::pac::at32f403a::PWC::steal() };
         // r126: BPDC sits in the battery-backed domain — writes are
@@ -784,20 +792,8 @@ async fn main(spawner: Spawner) {
         crm.apb1en().modify(|_, w| w.pwc().bit(true));
         pwc.ctrl().modify(|_, w| w.bpwen().set_bit());
         crm.bpdc().modify(|_, w| w.lexten().set_bit());
-        let mut ok = false;
-        for _ in 0..2000 {
-            // The stable flag lives in BPDC.LEXTSTBL (bit 1); the
-            // CLKINT.LEXTSTBLF polled before is the interrupt flag and
-            // only sets with its interrupt enable on — a false negative
-            // in every round since r86.
-            if crm.bpdc().read().lextstbl().bit() {
-                ok = true;
-                break;
-            }
-            cortex_m::asm::delay(192000); // ~1 ms at 192 MHz
-        }
-        ok
-    };
+    }
+    let mut lext_pending = true;
 
     // Reset-cause flags (CRM CTRLSTS bits 26..=31, sticky until cleared):
     // 0x01 pin, 0x02 POR/LVR, 0x04 software, 0x08 WDT, 0x10 WWT, 0x20 LP.
@@ -822,8 +818,7 @@ async fn main(spawner: Spawner) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         n = push_byte(&mut d, n, HEX[(rst_flags >> 4) as usize]);
         n = push_byte(&mut d, n, HEX[(rst_flags & 0xF) as usize]);
-        n = push_bytes(&mut d, n, b" loop start lext=");
-        n = push_byte(&mut d, n, b'0' + lext_ok as u8);
+        n = push_bytes(&mut d, n, b" loop start");
         n = push_crlf(&mut d, n);
         sender.push(&d[..n]);
         // r164: what the PREVIOUS boot was doing when it vanished (the
@@ -891,6 +886,16 @@ async fn main(spawner: Spawner) {
         tick = tick.wrapping_add(1);
         // r216: this pass's boot-relative millis (idle-dim timestamping).
         let now_ms = embassy_time::Instant::now().as_millis() as u32;
+
+        // r306: the deferred LEXT check (the old boot probe's 2 s bound).
+        // The stable flag lives in BPDC.LEXTSTBL (bit 1); CLKINT.LEXTSTBLF
+        // is the interrupt flag and only sets with its enable on.
+        if lext_pending && now_ms >= LEXT_CHECK_MS {
+            lext_pending = false;
+            let crm = unsafe { embassy_at32::pac::at32f403a::CRM::steal() };
+            let ok = crm.bpdc().read().lextstbl().bit();
+            sender.push(if ok { b"[boot] lext=1\r\n" } else { b"[boot] lext=0\r\n" });
+        }
 
         for line in [4u8, 8, 9, 13, 15] {
             if !isr_seen[line as usize] && events & (1u32 << line) != 0 {
@@ -2018,7 +2023,12 @@ async fn main(spawner: Spawner) {
         // r305: a due REC sample pulls the read forward onto its due
         // instant instead of waiting for the next 200 ms read (the
         // sample's timing error drops to the loop's latency).
+        // r306: only while the meter reads OK — a failing bus left the
+        // sample due forever (next_rec_at advances on a good read only),
+        // and every loop pass hammered the dead bus with no 200 ms
+        // throttle. Failing, the plain cadence retries.
         let rec_due = rec::state() == rec::RUNNING
+            && METER_WAS_OK.load(Ordering::Relaxed)
             && next_rec_at
                 .map_or(false, |t| embassy_time::Instant::now().as_millis() >= t);
         if !pd_task::BUSY.load(Ordering::Relaxed)
@@ -2060,7 +2070,10 @@ async fn main(spawner: Spawner) {
                         now64,
                         Some(settings_core::power_history::Sample {
                             mv: mv.min(u16::MAX as u32) as u16,
-                            ma: ((ua.unsigned_abs() / 1000).min(u16::MAX as u32)) as u16,
+                            // r306: `ua` is already mA (cal.milliamps); the
+                            // old /1000 made GRAPH's current read in amps
+                            // under a 3-decimal "A" label (2.5 A -> 0.002).
+                            ma: ua.unsigned_abs().min(u16::MAX as u32) as u16,
                             mw: mw.max(0) as u32,
                         }),
                     );
@@ -2098,10 +2111,14 @@ async fn main(spawner: Spawner) {
                     if rec::state() == rec::RUNNING {
                         // r305: the absolute timeline. A pass more than
                         // one interval late (a long PD exchange, a
-                        // blocking erase) fills each missed slot with
-                        // this reading so n x interval stays true; past
+                        // blocking erase, a failed meter read) fills each
+                        // missed slot so n x interval stays true; past
                         // REC_CATCHUP_MAX slots it re-anchors loudly
                         // instead (the axis then shifts by the gap).
+                        // r306: a missed slot gets a GAP record, not this
+                        // reading — nothing was measured then, and a
+                        // copy made a meter outage look like flat data.
+                        // The reading goes into the current slot only.
                         let step = u64::from(rec::interval().max(1)) * 1000;
                         match next_rec_at {
                             None => next_rec_at = Some(now64 + step),
@@ -2110,12 +2127,13 @@ async fn main(spawner: Spawner) {
                                 let fill = missed.min(REC_CATCHUP_MAX);
                                 let rec_mv = mv.min(u16::MAX as u32) as u16;
                                 let rec_ma = ua.unsigned_abs().min(u16::MAX as u32) as u16;
-                                for _ in 0..=fill {
+                                for _ in 0..fill {
                                     if rec::state() != rec::RUNNING {
                                         break; // FLASH FULL stopped it
                                     }
-                                    rec::sample(&mut flash, rec_mv, rec_ma);
+                                    rec::sample_gap(&mut flash);
                                 }
+                                rec::sample(&mut flash, rec_mv, rec_ma);
                                 if missed > fill {
                                     next_rec_at = Some(now64 + step);
                                     let mut d = [0u8; 48];
@@ -2129,7 +2147,7 @@ async fn main(spawner: Spawner) {
                                     if missed > 0 {
                                         let mut d = [0u8; 40];
                                         let mut n = 0;
-                                        n = push_bytes(&mut d, n, b"[rec] late, filled ");
+                                        n = push_bytes(&mut d, n, b"[rec] late, gap slots ");
                                         n = push_dec(&mut d, n, missed as u32);
                                         n = push_crlf(&mut d, n);
                                         sender.push(&d[..n]);
