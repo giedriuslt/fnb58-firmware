@@ -87,7 +87,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r306";
+const BUILD: &[u8] = b"r307";
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
 /// interval; each fill is one 4-byte program). r306: the fills are GAP
@@ -554,12 +554,11 @@ async fn main(spawner: Spawner) {
         say(&d[..n]);
     }
     lcd.init().await;
-    say(b"[lcd] init done, drawing bars\r\n");
-    lcd.test_pattern().await;
-    say(b"[lcd] pattern drawn\r\n");
+    // r307: the colour-bar test screen and its 300 ms dwell are gone (user
+    // request) — the panel stays black from init until ui.enter draws the
+    // first screen.
+    say(b"[lcd] init done\r\n");
     // r121: boot beep — audible confirmation of the PA8 buzzer (pin 29).
-    // r138: dwell cut 1500 -> 300 ms; the loop (and so the boot-log flush)
-    // starts that much sooner, and ui.enter below redraws anyway.
     // r295: PC-link keeps its own higher beep (r134's 700 Hz) so the
     // mode is audible at plug-in.
     if pc_link {
@@ -567,7 +566,6 @@ async fn main(spawner: Spawner) {
     } else {
         buzzer.buzz(500, 30);
     }
-    Timer::after_millis(300).await;
 
     // --- the meter leases the shared I2C1 bus per read (r113) ---
     // (tpa_read / tpa_write live at module scope since r295: the
@@ -624,16 +622,31 @@ async fn main(spawner: Spawner) {
     // 180-degree flip reverses every axis's sign against this.
     let mut gravity0 = kxtj3::Gravity { x: 0, y: 0, z: 0 };
     if accel_ok {
-        let mut guard = pd_task::BUS.lock().await;
-        if let Some(bus) = guard.0.as_mut() {
-            for _ in 0..16 {
-                if let Ok(g) = kxtj3::read(bus).await {
-                    gravity0.x += g.x / 16;
-                    gravity0.y += g.y / 16;
-                    gravity0.z += g.z / 16;
-                }
-                Timer::after_millis(25).await;
+        // r307: 4 samples at the 50 Hz output rate after one start-up
+        // period (~90 ms), instead of 16 x 25 ms (400 ms) — gravity0 only
+        // decides the boot orientation (upside_down), a coarse sign test.
+        // The BUS is not held across the waits (the boot PD session
+        // shares it).
+        Timer::after_millis(30).await;
+        let (mut sx, mut sy, mut sz, mut got) = (0i32, 0i32, 0i32, 0i32);
+        for i in 0..4 {
+            if i > 0 {
+                Timer::after_millis(20).await;
             }
+            let mut guard = pd_task::BUS.lock().await;
+            if let Some(bus) = guard.0.as_mut()
+                && let Ok(g) = kxtj3::read(bus).await
+            {
+                sx += i32::from(g.x);
+                sy += i32::from(g.y);
+                sz += i32::from(g.z);
+                got += 1;
+            }
+        }
+        if got > 0 {
+            gravity0.x = (sx / got) as i16;
+            gravity0.y = (sy / got) as i16;
+            gravity0.z = (sz / got) as i16;
         }
         let mut d = [0u8; 80];
         let mut n = 0;

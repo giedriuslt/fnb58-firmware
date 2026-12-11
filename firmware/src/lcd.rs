@@ -317,18 +317,20 @@ impl Lcd {
     /// Bring the controller up (hardware reset, wake, registers, display
     /// on) — the C `fnb58_lcd_init` sequence verbatim.
     pub async fn init(&mut self) {
-        // Hardware reset with generous margins.
+        // r307: the waits trimmed to the ST7789V datasheet's own (590 ms
+        // -> ~140 ms): RESX low >= 10 us, 120 ms after the reset release
+        // (the controller comes out in Sleep In, fully reset — the old
+        // SWRESET + 150 ms repeated that), SLPOUT then 5 ms before the
+        // next command (10 ms here), no wait after DISPON.
         self.rst.set_high();
-        Timer::after_millis(50).await;
+        Timer::after_millis(1).await;
         self.rst.set_low();
-        Timer::after_millis(20).await;
+        Timer::after_millis(1).await;
         self.rst.set_high();
-        Timer::after_millis(150).await;
-
-        self.cmd(0x01).await; // SWRESET
-        Timer::after_millis(150).await;
-        self.cmd(0x11).await; // SLPOUT
         Timer::after_millis(120).await;
+
+        self.cmd(0x11).await; // SLPOUT
+        Timer::after_millis(10).await;
 
         self.init_regs().await;
 
@@ -338,7 +340,6 @@ impl Lcd {
 
         self.fill(0x0000).await;
         self.cmd(0x29).await; // DISPON
-        Timer::after_millis(100).await;
     }
 
     /// Address window (landscape: x 0-319, y 0-239); RAMWR follows.
@@ -418,17 +419,6 @@ impl Lcd {
     pub async fn set_inverted(&mut self, inverted: bool) {
         let madctl: u8 = if inverted { 0x60 ^ 0xC0 } else { 0x60 };
         self.cmd_data(0x36, &[madctl]).await;
-    }
-
-    /// Eight 40px vertical color bars: W R G B C M Y K.
-    pub async fn test_pattern(&mut self) {
-        const BARS: [u16; 8] = [
-            0xFFFF, 0xF800, 0x07E0, 0x001F, 0x07FF, 0xF81F, 0xFFE0, 0x0000,
-        ];
-        for (i, &bar) in BARS.iter().enumerate() {
-            let x0 = i as u16 * 40;
-            self.fill_window(x0, 0, x0 + 39, H - 1, bar).await;
-        }
     }
 
     /// r262: the 5x7 glyph for `ch` (one byte per column, bit r = row
