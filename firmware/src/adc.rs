@@ -326,9 +326,10 @@ pub fn read_tap_raw(ch: u8) -> Option<u16> {
 /// the 1.2 V internal reference so USB-supply drift does not skew it.
 /// None = conversion timed out (caller keeps the previous value).
 pub fn read_temp_deci() -> Option<i32> {
-    // The first VREFINT conversion is read and discarded (as since r136);
-    // the second one is used.
-    read_raw(17)?;
+    // r309: ONE VREFINT conversion (r136 read it twice and threw the
+    // first away). Not needed for settling: the sensor/VINTRV stay
+    // enabled from init, CH16/CH17 sample for the longest window
+    // (239.5 cycles), and vdda_mv() has always used a single read.
     let vref_raw = u32::from(read_raw(17)?);
     let temp_raw = u32::from(read_raw(16)?);
     if vref_raw == 0 {
