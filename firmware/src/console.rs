@@ -331,24 +331,6 @@ pub(crate) fn send_direct(line: &[u8]) {
     }
 }
 
-/// FNB58 command checksum: CRC-8, poly 0x39, init 0x42, no reflection,
-/// no xorout — over bytes 1..62 of a 64-byte HID report, compared to
-/// byte 63 (the OpenFNB58 tools build their commands the same way).
-pub(crate) fn crc8_fnb58(data: &[u8]) -> u8 {
-    let mut crc: u8 = 0x42;
-    for &b in data {
-        crc ^= b;
-        for _ in 0..8 {
-            crc = if crc & 0x80 != 0 {
-                (crc << 1) ^ 0x39
-            } else {
-                crc << 1
-            };
-        }
-    }
-    crc
-}
-
 /// r139: pd_task -> console lines. A tiny CS-mutex ring buffer written by
 /// the PD task (`pd_log`) and drained by the main loop into the Sender
 /// queue (behind the boot-ring flush, like everything else); the oldest
@@ -484,7 +466,7 @@ fn SysTick() {
     // across two probes (and the loop had started), name the blocking
     // stage of BOTH tasks once, straight from the exception.
     let n = SYSTICKS.fetch_add(1, Ordering::Relaxed);
-    if n % 2048 == 0 {
+    if n.is_multiple_of(2048) {
         let seq = MAIN_SEQ.load(Ordering::Relaxed);
         let last = WATCH_LAST.swap(seq, Ordering::Relaxed);
         if seq != 0 && seq == last && !WATCH_FIRED.swap(true, Ordering::Relaxed) {
@@ -552,7 +534,7 @@ pub(crate) fn dbg_stage(stage: u16) {
         use embassy_at32::pac::at32f403a::BPR;
         BPR::steal()
             .dt(0)
-            .write(|w| unsafe { w.dt().bits(u16::from(stage)) });
+            .write(|w| w.dt().bits(stage));
     }
 }
 
@@ -565,7 +547,7 @@ pub(crate) fn dbg_boot_count() -> (u16, u16) {
         use embassy_at32::pac::at32f403a::BPR;
         let bpr = BPR::steal();
         let n = bpr.dt(1).read().dt().bits().wrapping_add(1);
-        bpr.dt(1).write(|w| unsafe { w.dt().bits(n) });
+        bpr.dt(1).write(|w| w.dt().bits(n));
         (n, bpr.dt(1).read().dt().bits())
     }
 }
@@ -624,7 +606,7 @@ pub(crate) fn request_bootloader() -> u16 {
     unsafe {
         use embassy_at32::pac::at32f403a::BPR;
         let bpr = BPR::steal();
-        bpr.dt(2).write(|w| unsafe { w.dt().bits(0xB007) });
+        bpr.dt(2).write(|w| w.dt().bits(0xB007));
         bpr.dt(2).read().dt().bits()
     }
 }
@@ -677,7 +659,8 @@ unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
     // power cycle and the faulting code stayed anonymous.
     let pc = frame.pc();
     let lr = frame.lr();
-    let cfsr = core::ptr::read_volatile(0xE000ED28u32 as *const u32);
+    // SAFETY: SCB CFSR, an always-readable core register.
+    let cfsr = unsafe { core::ptr::read_volatile(0xE000ED28u32 as *const u32) };
     let mut d = [0u8; 64];
     let mut w = 0;
     w = push_bytes(&mut d, w, b"[fault] pc=");

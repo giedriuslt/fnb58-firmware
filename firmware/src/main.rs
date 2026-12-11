@@ -38,14 +38,11 @@ mod rec;
 mod flash;
 mod kxtj3;
 mod lcd;
-mod pin_trace;
 mod ui;
 
 // r167: the console/fault glue lives in console.rs, shared verbatim with
 // the pdmin probe bin — one source of truth for the log path.
 pub(crate) use console::*;
-
-static TICK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// r216: idle-dim state, module-level so the console 'b' toggle in
 /// `run_flash_command` stays consistent with the main loop's logic.
@@ -87,7 +84,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r307";
+const BUILD: &[u8] = b"r308";
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
 /// interval; each fill is one 4-byte program). r306: the fills are GAP
@@ -106,24 +103,21 @@ use embassy_executor::Spawner;
 use embassy_time::Duration;
 use embassy_time::Timer;
 use embassy_time::with_timeout;
-// The cortex_m_rt::interrupt attribute macro expands references to the
-// device's `interrupt` module — bring it into scope for the handlers.
-use embassy_at32::pac::at32f403a::interrupt;
 
 // --- the TPA626 meter on the shared I2C1 bus (INA226 protocol) ---
 use embedded_hal_async::i2c::Operation;
 use embedded_hal_async::i2c::I2c as _;
 
 async fn tpa_write(bus: &mut embassy_at32::i2c::I2c, reg: u8, val: u16) -> Result<(), embassy_at32::i2c::Error> {
-    let mut wr = [reg, (val >> 8) as u8, val as u8];
-    bus.transaction(0x40, &mut [Operation::Write(&mut wr)]).await
+    let wr = [reg, (val >> 8) as u8, val as u8];
+    bus.transaction(0x40, &mut [Operation::Write(&wr)]).await
 }
 async fn tpa_read(bus: &mut embassy_at32::i2c::I2c, reg: u8) -> Result<u16, embassy_at32::i2c::Error> {
-    let mut reg_buf = [reg];
+    let reg_buf = [reg];
     let mut buf = [0u8; 2];
     bus.transaction(
         0x40,
-        &mut [Operation::Write(&mut reg_buf), Operation::Read(&mut buf)],
+        &mut [Operation::Write(&reg_buf), Operation::Read(&mut buf)],
     )
     .await?;
     Ok(((buf[0] as u16) << 8) | buf[1] as u16)
@@ -197,7 +191,8 @@ async fn pc_link_stream() {
         }
         // Drain host commands. INIT1/INIT2/POLL/trigger all find the
         // stream already running, so none is acted on (r134); the
-        // CRC-8 check (crc8_fnb58) only mattered for the old LCD tallies.
+        // CRC-8 check only mattered for the old LCD tallies (its helper,
+        // crc8_fnb58, was removed in r308 — see git history).
         while unsafe { fnb58_hid_rx(cmd.as_mut_ptr()) } == 64 {}
     }
 }
@@ -1003,11 +998,11 @@ async fn main(spawner: Spawner) {
             // r228: a fresh capture gates the graphical redraw (~500
             // fills at the capture rate, not per loop tick).
             let mut fresh = false;
-            if let Some(update) = ripple_updates.try_changed() {
-                if !ui.ripple_hold {
-                    ripple_reading = update;
-                    fresh = true;
-                }
+            if let Some(update) = ripple_updates.try_changed()
+                && !ui.ripple_hold
+            {
+                ripple_reading = update;
+                fresh = true;
             }
             let reference = Some(ripple::REFERENCE.load(Ordering::Relaxed));
             ui.draw_ripple(&mut lcd, ripple_reading.as_ref(), reference, fresh)
@@ -1917,7 +1912,7 @@ async fn main(spawner: Spawner) {
                     let mut d = [0u8; 32];
                     let mut n = 0;
                     n = push_bytes(&mut d, n, b"[ripple] tb=");
-                    n = push_dec(&mut d, n, u32::from(all[next].us_per_div()));
+                    n = push_dec(&mut d, n, all[next].us_per_div());
                     n = push_bytes(&mut d, n, b"us\r\n");
                     sender.push(&d[..n]);
                 }
@@ -1998,34 +1993,34 @@ async fn main(spawner: Spawner) {
         // Orientation poll: 200 ms cadence; a flip must hold ~1 s before
         // the screen rotates (kws-x1's settle approach). r172: gated on
         // BUSY (see the draw_pd note) — not on SESSION_ACTIVE.
-        if accel_ok && !pd_task::BUSY.load(Ordering::Relaxed) && tick % 20 == 0 {
+        if accel_ok && !pd_task::BUSY.load(Ordering::Relaxed) && tick.is_multiple_of(20) {
             MAIN_STAGE.store(3, Ordering::Relaxed); // accel BUS lock
             let mut guard = pd_task::BUS.lock().await;
-            if let Some(bus) = guard.0.as_mut() {
-                if let Ok(g) = kxtj3::read(bus).await {
-                    // r256: absolute orientation from the screen's vertical
-                    // axis (kxtj3::Gravity::upside_down). No confident
-                    // reading (flat on the desk, on a short end, mid-tilt)
-                    // = no evidence: the hold restarts and the screen
-                    // keeps its current orientation.
-                    let detected = g.upside_down();
-                    // The hold counts consecutive polls agreeing with the
-                    // detected state; when it has settled for ~1 s and the
-                    // settled state differs from the APPLIED one, apply it
-                    // (works for the flip AND the un-flip).
-                    let now_flipped = detected.unwrap_or(last_seen);
-                    if detected.is_some() && now_flipped == last_seen {
-                        flip_hold += 1;
-                    } else {
-                        flip_hold = 0;
-                        last_seen = now_flipped;
-                    }
-                    if flip_hold >= 5 && flipped != now_flipped {
-                        flipped = now_flipped;
-                        lcd.set_inverted(flipped).await;
-                        // Force a full screen refresh (the chrome moved).
-                        ui.enter(&mut lcd, ui.screen).await;
-                    }
+            if let Some(bus) = guard.0.as_mut()
+                && let Ok(g) = kxtj3::read(bus).await
+            {
+                // r256: absolute orientation from the screen's vertical
+                // axis (kxtj3::Gravity::upside_down). No confident
+                // reading (flat on the desk, on a short end, mid-tilt)
+                // = no evidence: the hold restarts and the screen
+                // keeps its current orientation.
+                let detected = g.upside_down();
+                // The hold counts consecutive polls agreeing with the
+                // detected state; when it has settled for ~1 s and the
+                // settled state differs from the APPLIED one, apply it
+                // (works for the flip AND the un-flip).
+                let now_flipped = detected.unwrap_or(last_seen);
+                if detected.is_some() && now_flipped == last_seen {
+                    flip_hold += 1;
+                } else {
+                    flip_hold = 0;
+                    last_seen = now_flipped;
+                }
+                if flip_hold >= 5 && flipped != now_flipped {
+                    flipped = now_flipped;
+                    lcd.set_inverted(flipped).await;
+                    // Force a full screen refresh (the chrome moved).
+                    ui.enter(&mut lcd, ui.screen).await;
                 }
             }
         }
@@ -2043,7 +2038,7 @@ async fn main(spawner: Spawner) {
         let rec_due = rec::state() == rec::RUNNING
             && METER_WAS_OK.load(Ordering::Relaxed)
             && next_rec_at
-                .map_or(false, |t| embassy_time::Instant::now().as_millis() >= t);
+                .is_some_and(|t| embassy_time::Instant::now().as_millis() >= t);
         if !pd_task::BUSY.load(Ordering::Relaxed)
             && (now_ms.wrapping_sub(next_meter_ms) as i32 >= 0 || rec_due)
         {
@@ -2257,7 +2252,7 @@ async fn main(spawner: Spawner) {
         // Periodic diag heartbeat with the build tag, queue depth, the
         // send-failure count (f>0 = the host is not collecting packets)
         // and the PD power state (pd=1 adds the per-CC receiver diag).
-        if tick % 200 == 0 {
+        if tick.is_multiple_of(200) {
             // r140: 128-wide so every field's worst case fits (the old 96
             // could overflow at 5-digit rx_packets / negative temps).
             // r190: 160 — the QC dp=/dm= fields join the line.
@@ -2341,7 +2336,7 @@ async fn main(spawner: Spawner) {
                 match (&ripple_reading, ripple::REFERENCE.load(Ordering::Relaxed)) {
                     (Some(r), reference) => {
                         n = push_bytes(&mut d, n, b" tb=");
-                        n = push_dec(&mut d, n, u32::from(r.timebase.us_per_div()));
+                        n = push_dec(&mut d, n, r.timebase.us_per_div());
                         n = push_bytes(&mut d, n, b" pp=");
                         // The estimator itself rejects a zero/saturated
                         // reference (Some only when it is usable).
@@ -2550,23 +2545,23 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             if cal.zero_ua < 0 {
                 n = push_byte(&mut d, n, b'-');
             }
-            n = push_dec(&mut d, n, cal.zero_ua.unsigned_abs() as u32);
+            n = push_dec(&mut d, n, cal.zero_ua.unsigned_abs());
             n = push_bytes(&mut d, n, b" c=");
             if cal.current_ppm < 0 {
                 n = push_byte(&mut d, n, b'-');
             }
-            n = push_dec(&mut d, n, cal.current_ppm.unsigned_abs() as u32);
+            n = push_dec(&mut d, n, cal.current_ppm.unsigned_abs());
             n = push_bytes(&mut d, n, b" v=");
             if cal.voltage_ppm < 0 {
                 n = push_byte(&mut d, n, b'-');
             }
-            n = push_dec(&mut d, n, cal.voltage_ppm.unsigned_abs() as u32);
+            n = push_dec(&mut d, n, cal.voltage_ppm.unsigned_abs());
             // r273: the voltage zero (µV).
             n = push_bytes(&mut d, n, b" zv=");
             if cal.zero_uv < 0 {
                 n = push_byte(&mut d, n, b'-');
             }
-            n = push_dec(&mut d, n, cal.zero_uv.unsigned_abs() as u32);
+            n = push_dec(&mut d, n, cal.zero_uv.unsigned_abs());
             n = push_bytes(&mut d, n, b" raw=");
             n = push_dec(&mut d, n, u32::from(bus));
             n = push_byte(&mut d, n, b'/');

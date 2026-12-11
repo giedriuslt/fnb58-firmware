@@ -53,9 +53,14 @@ static PERIOD_TICKS: AtomicU32 = AtomicU32::new(0);
 /// (Remap 01 also reroutes CH3/CH4 to PA2/PA3 — the D± read taps, which
 /// are analog-configured pads, so that routing is inert.)
 pub unsafe fn init(timer_hz: u32) -> u8 {
-    let crm = pac::at32f403a::CRM::steal();
-    let iomux = pac::at32f403a::IOMUX::steal();
-    let tmr = pac::at32f403a::TMR2::steal();
+    // SAFETY: the exclusive-startup contract above (this fn's own).
+    let (crm, iomux, tmr) = unsafe {
+        (
+            pac::at32f403a::CRM::steal(),
+            pac::at32f403a::IOMUX::steal(),
+            pac::at32f403a::TMR2::steal(),
+        )
+    };
 
     // The IOMUX sits on APB2 and its clock is OFF this early (Lcd::new()
     // enables it later) — register writes to a clock-dead peripheral are
@@ -64,14 +69,16 @@ pub unsafe fn init(timer_hz: u32) -> u8 {
 
     // PB3 alternate-function push-pull (the timer drives the pad; a
     // plain GPIO output mode would keep the pad off the timer).
+    // SAFETY: PB3 is claimed once per boot (the contract above).
     core::mem::forget(
-        AlternatePin::new_push_pull(Port::B, 3, Drive::Moderate).expect("PB3 claim"),
+        unsafe { AlternatePin::new_push_pull(Port::B, 3, Drive::Moderate) }.expect("PB3 claim"),
     );
 
     // TMR2 partial remap 01 (RM IOMUX chapter p.114): CH1/PA15,
     // CH2/PB3, CH3/PA2, CH4/PA3. Read-modify-write: REMAP also holds
     // TMR1/TMR3/TMR4 mux fields.
-    iomux.remap().modify(|_, w| w.tmr2_mux().bits(0b01));
+    // SAFETY: 0b01 is a defined TMR2_MUX value (partial remap 01).
+    iomux.remap().modify(|_, w| unsafe { w.tmr2_mux().bits(0b01) });
     let mux = iomux.remap().read().tmr2_mux().bits();
 
     crm.apb1en().modify(|_, w| w.tmr2().bit(true));

@@ -55,17 +55,6 @@ impl Gravity {
         }
         Some(self.x > 0)
     }
-
-    /// True when the vector is dominated by one axis (a settled, flat or
-    /// upright device — not mid-tilt).
-    pub fn settled(&self) -> bool {
-        // ~0.5 g per count band at ±2 g / 12 bits ≈ 512 counts.
-        let big = |v: i16| v.abs() > 400;
-        let small = |v: i16| v.abs() < 300;
-        (big(self.x) && small(self.y) && small(self.z))
-            || (big(self.y) && small(self.x) && small(self.z))
-            || (big(self.z) && small(self.x) && small(self.y))
-    }
 }
 
 /// Configure the KXTJ3: high resolution, 50 Hz output. Returns false when
@@ -75,7 +64,7 @@ pub async fn init(bus: &mut I2c) -> bool {
     if bus
         .transaction(
             ADDRESS,
-            &mut [Operation::Write(&mut [WHO_AM_I]), Operation::Read(&mut id)],
+            &mut [Operation::Write(&[WHO_AM_I]), Operation::Read(&mut id)],
         )
         .await
         .is_err()
@@ -89,7 +78,7 @@ pub async fn init(bus: &mut I2c) -> bool {
 }
 
 async fn write(bus: &mut I2c, reg: u8, val: u8) -> Result<(), ()> {
-    bus.transaction(ADDRESS, &mut [Operation::Write(&mut [reg, val])])
+    bus.transaction(ADDRESS, &mut [Operation::Write(&[reg, val])])
         .await
         .map_err(|_| ())
 }
@@ -99,7 +88,7 @@ async fn write(bus: &mut I2c, reg: u8, val: u8) -> Result<(), ()> {
 /// shifted down by 4 as a signed 12-bit value.
 pub async fn read(bus: &mut I2c) -> Result<Gravity, ()> {
     let mut buf = [0u8; 6];
-    bus.transaction(ADDRESS, &mut [Operation::Write(&mut [XOUT_L]), Operation::Read(&mut buf)])
+    bus.transaction(ADDRESS, &mut [Operation::Write(&[XOUT_L]), Operation::Read(&mut buf)])
         .await
         .map_err(|_| ())?;
     // 12-bit two's complement, left-justified: the logical shift right
@@ -108,7 +97,7 @@ pub async fn read(bus: &mut I2c) -> Result<Gravity, ()> {
     let axis = |l: u8, h: u8| -> i16 {
         let v = (((h as u16) << 8 | l as u16) >> 4) & 0x0FFF;
         if v & 0x0800 != 0 {
-            (v | 0xF000) as u16 as i16
+            (v | 0xF000) as i16
         } else {
             v as i16
         }

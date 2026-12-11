@@ -15,7 +15,7 @@
 use crate::console::{push_byte, push_bytes, push_crlf};
 use crate::console;
 use embassy_at32::gpio::{AlternatePin, Drive, OutputPin, Port};
-use embassy_at32::spi::{Divider, Mode, Spi};
+use embassy_at32::spi::Spi;
 use embassy_time::Timer;
 
 /// Screen geometry: landscape 320x240.
@@ -259,8 +259,8 @@ impl Lcd {
             let ya = t as i64 * dy as i64 / dx as i64;
             let yb = (t + 1).min(dx) as i64 * dy as i64 / dx as i64;
             let (ya, yb) = (ya.min(yb), ya.max(yb));
-            let a = (i64::from(y0) + ya).max(0).min(239) as u16;
-            let b = (i64::from(y0) + yb).max(0).min(239) as u16;
+            let a = (i64::from(y0) + ya).clamp(0, 239) as u16;
+            let b = (i64::from(y0) + yb).clamp(0, 239) as u16;
             self.fill_window(x, a, x, b, color).await;
         }
     }
@@ -508,7 +508,7 @@ impl Lcd {
 
         let w = 5 * u16::from(scale);
         let h = 7 * u16::from(scale);
-        debug_assert!(scale >= 1 && scale <= 4, "glyph buffer is sized for scale 4");
+        debug_assert!((1..=4).contains(&scale), "glyph buffer is sized for scale 4");
         self.set_window(x, y, x + w - 1, y + h - 1).await;
 
         let mut buf = [0u8; 1120];

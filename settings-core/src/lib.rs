@@ -170,7 +170,7 @@ pub const BOOT_ARMED: u32 = 1 << 16;
 
 /// Pack a boot target (`kind` 0 fixed, 1 PPS, 2 AVS).
 pub fn boot_bits(kind: u8, mv: u16) -> u32 {
-    BOOT_ARMED | (u32::from(kind & 0b11) << 17) | ((u32::from(mv) / 20 & 0x7FF) << 19)
+    BOOT_ARMED | (u32::from(kind & 0b11) << 17) | (((u32::from(mv) / 20) & 0x7FF) << 19)
 }
 
 /// Decode a record word's boot target: `(kind, mv)` when armed with a
@@ -196,7 +196,7 @@ pub fn boot_trigger_bits(row: u8, mv: u16) -> u32 {
     BOOT_ARMED
         | (BOOT_KIND_TRIGGER << 17)
         | (u32::from(row & 0b111) << 19)
-        | ((u32::from(mv) / 100 & 0xFF) << 22)
+        | (((u32::from(mv) / 100) & 0xFF) << 22)
 }
 
 /// r289: decode a TRIGGER-page boot: `(row, mv)` when armed with kind 3.
@@ -238,24 +238,24 @@ pub fn scan_records(
         if word == BLANK && check == BLANK {
             return (state, Some(slot));
         }
-        if valid(word, check) {
-            if !state.cal.read(word) {
-                // kws-x1's fold (settings_store.rs:67): the LATER record
-                // replaces — records iterate oldest-to-newest, and claims
-                // advance 0,1,... (r220) — a later-claimed (newer) sector
-                // scanned later overrides an earlier one, exactly the
-                // "only the newest claimed sector has room" invariant.
-                if let Some(minutes) = dim_minutes_from_record(word) {
-                    state.dim = Some(minutes);
-                }
-                if let Some(idx) = energy_memory_from_record(word) {
-                    state.energy = Some(idx);
-                }
-                state.passthrough = passthrough_from_record(word);
-                state.rec = Some(rec_interval_from_record(word));
-                state.tone_muted = tone_muted_from_record(word);
-                state.boot = word & 0x3FFF_0000;
+        if valid(word, check)
+            && !state.cal.read(word)
+        {
+            // kws-x1's fold (settings_store.rs:67): the LATER record
+            // replaces — records iterate oldest-to-newest, and claims
+            // advance 0,1,... (r220) — a later-claimed (newer) sector
+            // scanned later overrides an earlier one, exactly the
+            // "only the newest claimed sector has room" invariant.
+            if let Some(minutes) = dim_minutes_from_record(word) {
+                state.dim = Some(minutes);
             }
+            if let Some(idx) = energy_memory_from_record(word) {
+                state.energy = Some(idx);
+            }
+            state.passthrough = passthrough_from_record(word);
+            state.rec = Some(rec_interval_from_record(word));
+            state.tone_muted = tone_muted_from_record(word);
+            state.boot = word & 0x3FFF_0000;
         }
         slot += RECORD;
         if slot + RECORD > end {

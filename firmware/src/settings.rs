@@ -42,11 +42,11 @@
 //! sector starts with all of them").
 
 use crate::console::{push_byte, push_bytes};
-use settings_core::calibration::{Calibration, FIELDS, Found};
+use settings_core::calibration::{Calibration, FIELDS};
 use settings_core::energy_store::{self, Storage};
 use settings_core::{CLAIM, FIRST, FILLER, RECORD, BLANK};
-use settings_core::{dim_minutes_to_record, energy_memory_from_record, scan_records};
-use settings_core::{passthrough_from_record, settings_word, ScanState};
+use settings_core::{dim_minutes_to_record, scan_records};
+use settings_core::{settings_word, ScanState};
 
 use crate::flash::{self, Flash};
 
@@ -260,7 +260,7 @@ fn scan(flash: &mut Flash, sector: u32, state: ScanState) -> (ScanState, Option<
         return (state, None);
     }
     let words = buf
-        .chunks_exact(8)
+        .as_chunks::<8>().0.iter()
         .map(|pair| {
             (
                 u32::from_le_bytes(pair[..4].try_into().unwrap()),
@@ -502,10 +502,11 @@ pub fn save(
     tone_muted: bool,
     cal: Calibration,
 ) {
-    let Some(word) = dim_minutes_to_record(minutes) else {
+    // Validation only: the record itself is built by settings_word below.
+    if dim_minutes_to_record(minutes).is_none() {
         log(b"[set] save refused (bad value)\r\n");
         return;
-    };
+    }
     let word = settings_word(minutes, energy_idx, passthrough, rec_idx, tone_muted)
         | BOOT.load(core::sync::atomic::Ordering::Relaxed);
     if word == store.saved.0 && cal == store.saved.1 {
@@ -565,7 +566,7 @@ pub fn save(
                 n = push_byte(&mut d, n, b);
             }
             n = push_bytes(&mut d, n, b" saved s=");
-            n = crate::push_dec(&mut d, n, u32::from(sector));
+            n = crate::push_dec(&mut d, n, sector);
             n = push_bytes(&mut d, n, b"\r\n");
             log(&d[..n]);
             log_cal(b"[set] cal", cal);

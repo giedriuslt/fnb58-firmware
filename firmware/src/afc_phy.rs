@@ -217,7 +217,7 @@ pub fn now_cycles() -> u32 {
 }
 
 fn cycles() -> u32 {
-    DWT::get_cycle_count()
+    DWT::cycle_count()
 }
 
 /// The D− single-wire PHY. One exchange per instance: `new()` captures

@@ -59,7 +59,7 @@ impl AvsRange {
     }
 
     pub fn contains(&self, mv: u16) -> bool {
-        (self.min_mv..=self.max_mv).contains(&mv) && mv % STEP_MV == 0
+        (self.min_mv..=self.max_mv).contains(&mv) && mv.is_multiple_of(STEP_MV)
     }
 
     /// The APDO's Maximum Current at `mv` (the 9-15 V current up to and

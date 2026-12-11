@@ -28,21 +28,30 @@
 #![no_std]
 #![no_main]
 
+// The modules below are shared with the main fnb58-firmware bin, which
+// uses all of them; this minimal probe uses only a slice, so their
+// unused-here items are allowed rather than warned on (r308).
 #[path = "../board.rs"]
+#[allow(dead_code)]
 mod board;
 #[path = "../console.rs"]
+#[allow(dead_code)]
 mod console;
 #[path = "../pd_phy.rs"]
+#[allow(dead_code)]
 mod pd_phy;
 // r238: the cable page's pure model — pd_task's scroll-driven MODES read
 // calls cable_page::svid_index; the screen-side functions are dead code
 // here and drop out at link time.
 #[path = "../cable_summary.rs"]
+#[allow(dead_code)]
 mod cable_summary;
 #[path = "../cable_page.rs"]
+#[allow(dead_code)]
 mod cable_page;
 // BUS (the shared I2C1 cell) lives in pd_task; the probe never spawns it.
 #[path = "../pd_task.rs"]
+#[allow(dead_code)]
 mod pd_task;
 
 // pd_phy/pd_task address these through the crate root.
@@ -215,7 +224,7 @@ async fn main(spawner: Spawner) {
             sender.drain();
         }
         tick = tick.wrapping_add(1);
-        if tick % 500 == 0 {
+        if tick.is_multiple_of(500) {
             // 5 s heartbeat: probe stage, queue depth, rejected sends, INT
             // count. No PD phase decoding — the [m] lines carry that.
             let mut d = [0u8; 80];
@@ -262,7 +271,6 @@ async fn probe() {
     // Set after a session that received NOTHING: the next attempt is a
     // wake (restart_unheard Hard Reset, r147 flow), not a negotiate.
     let mut wake_due = false;
-    let mut contracted_9v = false;
 
     // r169: NEVER park. The r167/r168 probe stopped after MAX_ATTEMPTS and
     // the user's switch toggles then did nothing ("nothing more is logged
@@ -395,7 +403,6 @@ async fn probe() {
         let outcome = negotiate(&mut phy, t0_ms).await;
         match outcome {
             Negotiate::Contracted => {
-                contracted_9v = true;
                 pd_log(b"[pdmin] SUCCESS 9v contract\r\n");
                 // No quiesce: the contract stays alive (RX on, auto-GoodCRC
                 // keeps acknowledging; the probe just stops talking). No
@@ -430,10 +437,9 @@ async fn probe() {
         }
     }
 
-    if !contracted_9v {
-        pd_log(b"[pdmin] GAVE UP: no 9v contract\r\n");
-        dbg_stage(14);
-    }
+    // r308: the loop's only exit is the 9 V contract's `break` (it never
+    // parks since r169), so the old "GAVE UP" branch here was unreachable
+    // and has been removed with its flag.
     console::PD_STAGE.store(0, Ordering::Relaxed);
 }
 
@@ -840,7 +846,7 @@ async fn log_vbus(ty: u8) {
                 n += 1;
             }
             n = push_dec(&mut d, n, u32::from(ty));
-            if mv >= 8100 && mv <= 9900 {
+            if (8100..=9900).contains(&mv) {
                 for &b in b" (9v)\r\n" {
                     d[n] = b;
                     n += 1;

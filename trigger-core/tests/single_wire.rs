@@ -527,8 +527,8 @@ fn scp_falls_back_to_fcp_on_an_fcp_only_adapter() {
     assert_eq!(t.in_use(), Kind::Fcp);
     assert_eq!(t.setpoint(), Some((9_000, None)));
     assert_eq!(regs(&s)[0x2c], 90);
-    // A retarget in fallback mode picks the highest listed level again.
-    now += 100;
+    // A retarget in fallback mode picks the highest listed level again
+    // (retarget takes no time input, so no clock step is needed).
     assert_eq!(t.retarget(15_000), Ok(12_000));
 
     // An adapter that NACKs the SCP identification registers.

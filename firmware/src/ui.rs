@@ -306,9 +306,9 @@ fn graph_scale(peak: u32) -> u32 {
 /// e.g. 25000 is "25", 1500 is "1.5" and 250 is "0.25" (kws-x1's
 /// scale_label). NUL-terminated; returns the length.
 fn scale_label(buf: &mut [u8; 24], milli: u32) -> usize {
-    let (v, dec) = if milli % 1000 == 0 {
+    let (v, dec) = if milli.is_multiple_of(1000) {
         (milli / 1000, 0)
-    } else if milli % 100 == 0 {
+    } else if milli.is_multiple_of(100) {
         (milli / 100, 1)
     } else {
         (milli / 10, 2)
@@ -1681,7 +1681,6 @@ impl Ui {
                 Some(PpsFocus::Volts) => b"LR:VOLT OK:AMPS BK:X",
                 Some(PpsFocus::Amps) => b"LR:AMPS OK:REQ BK:X",
             },
-            _ => b"OK:TGT",
         };
         // r278: the bar sits flush with the panel's foot — scale 2 glyphs
         // are 14 rows tall, so y 225..238 leaves only row 239 empty
@@ -2469,7 +2468,7 @@ impl Ui {
             impl Label {
                 fn pixel(&self, x: i32, row: i32) -> Option<u16> {
                     let (dx, dy) = (x - self.x, row - self.y);
-                    if dx < 0 || dy < 0 || dy >= 7 || dx >= self.len as i32 * 6 {
+                    if dx < 0 || !(0..7).contains(&dy) || dx >= self.len as i32 * 6 {
                         return None;
                     }
                     let glyph = Lcd::glyph(self.text[(dx / 6) as usize]);
@@ -2753,7 +2752,7 @@ impl Ui {
         )
         .await;
         let clipped = reading.is_some_and(|r| r.clipped());
-        let limited = plot.as_ref().map_or(false, |(_, p)| p.limited);
+        let limited = plot.as_ref().is_some_and(|(_, p)| p.limited);
         let status: &[u8] = match reading {
             None => b"NO CAPTURE",
             Some(_) if clipped => b"CLIPPED",
@@ -2779,7 +2778,7 @@ impl Ui {
         let mut n = 0;
         if timebase_ok {
             n = push_byte(&mut scratch, n, b'~');
-            n = crate::push_dec(&mut scratch, n, u32::from(timebase.us_per_div()));
+            n = crate::push_dec(&mut scratch, n, timebase.us_per_div());
         } else {
             n = push_byte(&mut scratch, n, b'-');
             n = push_byte(&mut scratch, n, b'-');
@@ -3128,7 +3127,7 @@ impl Ui {
         lcd: &mut Lcd,
         history: &settings_core::power_history::History,
     ) {
-        use settings_core::power_history::{GraphTrace, GraphWindow};
+        use settings_core::power_history::GraphTrace;
         // Redraw only on a new second-average (or a view change) — the
         // ~600-fill plot at the 1 Hz sample rate, not every loop tick.
         let identity = (
@@ -3258,7 +3257,7 @@ impl Ui {
         // One column per second, or the highest second per pixel column
         // when the window outgrows the plot (kws-x1's column fold).
         let seconds = self.graph_window.seconds();
-        let columns = (seconds as usize).min((right - left + 1) as usize);
+        let columns = seconds.min((right - left + 1) as usize);
         let mut previous: Option<(u16, u16)> = None;
         let mut column: (usize, Option<u32>) = (0, None);
         for (second, sample) in history.recent(self.graph_window).enumerate() {

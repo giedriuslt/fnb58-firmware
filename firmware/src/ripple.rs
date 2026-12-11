@@ -45,7 +45,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::watch::Watch;
 use embassy_time::{Duration, Timer, with_timeout};
 
-use ripple_core::ripple::{PeakHistory, Reading, SAMPLE_COUNT, SampleTime, Timebase};
+use ripple_core::ripple::{PeakHistory, Reading, SAMPLE_COUNT, Timebase};
 use ripple_core::spectrum::Spectrum;
 
 /// The shared ADC's clock — PCLK2 96 MHz / 8 (adc.rs). The ADCDIV in
@@ -147,13 +147,12 @@ fn m2m_run() {
     use embassy_at32::pac::at32f403a::dma1::channel::ctrl::{DTD_A, MWIDTH_A, PWIDTH_A};
     let dma1 = unsafe { pac::at32f403a::DMA1::steal() };
     let ch = dma1.channel(usize::from(DMA_CHANNEL - 1));
-    // SAFETY: single task context; buffers are this module's statics.
-    let (src, dst) = unsafe {
-        (
-            core::ptr::addr_of_mut!(M2M_SRC) as *mut u32,
-            core::ptr::addr_of_mut!(M2M_DST) as *mut u32,
-        )
-    };
+    // Raw addresses only (no reference is formed); single task context,
+    // buffers are this module's statics.
+    let (src, dst) = (
+        core::ptr::addr_of_mut!(M2M_SRC) as *mut u32,
+        core::ptr::addr_of_mut!(M2M_DST) as *mut u32,
+    );
     ch.ctrl().modify(|_, w| w.chen().disable());
     // SAFETY: whole-value registers; 8 items, plain addresses.
     unsafe {
@@ -225,7 +224,7 @@ fn log(line: &[u8]) {
 fn init() -> Option<dma::Channel> {
     // SAFETY: exclusive-startup contract — this task alone claims PA6,
     // DMA1 channel 1 and the DMA1_CHANNEL1 vector. Nothing else
-    /// configures them (PANEL_DMA's panel never existed in the build).
+    // configures them (PANEL_DMA's panel never existed in the build).
     unsafe {
         // PA6 analog (the ripple node). The claim is kept alive for the
         // boot by leaking the token, like the other pin claims.
@@ -422,7 +421,7 @@ fn dump_fail(fail: Fail, samples: &[u16; SAMPLE_COUNT]) {
 
 /// The channel's live address wiring (r205): PADDR/MADDR as the DMA
 /// holds them, plus the intended buffer address — one `[ripple]` line.
-fn log_dma_wide(channel: &dma::Channel, buffer: *const u32) {
+fn log_dma_wide(buffer: *const u32) {
     let dma1 = unsafe { pac::at32f403a::DMA1::steal() };
     let ch = dma1.channel(usize::from(DMA_CHANNEL - 1));
     let mut d = [0u8; 64];
@@ -546,7 +545,7 @@ pub async fn run() {
                         log(b"[ripple] self c17 FAIL\r\n");
                     }
                 }
-                log_dma_wide(channel, buffer);
+                log_dma_wide(buffer);
                 // r207: the same burst on the real pickup — the PA6
                 // verdict without needing the screen (the 'a' scan read
                 // c6 ~2234 by CPU; this checks it through the DMA).
@@ -590,7 +589,7 @@ pub async fn run() {
                     }
                     None => log(b"[ripple] self32 FAIL\r\n"),
                 }
-                log_dma_wide(channel, wide.as_ptr());
+                log_dma_wide(wide.as_ptr());
                 sample_code = 0xFF;
             } else {
                 log(b"[ripple] self32 NOCHANNEL\r\n");

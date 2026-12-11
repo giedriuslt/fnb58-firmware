@@ -19,7 +19,7 @@
 //! records the pure-HICK PLL variant for logic-only work.
 
 use embassy_at32::clocks::{AhbDiv, ApbDiv, Config, PllSource};
-use embassy_at32::gpio::{Drive, Port};
+use embassy_at32::gpio::Port;
 
 /// The board crystal frequency. **UNVERIFIED**: 8 MHz is the standard
 /// AT32 board value, but the FNB58's crystal (if present) has not been
@@ -39,17 +39,9 @@ pub const HEXT_HZ: u32 = 8_000_000;
 /// the trailer sector (0x080FF800..) are never part of this image.
 pub const APP_BASE: u32 = 0x0800_4000;
 
-/// Panel geometry: the ST7789's native 240x320 memory, rotated to
-/// landscape. `0x60` is MX | MV (as the KWS-X1 panel used); a full-size
-/// panel needs no window offsets in this rotation.
-pub const WIDTH: u16 = 320;
-pub const HEIGHT: u16 = 240;
-pub const MADCTL: u8 = 0x60;
 /// 180-degree flipped landscape, once orientation is confirmable on glass.
 #[allow(dead_code)]
 pub const MADCTL_FLIPPED: u8 = 0xA0;
-pub const X_OFFSET: u16 = 0;
-pub const Y_OFFSET: u16 = 0;
 
 // --- VERIFIED PINS (hardware-confirmed; full map in the README) ---
 
@@ -66,50 +58,12 @@ pub const PIN_BTN_BACK: (Port, u8) = (Port::B, 9);
 #[allow(dead_code)]
 pub const PIN_BTN_RIGHT: (Port, u8) = (Port::B, 8);
 
-// --- UNVERIFIED PIN MAP (historical guesses; see README) ---
-
-/// SPI1 SCK (F1-style fixed alternate function).
-pub const PIN_SPI_SCK: (Port, u8) = (Port::A, 5);
-/// SPI1 MOSI (F1-style fixed alternate function).
-pub const PIN_SPI_MOSI: (Port, u8) = (Port::A, 7);
-/// Panel data/command select.
-pub const PIN_DC: (Port, u8) = (Port::B, 0);
-/// Panel reset.
-pub const PIN_RST: (Port, u8) = (Port::B, 1);
-/// Panel chip select, held low while the display is driven.
-pub const PIN_CS: (Port, u8) = (Port::A, 4);
-/// Backlight enable (simple digital on; move to a timer channel when the
-/// real pin is known).
-pub const PIN_BACKLIGHT: (Port, u8) = (Port::B, 3);
-
-/// SPI mode for the ST7789 (CPOL 0, CPHA 0; the KWS-X1 also used the
-/// sampled-on-first-edge family).
-pub const SPI_MODE: embassy_at32::spi::Mode = embassy_at32::spi::Mode::Mode0;
-/// 96 MHz APB2 / 4 = 24 MHz SCK: a conservative first-light rate; /2
-/// (48 MHz) is near the ST7789's write limit and can be tried next.
-pub const SPI_DIVIDER: embassy_at32::spi::Divider = embassy_at32::spi::Divider::Div4;
-
-/// Initial output levels: CS active low, DC idle low, reset released high,
-/// backlight off until the panel is initialized.
-pub const CS_LEVEL: bool = false;
-pub const DC_LEVEL: bool = false;
-pub const RST_LEVEL: bool = true;
-pub const BACKLIGHT_LEVEL: bool = false;
-pub const PIN_DRIVE: Drive = Drive::Moderate;
-
-/// DMA unit and channel (1-based) used for panel pixel bursts.
-pub const PANEL_DMA: (embassy_at32::dma::Unit, u8) = (embassy_at32::dma::Unit::Dma1, 1);
-
-/// QC2.0 data-line front end (user board trace, 2026-11-08): PA5
-/// (pin 15, DAC2_OUT) drives D+ through 100 Ω, PA4 (pin 14, DAC1_OUT)
-/// drives D− through 100 Ω; PA3 (pin 13, ADC12_IN3) reads D+ and PA2
-/// (pin 12, ADC12_IN2) reads D− through 1 kΩ each. The RS2228 mux
-/// (PB2) is not in this path. Drivers: dac.rs (drive) and adc.rs
-/// (read_line_mv); the protocol task is qc_task.rs.
-pub const QC_DP_DRIVE: (Port, u8) = (Port::A, 5);
-pub const QC_DM_DRIVE: (Port, u8) = (Port::A, 4);
-pub const QC_DP_READ: (Port, u8) = (Port::A, 3);
-pub const QC_DM_READ: (Port, u8) = (Port::A, 2);
+// QC2.0 data-line front end (user board trace, 2026-11-08): PA5
+// (pin 15, DAC2_OUT) drives D+ through 100 Ω, PA4 (pin 14, DAC1_OUT)
+// drives D− through 100 Ω; PA3 (pin 13, ADC12_IN3) reads D+ and PA2
+// (pin 12, ADC12_IN2) reads D− through 1 kΩ each. The RS2228 mux
+// (PB2) is not in this path. Drivers: dac.rs (drive) and adc.rs
+// (read_line_mv); the protocol task is qc_task.rs.
 
 /// Power-path hardware (user board trace, 2026-10-30): four ~20-ohm
 /// power resistors and one MOSFET sit directly behind the AT32. The

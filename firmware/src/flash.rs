@@ -122,7 +122,7 @@ impl Flash {
 
     /// Poll status BUSY until clear (bounded). `bound` in poll rounds.
     fn wait_ready(&mut self, bound: u32) -> Result<(), ()> {
-        let mut tx = [CMD_RDSR, 0];
+        let tx = [CMD_RDSR, 0];
         for _ in 0..bound {
             let mut rx = [0u8; 2];
             self.transfer(&tx, &mut rx)?;

@@ -18,7 +18,6 @@ use embassy_sync::signal::Signal;
 use embassy_time::Timer;
 use fusb302_pd::observation::{Observation, Phase};
 use fusb302_pd::startup::Report;
-use pd_protocol::pd_sniff as _pd_sniff_types;
 use pd_protocol::pd_spr;
 
 use crate::console::PD_STAGE as STAGE;
@@ -53,7 +52,7 @@ pub static START: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static BTN: AtomicU8 = AtomicU8::new(0);
 
 /// r171: the user-selected request target, cycled with LEFT/RIGHT on the
-/// PPS screen (pd_task::CHOICES_MV). The boot session arms it as-is, so
+/// PPS screen. The boot session arms it as-is, so
 /// the boot contract is whatever was last chosen (default 5 V).
 pub static DESIRED_MV: AtomicU16 = AtomicU16::new(5000);
 
@@ -119,23 +118,6 @@ pub static CAPS_RAW: [core::sync::atomic::AtomicU32; 7] = [
     core::sync::atomic::AtomicU32::new(0),
     core::sync::atomic::AtomicU32::new(0),
 ];
-
-/// The selectable fixed targets (the PD screen cycles through these).
-pub const CHOICES_MV: [u16; 5] = [5000, 9000, 12000, 15000, 20000];
-
-/// Cycle [`DESIRED_MV`] by one step in `dir` (+1 right / -1 left), with
-/// wraparound. Returns the new value for the console line.
-pub fn cycle_desired(dir: i16) -> u16 {
-    let current = DESIRED_MV.load(Ordering::Relaxed);
-    let mut index = CHOICES_MV
-        .iter()
-        .position(|&mv| mv == current)
-        .unwrap_or(0);
-    index = (index as i16 + dir).rem_euclid(CHOICES_MV.len() as i16) as usize;
-    let next = CHOICES_MV[index];
-    DESIRED_MV.store(next, Ordering::Relaxed);
-    next
-}
 
 /// r173: set by the PD screen's OK-commit. The engine's control callback
 /// then previews+confirms the target on its next poll — a plain Request
@@ -332,8 +314,8 @@ impl CableData {
 /// caps->Hard-Reset window (r159: f=6, the HR caught at the pre-TX
 /// poll, Request built but never written - q=1 v=5000).
 pub static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// r172: true only while the session is actively NEGOTIATING (diagnostic
-/// + caps wait + request chain). False once the contract lands (PS_RDY)
+/// r172: true only while the session is actively NEGOTIATING (the
+/// diagnostic, caps wait and request chain). False once the contract lands (PS_RDY)
 /// or the session ends. The main loop gates the ~230 ms SPI draws and the
 /// meter/accel I2C on THIS, not on SESSION_ACTIVE: a persistent contract
 /// keeps SESSION_ACTIVE true forever, which starved the PPS screen of
@@ -1106,162 +1088,162 @@ async fn sniff() {
     let mut caps_n = 0usize;
     let mut uncaptured: Option<usize> = None;
     let mut rp: Option<pd_protocol::pd_sniff::Rp> = None;
-    loop {
-        STAGE.store(2, Ordering::Relaxed);
-        crate::dbg_stage(11);
-        SESSION_ACTIVE.store(false, Ordering::Relaxed);
-        BUSY.store(false, Ordering::Relaxed);
-        // r267: kws-x1's order — the Rd release first (SWITCHES0 = 00,
-        // verified), then the sniffer start from that released state.
-        // An orientation refusal with NO source on either CC (the meter
-        // on external power, nothing plugged yet) or with a source but
-        // no VBUS (external power, charger without a device: it never
-        // turns VBUS on for a sink it cannot see) keeps Rd OFF and
-        // retries every 100 ms with the bus released in between. Any
-        // other refusal (a source with VBUS on and no device Rd: the
-        // VBUS-powered charger-only case, which would bootloop) falls
-        // back to the sink as r264 does.
-        let mut waiting = 0u8;
-        let started = loop {
-            match sniff_attempt(waiting).await {
-                Attempt::Started(sniffer) => {
-                    sniff_first_done(b'S');
-                    break Some(sniffer);
-                }
-                // r287: the F mark waits for the baseline restore below.
-                Attempt::Fail => break None,
-                Attempt::Wait(reason) => {
-                    sniff_first_done(b'W');
-                    if reason != waiting {
-                        crate::pd_log(if reason == WAIT_NO_SOURCE {
-                            b"[pd] sniff wait: no source, Rd off\r\n"
-                        } else {
-                            b"[pd] sniff wait: source, no device/VBUS\r\n"
-                        });
-                    }
-                    waiting = reason;
-                    SNIFF_WAITING.store(reason, Ordering::Relaxed);
-                    Timer::after_millis(100).await;
-                }
+    // r308: this body used to sit in a `loop` that never looped (every
+    // path returns or parks in the listen loop below); unwrapped as is.
+    STAGE.store(2, Ordering::Relaxed);
+    crate::dbg_stage(11);
+    SESSION_ACTIVE.store(false, Ordering::Relaxed);
+    BUSY.store(false, Ordering::Relaxed);
+    // r267: kws-x1's order — the Rd release first (SWITCHES0 = 00,
+    // verified), then the sniffer start from that released state.
+    // An orientation refusal with NO source on either CC (the meter
+    // on external power, nothing plugged yet) or with a source but
+    // no VBUS (external power, charger without a device: it never
+    // turns VBUS on for a sink it cannot see) keeps Rd OFF and
+    // retries every 100 ms with the bus released in between. Any
+    // other refusal (a source with VBUS on and no device Rd: the
+    // VBUS-powered charger-only case, which would bootloop) falls
+    // back to the sink as r264 does.
+    let mut waiting = 0u8;
+    let started = loop {
+        match sniff_attempt(waiting).await {
+            Attempt::Started(sniffer) => {
+                sniff_first_done(b'S');
+                break Some(sniffer);
             }
-        };
-        if waiting != 0 {
-            SNIFF_WAITING.store(0, Ordering::Relaxed);
-            crate::pd_log(b"[pd] sniff wait end\r\n");
+            // r287: the F mark waits for the baseline restore below.
+            Attempt::Fail => break None,
+            Attempt::Wait(reason) => {
+                sniff_first_done(b'W');
+                if reason != waiting {
+                    crate::pd_log(if reason == WAIT_NO_SOURCE {
+                        b"[pd] sniff wait: no source, Rd off\r\n"
+                    } else {
+                        b"[pd] sniff wait: source, no device/VBUS\r\n"
+                    });
+                }
+                waiting = reason;
+                SNIFF_WAITING.store(reason, Ordering::Relaxed);
+                Timer::after_millis(100).await;
+            }
         }
-        let Some(mut sniffer) = started else {
-            // r264: the sniffer is once-per-boot (kws-x1's semantics), but
-            // the meter must not stay without Rd: restore the power-on
-            // configuration (SWITCHES0 PDWN1|PDWN2) at once and hand the
-            // port to the sink session.
-            {
-                let mut guard = BUS.lock().await;
-                let restored = match guard.0.as_mut() {
-                    Some(bus) => restore_baseline(bus).await.is_ok(),
-                    None => false,
-                };
-                if !restored {
-                    crate::pd_log(b"[pd] sniff Rd restore FAIL\r\n");
-                }
-            }
-            sniff_first_done(b'F');
-            crate::pd_log(b"[pd] sniff not started: listen fallback\r\n");
-            return;
-        };
-        let cc = Some(sniffer.selected());
-        SNIFFING.store(true, Ordering::Relaxed);
-        publish_sniff(&log, cc, rp).await;
-        let mut next_check =
-            embassy_time::Instant::now() + embassy_time::Duration::from_secs(1);
-        let mut next_poll = embassy_time::Instant::now();
-        loop {
-            Timer::after_millis(1).await;
+    };
+    if waiting != 0 {
+        SNIFF_WAITING.store(0, Ordering::Relaxed);
+        crate::pd_log(b"[pd] sniff wait end\r\n");
+    }
+    let Some(mut sniffer) = started else {
+        // r264: the sniffer is once-per-boot (kws-x1's semantics), but
+        // the meter must not stay without Rd: restore the power-on
+        // configuration (SWITCHES0 PDWN1|PDWN2) at once and hand the
+        // port to the sink session.
+        {
             let mut guard = BUS.lock().await;
-            let Some(bus) = guard.0.as_mut() else {
-                continue;
+            let restored = match guard.0.as_mut() {
+                Some(bus) => restore_baseline(bus).await.is_ok(),
+                None => false,
             };
-            let now = embassy_time::Instant::now();
-            // kws-x1's poll cadence: the full FIFO poll every 10 ms,
-            // a STATUS1 pending check between, the config check 1/s.
-            let result = if now >= next_check {
-                next_check += embassy_time::Duration::from_secs(1);
-                sniffer.check(bus).await.map(|()| None)
+            if !restored {
+                crate::pd_log(b"[pd] sniff Rd restore FAIL\r\n");
+            }
+        }
+        sniff_first_done(b'F');
+        crate::pd_log(b"[pd] sniff not started: listen fallback\r\n");
+        return;
+    };
+    let cc = Some(sniffer.selected());
+    SNIFFING.store(true, Ordering::Relaxed);
+    publish_sniff(&log, cc, rp).await;
+    let mut next_check =
+        embassy_time::Instant::now() + embassy_time::Duration::from_secs(1);
+    let mut next_poll = embassy_time::Instant::now();
+    loop {
+        Timer::after_millis(1).await;
+        let mut guard = BUS.lock().await;
+        let Some(bus) = guard.0.as_mut() else {
+            continue;
+        };
+        let now = embassy_time::Instant::now();
+        // kws-x1's poll cadence: the full FIFO poll every 10 ms,
+        // a STATUS1 pending check between, the config check 1/s.
+        let result = if now >= next_check {
+            next_check += embassy_time::Duration::from_secs(1);
+            sniffer.check(bus).await.map(|()| None)
+        } else {
+            let due = if now >= next_poll {
+                Ok(true)
             } else {
-                let due = if now >= next_poll {
-                    Ok(true)
-                } else {
-                    sniffer.pending(bus).await
-                };
-                match due {
-                    Ok(true) => {
-                        next_poll = now + SNIFF_FULL_POLL;
-                        sniffer.poll(bus).await.map(Some)
-                    }
-                    Ok(false) => Ok(None),
-                    Err(error) => Err(error),
-                }
+                sniffer.pending(bus).await
             };
-            let mut changed = false;
-            match result {
-                Ok(Some((outcome, status0))) => {
-                    // BC_LVL is only meaningful between BMC transmissions.
-                    if fusb302_pd::pd_sniff::quiet(status0)
-                        && let Some(new_rp) = fusb302_pd::pd_sniff::rp(status0)
-                        && Some(new_rp) != rp
+            match due {
+                Ok(true) => {
+                    next_poll = now + SNIFF_FULL_POLL;
+                    sniffer.poll(bus).await.map(Some)
+                }
+                Ok(false) => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let mut changed = false;
+        match result {
+            Ok(Some((outcome, status0))) => {
+                // BC_LVL is only meaningful between BMC transmissions.
+                if fusb302_pd::pd_sniff::quiet(status0)
+                    && let Some(new_rp) = fusb302_pd::pd_sniff::rp(status0)
+                    && Some(new_rp) != rp
+                {
+                    rp = Some(new_rp);
+                    changed = true;
+                }
+                if let fusb302_pd::service::Outcome::Packet(packet) = outcome {
+                    let frame = packet.frame();
+                    // Source_Capabilities replace the stored PDOs
+                    // first, so a later Request decodes against the
+                    // newest offer (kws-x1's record()).
+                    if frame.header() & fusb302_pd::header::EXTENDED == 0
+                        && let Ok(objects) = frame.source_capabilities()
                     {
-                        rp = Some(new_rp);
-                        changed = true;
+                        caps_n = objects.len().min(7);
+                        for (slot, raw) in caps[..caps_n].iter_mut().zip(objects) {
+                            *slot = raw;
+                        }
                     }
-                    if let fusb302_pd::service::Outcome::Packet(packet) = outcome {
-                        let frame = packet.frame();
-                        // Source_Capabilities replace the stored PDOs
-                        // first, so a later Request decodes against the
-                        // newest offer (kws-x1's record()).
-                        if frame.header() & fusb302_pd::header::EXTENDED == 0
-                            && let Ok(objects) = frame.source_capabilities()
-                        {
-                            caps_n = objects.len().min(7);
-                            for (slot, raw) in caps[..caps_n].iter_mut().zip(objects) {
-                                *slot = raw;
+                    let mut entry = pd_protocol::pd_sniff::Entry::classify(
+                        frame.header(),
+                        frame.data(),
+                        &caps[..caps_n],
+                    );
+                    if let Some(supply) = entry.supply {
+                        let supply = match supply {
+                            pd_protocol::pd_sniff::Supply::Raw if caps_n == 0 => {
+                                uncaptured_request(&mut uncaptured, entry.word)
                             }
-                        }
-                        let mut entry = pd_protocol::pd_sniff::Entry::classify(
-                            frame.header(),
-                            frame.data(),
-                            &caps[..caps_n],
-                        );
-                        if let Some(supply) = entry.supply {
-                            let supply = match supply {
-                                pd_protocol::pd_sniff::Supply::Raw if caps_n == 0 => {
-                                    uncaptured_request(&mut uncaptured, entry.word)
-                                }
-                                supply => supply,
-                            };
-                            // r264: keep the PPS heuristic's answer (it
-                            // was computed and then dropped).
-                            entry.supply = Some(supply);
-                        }
-                        log.push(entry);
-                        changed = true;
+                            supply => supply,
+                        };
+                        // r264: keep the PPS heuristic's answer (it
+                        // was computed and then dropped).
+                        entry.supply = Some(supply);
                     }
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    crate::pd_log(b"[pd] sniff stop\r\n");
-                    // Parked for good: any error ends the sniffer without
-                    // cleanup writes (kws-x1's semantics). r264: release
-                    // the I2C lease first — parking while holding it froze
-                    // the main loop on its next meter/accel read.
-                    drop(guard);
-                    SNIFF_STOPPED.store(true, Ordering::Relaxed);
-                    loop {
-                        Timer::after_secs(3600).await;
-                    }
+                    log.push(entry);
+                    changed = true;
                 }
             }
-            if changed {
-                publish_sniff(&log, cc, rp).await;
+            Ok(None) => {}
+            Err(_) => {
+                crate::pd_log(b"[pd] sniff stop\r\n");
+                // Parked for good: any error ends the sniffer without
+                // cleanup writes (kws-x1's semantics). r264: release
+                // the I2C lease first — parking while holding it froze
+                // the main loop on its next meter/accel read.
+                drop(guard);
+                SNIFF_STOPPED.store(true, Ordering::Relaxed);
+                loop {
+                    Timer::after_secs(3600).await;
+                }
             }
+        }
+        if changed {
+            publish_sniff(&log, cc, rp).await;
         }
     }
 }

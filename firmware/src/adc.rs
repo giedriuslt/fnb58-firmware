@@ -166,18 +166,18 @@ fn init_adc3() {
         adc.ctrl2().modify(|_, w| {
             w.rpen().disable();
             w.dtalign().right();
-            unsafe { w.octesel_l().bits(0b111) }; // ADC12_ORDINARY_TRIG_SOFTWARE
+            w.octesel_l().bits(0b111); // ADC12_ORDINARY_TRIG_SOFTWARE
             w.octesel_h().clear_bit();
             w.octen().set_bit();
             w.adcen().enable()
         });
         // The taps keep r198's fast 13.5-cycle window (2.2 us/conversion
         // — the single-wire sampler's budget).
-        adc.spt2().modify(|_, w| unsafe {
+        adc.spt2().modify(|_, w| {
             w.cspt2().bits(0b010);
             w.cspt3().bits(0b010)
         });
-        adc.osq1().modify(|_, w| unsafe { w.oclen().bits(0) });
+        adc.osq1().modify(|_, w| w.oclen().bits(0));
 
         adc.ctrl2().modify(|_, w| w.adcalinit().init());
         for _ in 0..WAIT_BOUND {
@@ -202,7 +202,7 @@ fn adc3_raw_once(ch: u8) -> Option<u16> {
     adc.ctrl2().modify(|_, w| w.ocswtrg().triggered());
     for _ in 0..WAIT_BOUND {
         if adc.sts().read().occe().bit() {
-            return Some(adc.odt().read().odt().bits() as u16);
+            return Some(adc.odt().read().odt().bits());
         }
     }
     None
@@ -226,7 +226,7 @@ fn raw_once(ch: u8) -> Option<u16> {
     adc.ctrl2().modify(|_, w| w.ocswtrg().triggered());
     for _ in 0..WAIT_BOUND {
         if adc.sts().read().occe().bit() {
-            return Some(adc.odt().read().odt().bits() as u16);
+            return Some(adc.odt().read().odt().bits());
         }
     }
     None
@@ -326,7 +326,9 @@ pub fn read_tap_raw(ch: u8) -> Option<u16> {
 /// the 1.2 V internal reference so USB-supply drift does not skew it.
 /// None = conversion timed out (caller keeps the previous value).
 pub fn read_temp_deci() -> Option<i32> {
-    let vref_raw = u32::from(read_raw(17)?);
+    // The first VREFINT conversion is read and discarded (as since r136);
+    // the second one is used.
+    read_raw(17)?;
     let vref_raw = u32::from(read_raw(17)?);
     let temp_raw = u32::from(read_raw(16)?);
     if vref_raw == 0 {

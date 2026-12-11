@@ -89,7 +89,7 @@ pub fn used_sectors() -> u32 {
     if count == 0 {
         0
     } else {
-        (count + SAMPLES_PER_SECTOR - 1) / SAMPLES_PER_SECTOR
+        count.div_ceil(SAMPLES_PER_SECTOR)
     }
 }
 /// Total sample capacity (the UI's FULL check).
@@ -142,8 +142,7 @@ fn read_meta(flash: &mut Flash) -> Option<(u8, bool)> {
         .ok()?;
     let interval = (rest >> 8) as u8;
     let fend = flash
-        .read_u32le(META_SECTOR * crate::flash::SECTOR_SIZE as u32 + 8)
-        .map_or(false, |word| word == FEND);
+        .read_u32le(META_SECTOR * crate::flash::SECTOR_SIZE as u32 + 8) == Ok(FEND);
     Some((interval, fend))
 }
 
@@ -318,7 +317,7 @@ pub fn sample(flash: &mut Flash, mv: u16, ma: u16) {
         return;
     }
     let sector = REC_FIRST + n / SAMPLES_PER_SECTOR;
-    if n % SAMPLES_PER_SECTOR == 0 {
+    if n.is_multiple_of(SAMPLES_PER_SECTOR) {
         let _ = flash.erase_sector(sector);
     }
     let word = (u32::from(ma) << 16) | u32::from(mv);

@@ -1333,7 +1333,7 @@ fn update(
                     // exchange's D- envelope (raw counts).
                     let mut d = [0u8; 128];
                     let mut n = 0;
-                    let mut put = |d: &mut [u8; 128], n: &mut usize, b: &[u8]| {
+                    let put = |d: &mut [u8; 128], n: &mut usize, b: &[u8]| {
                         *n = push_bytes(d, *n, b);
                     };
                     put(&mut d, &mut n, tag);
@@ -1389,25 +1389,24 @@ fn update(
                 }
             }
             // A newly written setpoint: log it once and judge VBUS.
-            if phase == SwPhase::Holding {
-                if let Some((mv, ma)) = trigger.setpoint() {
-                    if mv != judged_mv {
-                        judged_mv = mv;
-                        let prefix: &[u8] = match (trigger.in_use(), trigger.fell_back()) {
-                            (SwKind::Scp, _) => b"[scp] set mV=",
-                            (SwKind::Fcp, true) => b"[scp->fcp] set mV=",
-                            (SwKind::Fcp, false) => b"[fcp] set mV=",
-                        };
-                        log_dec(
-                            prefix,
-                            &[u32::from(mv), u32::from(ma.unwrap_or(0))],
-                            &[b" mA=", b"\r\n"],
-                        );
-                        OUTCOME.store(1, Ordering::Relaxed);
-                        follow = Some(now);
-                        decided = false;
-                    }
-                }
+            if phase == SwPhase::Holding
+                && let Some((mv, ma)) = trigger.setpoint()
+                && mv != judged_mv
+            {
+                judged_mv = mv;
+                let prefix: &[u8] = match (trigger.in_use(), trigger.fell_back()) {
+                    (SwKind::Scp, _) => b"[scp] set mV=",
+                    (SwKind::Fcp, true) => b"[scp->fcp] set mV=",
+                    (SwKind::Fcp, false) => b"[fcp] set mV=",
+                };
+                log_dec(
+                    prefix,
+                    &[u32::from(mv), u32::from(ma.unwrap_or(0))],
+                    &[b" mA=", b"\r\n"],
+                );
+                OUTCOME.store(1, Ordering::Relaxed);
+                follow = Some(now);
+                decided = false;
             }
             // r270: the verdict is the measured VBUS near the setpoint, not
             // QC's halfway crossing from the output at the final write:
