@@ -84,7 +84,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
 /// before the host opens the port).
-const BUILD: &[u8] = b"r310";
+const BUILD: &[u8] = b"r311";
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
 /// interval; each fill is one 4-byte program). r306: the fills are GAP
@@ -401,6 +401,9 @@ async fn main(spawner: Spawner) {
     // r284: a sink boot for a stored target opens that target's page
     // (the page whose OK armed it), not POWER.
     let mut boot_screen: Option<(Screen, u16)> = None;
+    // r311: set when the stored-target sink boot negotiates from power-on
+    // (see the wait before lcd.init below).
+    let mut sink_booting = false;
     {
         let btns = buttons::Buttons::new();
         Timer::after_millis(2).await; // internal pull-up settle
@@ -493,6 +496,7 @@ async fn main(spawner: Spawner) {
                     mv,
                 ));
                 spawner.spawn(pd_task::sink_boot().expect("one pd task"));
+                sink_booting = true;
             } else {
                 spawner.spawn(pd_task::run().expect("one pd task"));
             }
@@ -546,6 +550,40 @@ async fn main(spawner: Spawner) {
 " {
             n = push_byte(&mut d, n, b);
         }
+        say(&d[..n]);
+    }
+    // r311: the stored-target sink boot negotiates from power-on, and the
+    // LCD's full-screen fills (init's clear, the first page) are
+    // executor-blocking write_busy loops of ~100-230 ms each. Before r307
+    // they started ~0.5 s in (behind init's long waits) and the colour
+    // bars, dwell and BUS-held gravity sample pushed the first page past
+    // ~1.4 s, so the contract landed first. r307 moved them into the
+    // caps->Request window: a GoodCRC'd offer with no Request inside
+    // tSenderResponse makes the charger Hard Reset, VBUS drops, and on
+    // charger power the meter reboots and comes back listening. Hold the
+    // draws until the session stops negotiating (BUSY, the main loop's
+    // own draw gate), bounded so a stuck session cannot keep the panel
+    // dark.
+    if sink_booting {
+        let wait_from = embassy_time::Instant::now();
+        Timer::after_millis(1).await; // the session sets BUSY at its start
+        let mut timed_out = false;
+        while pd_task::BUSY.load(Ordering::Relaxed) {
+            if wait_from.elapsed().as_millis() >= 3_000 {
+                timed_out = true;
+                break;
+            }
+            Timer::after_millis(5).await;
+        }
+        let mut d = [0u8; 48];
+        let mut n = 0;
+        n = push_bytes(
+            &mut d,
+            n,
+            if timed_out { b"[pd] sink boot: lcd wait TIMEOUT t=" } else { b"[pd] sink boot: lcd after t=" },
+        );
+        n = push_dec(&mut d, n, embassy_time::Instant::now().as_millis().min(9_999_999) as u32);
+        n = push_crlf(&mut d, n);
         say(&d[..n]);
     }
     lcd.init().await;
