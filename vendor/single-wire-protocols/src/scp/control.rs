@@ -260,7 +260,22 @@ impl Session {
             } => wire::write(phy, register, &bytes[..usize::from(len)])
                 .map_err(ControlError::Wire)?,
             Step::Verify { register, expected } => {
-                if read(phy, register)? != expected {
+                let got = read(phy, register)?;
+                if register == CONTROL
+                    && expected == self.control
+                    && got == expected | NO_DP_PROTECTION
+                {
+                    // fnb58 r312: bench, 2026-12-13 - a Huawei-protocol
+                    // multi-charger (type0 0xb8, 3.3-10 V 4.8 A) reads
+                    // CONTROL back as 0xd1 after 0xc1 is written: it sets
+                    // NO_DP_PROTECTION itself in output mode, on every
+                    // attempt. That is the adapter's own policy, not a
+                    // failed write; adopt it so CheckControl compares
+                    // against what the adapter really runs (its 2 s
+                    // communication watchdog still ends the mode if the
+                    // refreshes stop). Any other difference still fails.
+                    self.control = got;
+                } else if got != expected {
                     return Err(ControlError::Readback);
                 }
             }

@@ -28,6 +28,12 @@ struct Source {
     read_bits: Vec<bool>,
     contention: bool,
     stretch_sync: bool,
+    /// fnb58 r312: the bench charger's skewed first reply byte (see
+    /// `skewed_first_reply_byte_decodes`).
+    skew: bool,
+    /// fnb58 r312: bits the adapter itself sets in CONTROL (0xa0) when a
+    /// write enables protocol mode.
+    force_control: u8,
     registers: Option<[u8; 256]>,
     commands: Vec<Vec<u8>>,
     command_start: usize,
@@ -49,6 +55,8 @@ impl Source {
             read_bits: vec![],
             contention: false,
             stretch_sync: false,
+            skew: false,
+            force_control: 0,
             registers: None,
             commands: vec![],
             command_start: 0,
@@ -88,7 +96,13 @@ impl Source {
             match command {
                 [0x0c, address] => Reply::Ack(registers[usize::from(*address)]),
                 [0x0b, address, value] if !self.reject_write => {
-                    registers[usize::from(*address)] = value ^ u8::from(self.corrupt_readback);
+                    let forced = if *address == 0xa0 && value & 0x40 != 0 {
+                        self.force_control
+                    } else {
+                        0
+                    };
+                    registers[usize::from(*address)] =
+                        (value | forced) ^ u8::from(self.corrupt_readback);
                     Reply::WriteAck
                 }
                 [0x1b, address, 2, high, low] if !self.reject_write => {
@@ -116,17 +130,29 @@ impl Source {
         let mut previous = false;
         for (index, byte) in packet.into_iter().enumerate() {
             let next = byte & 0x80 != 0;
-            sync(&mut self.edges, &mut at, previous, next);
+            let skewed = self.skew && index == 0 && previous == next;
+            let first_pulse = if self.skew && index == 1 { 27 } else { Q };
+            let sync_start = at;
+            sync_pulses(&mut self.edges, &mut at, previous, next, first_pulse);
+            let nominal_end = sync_start + 3 * Q + 9 * UI;
+            if skewed {
+                // Bench capture, 2026-12-13: the third sync pulse runs
+                // 86 µs and the first bit 200 µs, the later bits are
+                // nominal and the parity bit is cut so the byte still
+                // ends ~7 µs after its nominal end.
+                *self.edges.last_mut().unwrap() = (at - Q, !previous);
+                at += 86 - Q;
+            }
             for bit in (0..8).rev() {
                 self.edges.push((at, byte & (1 << bit) != 0));
-                at += UI;
+                at += if skewed && bit == 7 { 200 } else { UI };
             }
             previous = byte.count_ones().is_multiple_of(2);
             if matches!(reply, Reply::BadParity) && index == 0 {
                 previous = !previous;
             }
             self.edges.push((at, previous));
-            at += UI;
+            at = if skewed { nominal_end + 7 } else { at + UI };
         }
         sync(&mut self.edges, &mut at, previous, true);
         self.edges.push((at, true));
@@ -136,10 +162,14 @@ impl Source {
 }
 
 fn sync(edges: &mut Vec<(u64, bool)>, at: &mut u64, previous: bool, next: bool) {
-    for high in [!previous, previous] {
-        edges.push((*at, high));
-        *at += Q;
-    }
+    sync_pulses(edges, at, previous, next, Q);
+}
+
+fn sync_pulses(edges: &mut Vec<(u64, bool)>, at: &mut u64, previous: bool, next: bool, first: u64) {
+    edges.push((*at, !previous));
+    *at += first;
+    edges.push((*at, previous));
+    *at += Q;
     if previous == next {
         edges.push((*at, !previous));
         *at += Q;
@@ -549,4 +579,48 @@ fn fcp_detects_listed_voltages_and_applies_only_checked_writes() {
     let mut source = fcp_source();
     source.registers.as_mut().unwrap()[0x21] = 3;
     assert_eq!(fcp_detect(&mut source), Err(Error::NotFcp));
+}
+
+/// fnb58 r312: a charger on the bench (Huawei FCP/SCP on a PD multi-
+/// charger) answered every read with a first reply byte whose third sync
+/// pulse ran 86 µs and whose bits sat ~half a UI late, then started the
+/// next byte's sync with a 27 µs pulse. The old fixed half-UI sample after
+/// the third sync edge framed that byte by chance; edge-timed framing
+/// decodes it every time, for every data value.
+#[test]
+fn skewed_first_reply_byte_decodes() {
+    for data in [0x90, 0x9c, 0xb8] {
+        let mut source = Source::new([Reply::Ack(data)]);
+        source.skew = true;
+        let adapter = detect(&mut source).unwrap();
+        assert_eq!(adapter.type0, Some(data));
+        assert_eq!(source.level, None);
+        assert_eq!(source.pings, 6);
+        assert!(!source.contention);
+    }
+}
+
+/// fnb58 r312: the bench multi-charger sets NO_DP_PROTECTION (0x10) itself
+/// whenever protocol mode is written (0xc1 reads back 0xd1). That one bit is
+/// adopted, refreshes keep passing and stop still clears it; any other
+/// adapter-set bit is still a failed readback.
+#[test]
+fn adapter_set_dp_protection_bit_is_adopted() {
+    use single_wire_protocols::control::ControlError;
+    use single_wire_protocols::scp::control::{Output, Session};
+    let adapter = controlled_adapter();
+    let mut source = controlled_source();
+    source.force_control = 0x10;
+    let mut session = Session::start(adapter, Output::new(adapter, 9_000, 1_000).unwrap()).unwrap();
+    run(&mut session, &mut source).unwrap();
+    assert_eq!(source.registers.as_ref().unwrap()[0xa0], 0xd1);
+    session.refresh();
+    run(&mut session, &mut source).unwrap();
+    session.stop();
+    run(&mut session, &mut source).unwrap();
+    assert_eq!(source.registers.as_ref().unwrap()[0xa0], 0x81);
+    let mut source = controlled_source();
+    source.force_control = 0x08;
+    let mut session = Session::start(adapter, Output::new(adapter, 9_000, 1_000).unwrap()).unwrap();
+    assert_eq!(run(&mut session, &mut source), Err(ControlError::Readback));
 }

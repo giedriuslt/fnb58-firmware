@@ -269,21 +269,53 @@ fn receive_sync<T: Transport>(
     let quarter = ui / 4;
     let first = wait_level(phy, !previous, phy.now_us() + RESPONSE_UI * ui)?;
     let second = wait_level(phy, previous, first + quarter + SAMPLE_MAX_US)?;
-    if second - first + SAMPLE_MAX_US < quarter {
+    // fnb58 r312: a sync pulse only has to clear SYNC_PULSE_MIN_US,
+    // not a full ¼ UI.
+    if second - first + SAMPLE_MAX_US < SYNC_PULSE_MIN_US {
         return Err(Error::Framing);
     }
     let third = wait_level(phy, !previous, second + quarter + SAMPLE_MAX_US)?;
-    if third - second + SAMPLE_MAX_US < quarter {
+    if third - second + SAMPLE_MAX_US < SYNC_PULSE_MIN_US {
         return Err(Error::Framing);
     }
-    wait_until(phy, third + ui / 2)?;
-    let level = sample(phy)?;
-    let start = if level == previous {
-        third + quarter
-    } else {
-        third
-    };
-    Ok((start, level))
+    // fnb58 r312: the third pulse is told from a first data bit by its
+    // END EDGE, not by one sample half a UI in. A third sync pulse ends
+    // well inside a bit time and the data starts AT that edge; a level
+    // held past ¾ UI is the first bit itself, starting at `third`. The
+    // old fixed sample (and the third + ¼ UI start) mis-framed a charger
+    // whose third pulse runs ~85 µs: the sample hit that pulse's own
+    // falling edge and every bit centre landed within ~4 µs of a bit
+    // edge, so its first reply byte decoded by chance (FRAMING otherwise).
+    match wait_edge(phy, previous, third + ui * 3 / 4)? {
+        Some(edge) => Ok((edge, previous)),
+        None => Ok((third, !previous)),
+    }
+}
+
+/// fnb58 r312: shortest accepted sync pulse. Bench, 2026-12-13 (a
+/// Huawei-protocol multi-charger): the first pulse of the sync that
+/// follows a reply byte measured 25-30 µs, the rest 37-43 µs. Half a ¼ UI
+/// still rejects glitches; bit-length levels never reach the sync path.
+const SYNC_PULSE_MIN_US: u32 = UI_US / 8;
+
+/// Poll until the bus reads `high` or `deadline` passes: `Some(when)` on
+/// the edge, `None` once the level has held through the deadline.
+fn wait_edge<T: Transport>(
+    phy: &mut T,
+    high: bool,
+    deadline: u32,
+) -> Result<Option<u32>, Error<T::Error>> {
+    loop {
+        let level = sample(phy)?;
+        let now = phy.now_us();
+        if level == high {
+            return Ok(Some(now));
+        }
+        if now > deadline {
+            return Ok(None);
+        }
+        phy.delay_us(POLL_US);
+    }
 }
 
 /// Receive a sync, eight MSB-first data bits and the parity bit, each
@@ -293,15 +325,21 @@ fn receive_byte<T: Transport>(
     previous: bool,
     ui: u32,
 ) -> Result<(u8, bool), Error<T::Error>> {
-    let (start, _) = receive_sync(phy, previous, ui)?;
-    let mut byte = 0;
-    for index in 0..8 {
+    // fnb58 r312: the sync already established the first bit (the level
+    // it ended on, or the level held past ¾ UI - by then that bit's
+    // centre has gone by, so it is not sampled again).
+    let (start, first) = receive_sync(phy, previous, ui)?;
+    let mut byte = u8::from(first);
+    for index in 1..8 {
         wait_until(phy, start + ui * index + ui / 2)?;
         byte = (byte << 1) | u8::from(sample(phy)?);
     }
     wait_until(phy, start + 8 * ui + ui / 2)?;
     let parity = sample(phy)?;
-    wait_until(phy, start + 9 * ui)?;
+    // fnb58 r312: no wait for the parity bit's end. The next sync is
+    // found by its own first edge, and a charger whose bits drift late
+    // inside a byte (bench: ~80 µs) starts that sync before start + 9 UI
+    // - waiting for it there swallowed the sync's first pulse.
     Ok((byte, parity))
 }
 

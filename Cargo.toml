@@ -33,7 +33,9 @@ usbpd-traits = { git = "https://github.com/kralonur/usbpd", rev = "16b13a23dafad
 # r158 debug: vendored pd-protocol with dtrace instrumentation (host tests)
 # r252: vendored single-wire-protocols — the pinned revision (cdd1101, kept
 # byte-for-byte apart from src/afc.rs, src/lib.rs and tests/afc.rs) only
-# defines the 5 V and 9 V AFC requests; the copy adds Voltage::V12.
+# defines the 5 V and 9 V AFC requests; the copy adds Voltage::V12. r312:
+# src/wire.rs (edge-timed reply framing), src/scp/control.rs (adapter-set
+# CONTROL bit 4) and tests/detection.rs differ too.
 [patch."https://github.com/kralonur/embedded-charging-protocols-rs"]
 pd-protocol = { path = "pd-protocol-debug/pd-protocol" }
 single-wire-protocols = { path = "vendor/single-wire-protocols" }
