@@ -341,6 +341,13 @@ fn framed(buf: &mut [u8; 24], content: &[u8], focused: bool) -> usize {
     n
 }
 
+/// r310: the colour of a trigger page's adjust box (the CAL/SET rule):
+/// YELLOW while the value is being adjusted (the page's edit mode), the
+/// page's own accent while it is merely selected.
+const fn edit_color(editing: bool, accent: u16) -> u16 {
+    if editing { YELLOW } else { accent }
+}
+
 /// r260: the graph's label boxes (rows `y0..=y1`, one x span per label,
 /// left to right), which the per-column plot clear keeps out of.
 struct PlotLabels {
@@ -456,13 +463,16 @@ pub struct Ui {
     qc_outcome: u8,
     qc_failure: u8,
     qc_tgt: u16,
+    /// r310: the edit mode (`selecting`) at the last redraw — the target
+    /// frame is yellow while adjusting.
+    qc_sel: bool,
     /// r195: the dynamic rows' last in-place update (ms, wrapping u32).
     qc_dyn_at: u32,
     /// r252: the QC3 screen's two draw gates (the r239c class): the
     /// structural identity (state, failure, badge) redraws the card chrome
     /// once per change; the live values (selected target, bus, D±) overdraw
     /// in place. `None` bus = no fresh meter reading.
-    qc3_struct: (u8, u8, u8),
+    qc3_struct: (u8, u8, u8, bool),
     qc3_live: (u16, Option<u32>, u16, u16),
     /// r198/r252: the AFC screen's identity at the last redraw (the QC2
     /// pattern): state, outcome, failure, the pending request and the
@@ -474,6 +484,8 @@ pub struct Ui {
     afc_held: u16,
     /// r257: the last detection's D− receive peak (mV), shown on FAIL.
     afc_peak: u16,
+    /// r310: the edit mode at the last redraw (yellow target frame).
+    afc_sel: bool,
     /// r269: the FCP/SCP screens' identity at the last redraw.
     sw_drawn: Option<[u32; 12]>,
     /// r229: the profiles selector's state (kws-x1's editing flag and
@@ -844,8 +856,9 @@ impl Ui {
             qc_outcome: 0xFF,
             qc_failure: 0xFF,
             qc_tgt: 0xFFFF,
+            qc_sel: false,
             qc_dyn_at: 0,
-            qc3_struct: (0xFF, 0xFF, 0xFF),
+            qc3_struct: (0xFF, 0xFF, 0xFF, false),
             qc3_live: (u16::MAX, None, u16::MAX, u16::MAX),
             afc_state: 0xFF,
             afc_outcome: 0xFF,
@@ -853,6 +866,7 @@ impl Ui {
             afc_tgt: 0xFFFF,
             afc_held: 0xFFFF,
             afc_peak: 0xFFFF,
+            afc_sel: false,
             sw_drawn: None,
             profiles_edit: false,
             profiles_boot_mv: 0,
@@ -1405,7 +1419,7 @@ impl Ui {
         self.qc_failure = 0xFF;
         self.qc_tgt = 0xFFFF;
         self.qc_dyn_at = 0;
-        self.qc3_struct = (0xFF, 0xFF, 0xFF);
+        self.qc3_struct = (0xFF, 0xFF, 0xFF, false);
         self.qc3_live = (u16::MAX, None, u16::MAX, u16::MAX);
         self.afc_state = 0xFF;
         self.afc_outcome = 0xFF;
@@ -1763,7 +1777,8 @@ impl Ui {
         let statics_changed = state != self.qc_state
             || outcome != self.qc_outcome
             || failure != self.qc_failure
-            || tgt != self.qc_tgt;
+            || tgt != self.qc_tgt
+            || self.selecting != self.qc_sel;
         if !statics_changed {
             return;
         }
@@ -1771,14 +1786,16 @@ impl Ui {
         self.qc_outcome = outcome;
         self.qc_failure = failure;
         self.qc_tgt = tgt;
+        self.qc_sel = self.selecting;
         lcd.fill_window(0, 32, 319, 210, BLACK).await;
         for (i, &mv) in crate::qc_task::TARGETS_MV.iter().enumerate() {
             let y = 40 + i as u16 * 34;
             let selected = tgt_idx == i;
             if selected {
                 // The pending request framed in the accent (kws-x1's
-                // choice frame).
-                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, ORANGE).await;
+                // choice frame); r310: yellow while adjusting.
+                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, edit_color(self.selecting, ORANGE))
+                    .await;
             }
             let mut l = Line12::new();
             // kws-x1's row label: whole volts ("5V", "20V").
@@ -1884,7 +1901,8 @@ impl Ui {
                 crate::settings::applied()
                     .millivolts(crate::qc_task::METER_BUS_RAW.load(Ordering::Relaxed))
             });
-        let struct_ident = (state, failure, pill);
+        // r310: the edit mode is structural (the SET card's colour).
+        let struct_ident = (state, failure, pill, self.selecting);
         let live = (target, bus, dp, dm);
         if struct_ident == self.qc3_struct && live == self.qc3_live {
             return;
@@ -1910,8 +1928,11 @@ impl Ui {
 
             // The SET VOLTAGE card (the selected target, the highlight)
             // and the VBUS card side by side.
-            card(lcd, 4, 72, 156, 146, b"SET VOLTAGE", CYAN).await;
-            card(lcd, 164, 72, 315, 146, b"VBUS", YELLOW).await;
+            // r310: the SET card goes yellow while adjusting (the CAL
+            // rule), so VBUS moved from yellow to white — two yellow
+            // cards would not show which one is being edited.
+            card(lcd, 4, 72, 156, 146, b"SET VOLTAGE", edit_color(self.selecting, CYAN)).await;
+            card(lcd, 164, 72, 315, 146, b"VBUS", WHITE).await;
 
             // The LINES card: the D± taps left, the state pill right (the
             // QC2 rows' pill: outlined, the label at scale 1 inside).
@@ -1943,16 +1964,17 @@ impl Ui {
             self.qc3_live = live;
             // In place, fixed-width pads as the erasers. 7 cells = 126 px
             // at scale 3: each band ends inside its own card.
-            value_text(lcd, 12, 86, u32::from(target), 3, b"V", CYAN, 7).await;
+            let set_color = edit_color(self.selecting, CYAN);
+            value_text(lcd, 12, 86, u32::from(target), 3, b"V", set_color, 7).await;
             match bus {
-                Some(mv) => value_text(lcd, 172, 86, mv, 3, b"V", YELLOW, 7).await,
+                Some(mv) => value_text(lcd, 172, 86, mv, 3, b"V", WHITE, 7).await,
                 None => {
                     let mut v = Line12::new();
                     v.push(b"--.---V");
                     while v.len < 7 {
                         v.push(b" ");
                     }
-                    lcd.draw_text(172, 86, v.bytes(), 3, YELLOW, BLACK).await;
+                    lcd.draw_text(172, 86, v.bytes(), 3, WHITE, BLACK).await;
                 }
             }
             // 10 cells each: D+ ends at x=131, D- starts at x=132 and
@@ -1998,6 +2020,7 @@ impl Ui {
             && tgt == self.afc_tgt
             && held == self.afc_held
             && peak == self.afc_peak
+            && self.selecting == self.afc_sel
         {
             return;
         }
@@ -2007,13 +2030,15 @@ impl Ui {
         self.afc_tgt = tgt;
         self.afc_held = held;
         self.afc_peak = peak;
+        self.afc_sel = self.selecting;
         lcd.fill_window(0, 32, 319, 210, BLACK).await;
         for (i, &mv) in crate::qc_task::AFC_TARGETS_MV.iter().enumerate() {
             let y = 40 + i as u16 * 34;
             if mv == tgt {
                 // The pending request framed in the screen's accent (the
-                // QC2 choice frame).
-                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, CYAN).await;
+                // QC2 choice frame); r310: yellow while adjusting.
+                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, edit_color(self.selecting, CYAN))
+                    .await;
             }
             let mut l = Line12::new();
             // kws-x1's row label: whole volts ("5V", "12V").
@@ -2231,7 +2256,9 @@ impl Ui {
         for (i, &mv) in q::FCP_TARGETS_MV.iter().enumerate() {
             let y = 40 + i as u16 * 34;
             if mv == tgt {
-                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, RED_BADGE).await;
+                // r310: yellow while adjusting (sw_ident keys on it).
+                let frame = edit_color(self.selecting, RED_BADGE);
+                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, frame).await;
             }
             let mut l = Line12::new();
             l.num_u32(u32::from(mv) / 1000, 0);
@@ -2309,9 +2336,11 @@ impl Ui {
         }
         text(lcd, 12, 47, &range[..n.min(23)], 2, WHITE).await;
 
-        card(lcd, 4, 80, 156, 150, b"SET VOLTAGE", CYAN).await;
+        // r310: the SET card and its value yellow while adjusting.
+        let set_color = edit_color(self.selecting, CYAN);
+        card(lcd, 4, 80, 156, 150, b"SET VOLTAGE", set_color).await;
         let tgt = q::SCP_TARGET.load(Ordering::Relaxed);
-        value_text(lcd, 12, 100, u32::from(tgt), 3, b"V", CYAN, 7).await;
+        value_text(lcd, 12, 100, u32::from(tgt), 3, b"V", set_color, 7).await;
         card(lcd, 164, 80, 315, 150, b"HELD", GREEN).await;
         let held = q::SW_SET_MV.load(Ordering::Relaxed);
         if state == 9 && mode == q::MODE_SCP && held != 0 {
@@ -3473,8 +3502,10 @@ impl Ui {
             let ma = crate::pd_task::CAPS_MA[i].load(Ordering::Relaxed);
             let y = 40 + i as u16 * 30;
             if self.profiles_edit && self.profiles_sel == i {
-                // The previewed row framed (kws-x1's editing frame).
-                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, GREEN).await;
+                // The previewed row framed (kws-x1's editing frame);
+                // r310: yellow (it only shows in edit mode), apart from
+                // the green ACTIVE badge.
+                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, YELLOW).await;
             }
             // The voltage in the overview's level colour (kws-x1's
             // level_color), the amps and watts in gray.
