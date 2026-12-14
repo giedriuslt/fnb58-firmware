@@ -148,14 +148,21 @@ A stock FNB58's flash is almost certainly **access-protected**, so the first
 install must be done with Artery's **Artery ISP Programmer**, which can lift
 the protection:
 
-1. Open the tester and hold the MCU's **BOOT0** pin high while connecting it to
-   the PC. The AT32's built-in ROM enumerates as a USB DFU device
+1. Open the case and **short the two pads marked `B` and `V`** just left of the
+   MCU (tweezers or a bit of wire) while connecting the tester's **micro-USB
+   PC port** to the PC (not one of the power input/output ports). `B`
+   is the MCU's BOOT0 and `V` is 3.3 V, so the short pulls BOOT0 high: no
+   soldering needed. The AT32's built-in ROM enumerates as a USB DFU device
    (`2E3C:DF11`).
+
+   <p align="center">
+     <img src="docs/images/boot0-pad.jpg" width="480" alt="FNB58 PCB: the B (BOOT0) and V pads left of the AT32 MCU, outlined in red">
+   </p>
 2. In Artery ISP Programmer, connect over **USB DFU**.
 3. **Disable the access protection.** This mass-erases the whole flash,
    including the FNIRSI firmware and its bootloader.
 4. Download **`fnb58-full-<version>.bin`** to address **`0x08000000`**.
-5. Release BOOT0 and power-cycle. The tester boots straight into the firmware.
+5. Remove the short and power-cycle. The tester boots straight into the firmware.
 
 The full image holds the bootloader, the app and the app's validity record,
 so nothing else is needed.
@@ -177,8 +184,8 @@ again.
 
 ### 3. Bootloader updates and recovery: BOOT0 DFU
 
-Only needed for a new bootloader or a full recovery. With BOOT0 held high at
-power-on:
+Only needed for a new bootloader or a full recovery. With the `B` and `V` pads
+shorted while plugging in the micro-USB PC port (as in step 1 above):
 
 ```sh
 python tools/fnb58-dfu.py fnb58-full-<version>.bin

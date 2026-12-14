@@ -675,7 +675,13 @@ means; `--info-only` just queries.
 
 **BOOT0 (pin 44) high at power-on**: the AT32 mask ROM enumerates as a DfuSe
 device (2E3C:DF11, needs the WinUSB driver). It cannot be erased, so this path
-always works.
+always works. BOOT0 is brought out to the pad marked `B` just left of the MCU,
+next to a 3.3 V pad marked `V`: shorting the two while plugging the micro-USB
+PC port into the PC is enough to enter the ROM bootloader, nothing has to be
+soldered. The DFU device appears only on the PC port, not on the power
+input/output ports.
+
+![FNB58 PCB: the B (BOOT0) and V pads left of the AT32 MCU, outlined in red](docs/images/boot0-pad.jpg)
 
 ```sh
 python tools/fnb58-dfu.py fnb58-full-rNNN.bin   # pip install libusb1
@@ -695,7 +701,8 @@ power-cycle afterwards. The first erase after power-on can report
 A stock FNB58 almost certainly has flash access protection (FAP) enabled. The
 ROM DFU then refuses to read, erase or program the main flash, and lifting FAP
 takes an option-byte erase that **mass-erases the whole chip**. Use Artery's
-**Artery ISP Programmer** over the same BOOT0 USB DFU connection: disable the
+**Artery ISP Programmer** over the same BOOT0 USB DFU connection (`B` and `V`
+pads shorted at power-on): disable the
 access protection (this wipes the FNIRSI firmware), then download
 `fnb58-full-rNNN.bin` to 0x08000000. From then on use `fnb58-flash.py` for
 updates. `tools/fnb58-dfu.py` detects FAP and refuses rather than corrupting
