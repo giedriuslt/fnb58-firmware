@@ -2,6 +2,9 @@ name: build
 
 on:
   push:
+    branches: ['**']
+    # A version tag (v0.9.0, v1.0.0, ...) also publishes a GitHub release.
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
 
@@ -12,8 +15,26 @@ env:
 jobs:
   firmware:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+
+      # On a version tag the binaries are named after the tag
+      # (fnb58-full-v1.0.0.bin, as the README describes) and the firmware
+      # reports the tag as its build (FNB58_VERSION -> main.rs BUILD).
+      # Every other build is named after the short commit hash.
+      - name: Version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            VER="$GITHUB_REF_NAME"
+            echo "FNB58_VERSION=$VER" >> "$GITHUB_ENV"
+          else
+            VER="${GITHUB_SHA::7}"
+          fi
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust (stable, ${{ env.TARGET }}, llvm-tools)
         run: |
@@ -47,29 +68,59 @@ jobs:
       - name: Make binaries
         run: |
           set -e
-          SHA="${GITHUB_SHA::7}"
-          echo "SHORT_SHA=$SHA" >> "$GITHUB_ENV"
           OBJCOPY="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-objcopy"
           ELF=target/$TARGET/release
-          "$OBJCOPY" -O binary "$ELF/fnb58-bootloader" "fnb58-bl-$SHA.bin"
-          "$OBJCOPY" -O binary "$ELF/fnb58-firmware" "fnb58-app-$SHA.bin"
+          "$OBJCOPY" -O binary "$ELF/fnb58-bootloader" "fnb58-bl-$VER.bin"
+          "$OBJCOPY" -O binary "$ELF/fnb58-firmware" "fnb58-app-$VER.bin"
           BL_LIMIT=16384
           APP_LIMIT=$((0xFB800))
-          BL_SIZE=$(stat -c %s "fnb58-bl-$SHA.bin")
-          APP_SIZE=$(stat -c %s "fnb58-app-$SHA.bin")
+          BL_SIZE=$(stat -c %s "fnb58-bl-$VER.bin")
+          APP_SIZE=$(stat -c %s "fnb58-app-$VER.bin")
           [ "$BL_SIZE" -le "$BL_LIMIT" ] || { echo "FATAL: bootloader is $BL_SIZE bytes, limit $BL_LIMIT"; exit 1; }
           [ "$APP_SIZE" -le "$APP_LIMIT" ] || { echo "FATAL: app is $APP_SIZE bytes, limit $APP_LIMIT"; exit 1; }
-          head -c $((BL_LIMIT - BL_SIZE)) /dev/zero | tr '\000' '\377' >> "fnb58-bl-$SHA.bin"
-          python3 -I tools/mkfull.py "$SHA"
+          head -c $((BL_LIMIT - BL_SIZE)) /dev/zero | tr '\000' '\377' >> "fnb58-bl-$VER.bin"
+          python3 -I tools/mkfull.py "$VER"
           echo "bootloader: $BL_SIZE bytes, app: $APP_SIZE bytes"
-          md5sum fnb58-*-"$SHA".bin
           mkdir -p out
-          mv fnb58-*-"$SHA".bin out/
-          cp "$ELF/fnb58-bootloader" "out/fnb58-bootloader-$SHA.elf"
-          cp "$ELF/fnb58-firmware" "out/fnb58-firmware-$SHA.elf"
+          mv fnb58-*-"$VER".bin out/
+          cp "$ELF/fnb58-bootloader" "out/fnb58-bootloader-$VER.elf"
+          cp "$ELF/fnb58-firmware" "out/fnb58-firmware-$VER.elf"
+          (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:
-          name: fnb58-firmware-${{ env.SHORT_SHA }}
+          name: fnb58-firmware-${{ env.VER }}
           path: out/
           if-no-files-found: error
+
+  release:
+    needs: firmware
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fnb58-firmware-${{ needs.firmware.outputs.version }}
+          path: out
+
+      # Only the two images users flash go on the release; the bootloader
+      # image, ELFs and SHA256SUMS stay in the workflow run's artifact.
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.firmware.outputs.version }}
+        run: |
+          cat > notes.md <<NOTES
+          **First install** (stock FNB58): flash \`fnb58-full-$VER.bin\` to 0x08000000 with Artery ISP Programmer over BOOT0 USB DFU, see the README.
+
+          **Update** an FNB58 already running this firmware: \`python tools/fnb58-flash.py COMx fnb58-app-$VER.bin\`.
+
+          NOTES
+          gh release create "$VER" "out/fnb58-full-$VER.bin" "out/fnb58-app-$VER.bin" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$VER" \
+            --notes-file notes.md \
+            --generate-notes

@@ -1494,7 +1494,7 @@ impl Ui {
         // build tag (main.rs BUILD), right-aligned to the rule's end;
         // every other screen leaves it empty.
         // The font has no lowercase r, so the tag is shown upper-cased
-        // ("FW R288").
+        // ("FW R288", or "FW V1.0.0" on a release build).
         if screen == Screen::Settings {
             let mut b = [0u8; 16];
             let mut n = 0;

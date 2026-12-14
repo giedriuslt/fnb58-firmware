@@ -83,8 +83,13 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 
 /// Build tag, carried on every [meter] console line so a paste can
 /// never be mistaken for another build (the boot banner is usually lost
-/// before the host opens the port).
-const BUILD: &[u8] = b"r312";
+/// before the host opens the port). A release build (CI on a vX.Y.Z tag)
+/// sets FNB58_VERSION to the tag, so the release reports "v1.0.0"
+/// instead of the bench round number.
+const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
+    Some(v) => v.as_bytes(),
+    None => b"r312",
+};
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
 /// interval; each fill is one 4-byte program). r306: the fills are GAP
