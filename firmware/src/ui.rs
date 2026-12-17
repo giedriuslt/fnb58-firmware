@@ -456,7 +456,7 @@ pub struct Ui {
     /// and the body's identity.
     pub avs_focus: bool,
     pub avs_mv: u16,
-    avs_drawn: Option<(bool, u16, usize, u16, u16, u16, bool, u8)>,
+    avs_drawn: Option<(bool, u16, usize, u16, u16, u16, bool, u8, bool, u16)>,
     /// r189: QC-view identity at the last static redraw (state changes
     /// only — the fast numbers update in place, see draw_qc).
     qc_state: u8,
@@ -4026,6 +4026,18 @@ impl Ui {
         let contracted =
             view.phase.load(Ordering::Relaxed) == 11 || view.contract.load(Ordering::Relaxed);
         let kind = crate::pd_task::CONTRACT_KIND.load(Ordering::Relaxed);
+        let declined = crate::pd_task::REQUEST_DECLINED.load(Ordering::Relaxed);
+        // r313: the bench AVS charger Accepts AVS 9-15 V and keeps VBUS at
+        // 15 V: an AVS contract whose measured VBUS is off by more than
+        // 0.5 V names the measured voltage instead of ACTIVE (0 = none;
+        // 100 mV resolution, so the page redraws only on a real change).
+        let vbus = crate::qc_task::VBUS_MV.load(Ordering::Relaxed);
+        let off_by = if contracted && kind == 2 && sel_mv != 0 {
+            vbus.abs_diff(sel_mv) > 500
+        } else {
+            false
+        };
+        let shown_vbus = if off_by { (vbus.saturating_add(50) / 100).max(1) } else { 0 };
         let ident = Some((
             self.avs_focus,
             self.avs_mv,
@@ -4035,6 +4047,8 @@ impl Ui {
             sel_ma,
             contracted,
             kind,
+            declined,
+            shown_vbus,
         ));
         if ident == self.avs_drawn {
             return;
@@ -4095,20 +4109,32 @@ impl Ui {
         m = fixed(&mut o, m, u32::from(sel_ma), 3);
         m = push_byte(&mut o, m, b'A');
         text(lcd, 8, top + 78, &o[..m], 1, if applied { GREEN } else { GRAY }).await;
-        let state: &[u8] = if applied {
+        let mut sb = [0u8; 16];
+        let state: &[u8] = if declined && !applied {
+            // r313: the Source refused the last request (Reject/Wait); the
+            // contract in force is unchanged (the OUTPUT row).
+            b"REFUSED"
+        } else if applied && shown_vbus != 0 {
+            // r313: Accepted, but VBUS is not the requested AVS voltage.
+            let mut m = push_bytes(&mut sb, 0, b"VBUS ");
+            m = fixed(&mut sb, m, u32::from(shown_vbus), 1);
+            m = push_byte(&mut sb, m, b'V');
+            &sb[..m]
+        } else if applied {
             b"ACTIVE"
         } else if contracted {
             b"NOT APPLIED"
         } else {
             b"NO CONTRACT"
         };
+        let good = applied && shown_vbus == 0 && !declined;
         text(
             lcd,
             313 - state.len() as u16 * 6,
             top + 78,
             state,
             1,
-            if applied { GREEN } else { ORANGE },
+            if good { GREEN } else { ORANGE },
         )
         .await;
         self.draw_hint(lcd).await;

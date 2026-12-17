@@ -149,7 +149,10 @@ pub fn commit_pps(mv: u16, ma: u16) {
 /// r261: arm an SPR AVS request (the AVS page's OK) at `mv`. preview()
 /// validates it against the engine's own view of the offer (9 V to the
 /// range end, 100 mV steps) and the engine picks the current (Table 6.22).
-/// UNTESTED on hardware: no AVS charger has been on the bench.
+/// r313 bench: the wire exchange works (spec RDO, Accept/PS_RDY, Reject),
+/// but the only AVS charger so far (object 5 = 0xE004B12C, a copy of its
+/// fixed 15 V PDO) Accepts 9-15 V and stays at 15 V, and Rejects above
+/// 15 V: a real AVS voltage change is still unverified.
 pub fn commit_avs(mv: u16) {
     DESIRED_MV.store(mv, Ordering::Relaxed);
     DESIRED_PPS.store(false, Ordering::Relaxed);
@@ -321,6 +324,10 @@ pub static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// keeps SESSION_ACTIVE true forever, which starved the PPS screen of
 /// every redraw (the r171 'PPS screen was empty') and froze the meter.
 pub static BUSY: AtomicBool = AtomicBool::new(false);
+/// r313: the last armed request was declined (Reject/Wait, or never sent):
+/// the AVS page shows REFUSED until the next arm (the LCD font has no J).
+/// Set by the control closure, which also closes BUSY then (see `armed`).
+pub static REQUEST_DECLINED: AtomicBool = AtomicBool::new(false);
 const BACK_BIT: u8 = 0x01;
 
 /// What the UI renders on the PD screen. Atomics: the task writes, the main
@@ -1976,7 +1983,17 @@ async fn session() {
         // transmits; a commit for the already-established voltage is a
         // no-op; a voltage the charger does not offer is logged, not
         // silently ignored. confirm() refuses after a Reject until fresh
-        // caps — also logged.
+        // caps — also logged. r313: or until the next user commit, which
+        // lifts the gate (clear_rejected) for that one new choice.
+        //
+        // r313: `armed` is the power request "arm ok" opened (BUSY up). The
+        // closure closes it once the engine holds neither a pending nor an
+        // in-flight request: Accepted (established == armed) leaves BUSY to
+        // publish()'s PS_RDY; anything else (Reject, Wait, unsent) closes
+        // BUSY HERE. Before r313 nothing did: the bench AVS charger Rejects
+        // AVS above 15 V and BUSY stayed up for good, holding every screen
+        // draw while page navigation still worked.
+        let armed: core::cell::Cell<Option<pd_spr::Target>> = core::cell::Cell::new(None);
         let control =
             |observation: &mut Observation, store: Option<&dyn pd_protocol::pd_svids::Store>| {
                 use pd_protocol::pd_spr::Supply;
@@ -2182,6 +2199,42 @@ async fn session() {
                     },
                     Ordering::Relaxed,
                 );
+                if let Some(target) = armed.get()
+                    && !selection.has_pending()
+                    && !selection.request_in_flight()
+                {
+                    armed.set(None);
+                    // Pre-contract (no established target) keeps the old
+                    // path: the engine's own failure ends the session.
+                    if let Some(current) = established
+                        && current != target
+                    {
+                        BUSY.store(false, Ordering::Relaxed);
+                        REQUEST_DECLINED.store(true, Ordering::Relaxed);
+                        observation.phase = Phase::Contracted;
+                        // The candidate (what the trace publishes as the
+                        // selected V/A) back on the contract in force, so
+                        // no page reads the refused voltage as the output.
+                        selection.preview(current);
+                        let mut d = [0u8; 64];
+                        let mut n = 0;
+                        n = push_bytes(&mut d, n, b"[pd] request declined ");
+                        n = push_bytes(
+                            &mut d,
+                            n,
+                            if selection.rejected() { b"reject" } else { b"wait/unsent" },
+                        );
+                        n = push_bytes(&mut d, n, b" req=");
+                        n = crate::push_dec(&mut d, n, u32::from(target.mv));
+                        n = push_bytes(&mut d, n, b"mV hdr=");
+                        let header = observation.rx_last_header.unwrap_or(0);
+                        for shift in [8u16, 0] {
+                            n = crate::push_hex8(&mut d, n, u32::from((header >> shift) & 0xFF));
+                        }
+                        n = push_crlf(&mut d, n);
+                        crate::pd_log(&d[..n]);
+                    }
+                }
                 // r282: a commit made BEFORE any contract (a PD page's OK
                 // while the boot listener ran) waits latched until the
                 // engine has the fresh caps and the arm succeeds; with a
@@ -2338,6 +2391,12 @@ async fn session() {
                     };
                     target
                 };
+                // r313: a user commit is a new explicit choice: it lifts the
+                // engine's Reject gate (else one refused voltage locked the
+                // pages until fresh caps). Never on the boot arm.
+                if commit && !pre_contract {
+                    selection.clear_rejected();
+                }
                 let previewed = selection.preview(target);
                 if !previewed && pre_contract && (pps || avs || desired != 5_000) {
                     // The engine refused the target itself (a current or
@@ -2357,6 +2416,9 @@ async fn session() {
                     // log's code=44 at +63 ms. publish() clears BUSY at
                     // PS_RDY; the session end clears it on failure.
                     BUSY.store(true, Ordering::Relaxed);
+                    armed.set(Some(target));
+                    REQUEST_DECLINED.store(false, Ordering::Relaxed);
+                    observation.phase = Phase::Negotiating;
                     crate::pd_log(b"[pd] arm ok\r\n");
                 } else {
                     // confirm() refuses while rejected/waiting — fresh

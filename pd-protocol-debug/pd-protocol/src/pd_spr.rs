@@ -1878,6 +1878,21 @@ impl<L: Limits> Selection<L> {
         }
         true
     }
+    /// Whether the Source Rejected the last change: [`Self::confirm`] refuses
+    /// until fresh capabilities or [`Self::clear_rejected`].
+    pub fn rejected(&self) -> bool {
+        self.rejected.get()
+    }
+    /// Lift the Reject gate for a NEW explicit user choice (section 8.3.3.3.4:
+    /// after Reject under an Explicit Contract the Sink is back in
+    /// PE_SNK_Ready and may Request again). Never for software retries: the
+    /// caller calls it only on a fresh user commit. A gate with nothing
+    /// established, or a session that ended, stays shut.
+    pub fn clear_rejected(&self) {
+        if self.established.get().is_some() && self.waker.borrow().is_some() {
+            self.rejected.set(false);
+        }
+    }
     pub fn toggle_adjustment(&self) {
         if self.candidate_is_pps()
             && !self.has_pending()

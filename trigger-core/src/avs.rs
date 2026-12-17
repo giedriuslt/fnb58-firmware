@@ -175,6 +175,34 @@ mod tests {
     }
 
     #[test]
+    fn the_bench_charger_offer_decodes_as_9_to_20v_3a() {
+        // r313 bench charger: 5/9/15/20 V fixed, SPR AVS at object 5
+        // (its low 30 bits copy the fixed 15 V 3 A PDO), then two PPS.
+        let offer = [
+            0x0a01_912c,
+            0x0002_d12c,
+            0x0004_b12c,
+            0x0006_412c,
+            0xe004_b12c,
+            0xc8dc_215a,
+            0xc990_323c,
+        ];
+        let (out, n) = ranges(&offer);
+        assert_eq!(n, 1);
+        assert_eq!(
+            out[0],
+            AvsRange {
+                object: 5,
+                min_mv: 9_000,
+                max_mv: 20_000,
+                ma_15v: 3_000,
+                ma_20v: 3_000
+            }
+        );
+        assert_eq!(out[0].request_ma(9_000), 3_000);
+    }
+
+    #[test]
     fn current_follows_the_voltage_range() {
         let (out, _) = ranges(&[FIXED_5V, AVS_20V]);
         let r = out[0];

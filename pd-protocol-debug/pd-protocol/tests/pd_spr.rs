@@ -291,6 +291,63 @@ fn selectable_decline_preserves_contract_and_gates_confirmation() {
 }
 
 #[test]
+fn a_new_user_choice_lifts_the_reject_gate_without_a_software_retry() {
+    let selection = pd_spr::Selection::new();
+    assert!(!selection.rejected());
+    let state = Rc::new(RefCell::new(InteractiveState {
+        rx: ready().into(),
+        tx: Vec::new(),
+        idle: true,
+        now: 0,
+    }));
+    let mut driver = Interactive {
+        state: state.clone(),
+        selection: &selection,
+    };
+    let trace = RefCell::new(pd_spr::MaintainedTrace::default());
+    let mut trial = Trial::maintained();
+    let mut engine =
+        std::pin::pin!(trial.run_selectable::<_, Never>(&mut driver, &trace, &selection));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(engine.as_mut().poll(&mut cx).is_pending());
+    let fixed_9v = pd_protocol::pd_spr::Target {
+        mv: 9000,
+        ma: 100,
+        supply: pd_spr::Supply::Fixed,
+    };
+    assert!(selection.preview(fixed_9v));
+    assert!(selection.confirm());
+    assert!(engine.as_mut().poll(&mut cx).is_pending());
+    state.borrow_mut().rx.push_back(packet(4, 3, &[]));
+    assert!(engine.as_mut().poll(&mut cx).is_pending());
+    assert!(selection.rejected());
+    assert!(!selection.request_in_flight() && !selection.has_pending());
+    assert_eq!(selection.target_mv(), 5000, "back on the established target");
+    assert!(!selection.confirm());
+    // Nothing retries on its own.
+    state.borrow_mut().now = 10_000;
+    assert!(engine.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(state.borrow().tx.len(), 2);
+    // A fresh user commit lifts the gate: one new Request, then Accept/PS_RDY.
+    assert!(selection.preview(pd_protocol::pd_spr::Target {
+        mv: 20000,
+        ma: 100,
+        supply: pd_spr::Supply::Fixed,
+    }));
+    selection.clear_rejected();
+    assert!(!selection.rejected());
+    assert!(selection.confirm());
+    assert!(engine.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(state.borrow().tx.len(), 3);
+    state
+        .borrow_mut()
+        .rx
+        .extend([packet(3, 4, &[]), packet(6, 5, &[])]);
+    assert!(engine.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(selection.established_target().map(|t| t.mv), Some(20000));
+}
+
+#[test]
 fn declined_change_keeps_established_pps_refresh_schedule() {
     for response in [4, 12] {
         for attempted_pps in [false, true] {
