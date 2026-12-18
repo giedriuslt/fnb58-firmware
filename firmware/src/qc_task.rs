@@ -34,6 +34,9 @@ use crate::adc;
 use crate::afc_phy::DmWire;
 use crate::dac::{self, Line};
 
+/// r314: the UFCS trigger's board flow (handshake, UART, session).
+mod ufcs;
+
 // --- UI-facing state (atomics only) ---
 
 /// Selected QC2 target: an index into Voltage::ALL (0 = V5 .. 3 = V20).
@@ -120,6 +123,41 @@ static SW_SCP_LOGGED: AtomicBool = AtomicBool::new(false);
 /// r270: this run's previous tick (ms, 0 = none) and longest tick gap.
 static SW_LAST_TICK: AtomicU32 = AtomicU32::new(0);
 pub static SW_MAX_GAP: AtomicU32 = AtomicU32::new(0);
+// --- r314: UFCS (trigger_core::ufcs over USART2 on the D+/D- taps) ---
+
+/// The UFCS screen's pending target in mV (100 mV steps on the screen; the
+/// mode's own step snaps the request). 0 = stop (Exit_UFCS_Mode).
+pub static UFCS_TARGET: AtomicU16 = AtomicU16::new(9000);
+/// The last session's capabilities: mode count, overall voltage range
+/// and highest current (0 = not read yet).
+pub static UFCS_MODES: AtomicU8 = AtomicU8::new(0);
+pub static UFCS_MIN_MV: AtomicU16 = AtomicU16::new(0);
+pub static UFCS_MAX_MV: AtomicU16 = AtomicU16::new(0);
+pub static UFCS_MAX_MA: AtomicU16 = AtomicU16::new(0);
+/// The voltage / current the source confirmed with Power_Ready (0 = none).
+pub static UFCS_SET_MV: AtomicU16 = AtomicU16::new(0);
+pub static UFCS_SET_MA: AtomicU16 = AtomicU16::new(0);
+/// The last request's other outcome: 0 none, 1 refused (reason in
+/// UFCS_REASON), 2 not offered (outside every mode).
+pub static UFCS_NOTE: AtomicU8 = AtomicU8::new(0);
+/// r314: a UFCS exchange is in flight (ufcs::Ufcs::exchanging): the main
+/// loop holds its blocking LCD draws until it clears. Bench: with the UFCS
+/// page on screen its redraws starved this task, our ACK of Accept came
+/// too late, the charger resent Accept and soft-reset (FAIL NO PWR RDY).
+pub static UFCS_EXCHANGE: AtomicBool = AtomicBool::new(false);
+pub static UFCS_REASON: AtomicU8 = AtomicU8::new(0);
+/// Bench knob (console `Um<n>`): the mode number Requests carry (0 = the
+/// target's own mode).
+pub static UFCS_MODE_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// The UFCS screen's step.
+pub const UFCS_UI_STEP_MV: u16 = 100;
+/// The UFCS screen's range before a source's capabilities are known
+/// (T/TAF 083's 5 V..20 V tiers: 3.4-21 V).
+pub const UFCS_UI_MIN_MV: u16 = 3_400;
+pub const UFCS_UI_MAX_MV: u16 = 21_000;
+/// STATE value of a live UFCS session (ufcs.rs; 10 = detecting).
+pub const STATE_UFCS: u8 = ufcs::STATE_UFCS;
+
 /// The FCP rows (5 V = the stop/restore).
 pub const FCP_TARGETS_MV: [u16; 3] = [5000, 9000, 12000];
 /// The SCP screen's target range and step before an adapter's ratings
@@ -319,6 +357,42 @@ pub fn scp_ui_range() -> (u16, u16) {
     }
 }
 
+/// r314: the UFCS screen's selectable range: the source's when known.
+pub fn ufcs_ui_range() -> (u16, u16) {
+    let lo = UFCS_MIN_MV.load(Ordering::Relaxed);
+    let hi = UFCS_MAX_MV.load(Ordering::Relaxed);
+    if lo != 0 && hi >= lo {
+        (lo, hi)
+    } else {
+        (UFCS_UI_MIN_MV, UFCS_UI_MAX_MV)
+    }
+}
+
+/// r314: the UFCS screen's target, one UFCS_UI_STEP_MV step in `dir`,
+/// clamped to the range; one step below the range is 0 = STOP.
+pub fn cycle_ufcs_target(dir: i16) -> u16 {
+    let (lo, hi) = ufcs_ui_range();
+    let cur = UFCS_TARGET.load(Ordering::Relaxed);
+    let next = if cur == 0 {
+        if dir > 0 { lo } else { 0 }
+    } else {
+        let v = i32::from(cur) + i32::from(UFCS_UI_STEP_MV) * i32::from(dir);
+        if v < i32::from(lo) {
+            if cur > lo { lo } else { 0 }
+        } else {
+            v.min(i32::from(hi)) as u16
+        }
+    };
+    UFCS_TARGET.store(next, Ordering::Relaxed);
+    next
+}
+
+/// r314: the UFCS screen's OK.
+pub fn commit_ufcs() {
+    MODE.store(MODE_UFCS, Ordering::Relaxed);
+    COMMIT.store(true, Ordering::Relaxed);
+}
+
 /// r269: the FCP screen's OK.
 pub fn commit_fcp() {
     MODE.store(MODE_FCP, Ordering::Relaxed);
@@ -340,6 +414,11 @@ fn log(line: &[u8]) {
 const ENTRY_VBUS_WINDOW: core::ops::RangeInclusive<u32> = 4500..=5500;
 /// Release settle before the handshake starts (kws-x1 RELEASE_MS).
 const RELEASE_MS: u64 = 100;
+/// r314: State::Rearming — the least time the lines stay released after a
+/// QC session before a new entry, and the longest wait for VBUS to come
+/// back into ENTRY_VBUS_WINDOW.
+const REARM_MIN_MS: u64 = 300;
+const REARM_MAX_MS: u64 = 2_000;
 /// r198: kws-x1's DP_SETTLE_MS — the charger needs D+ stable at the AFC
 /// data level before the wire exchange.
 const DP_SETTLE_MS: u64 = 80;
@@ -378,6 +457,8 @@ const MODE_AFC: u8 = 2;
 /// r269: Huawei FCP / SCP.
 pub const MODE_FCP: u8 = 3;
 pub const MODE_SCP: u8 = 4;
+/// r314: UFCS.
+pub const MODE_UFCS: u8 = 5;
 /// r224: which trigger owns the protocol-strip badge while a QC/AFC
 /// session is live (the overview reads it when STATE is Active/
 /// Stepping). Stored by every commit path before COMMIT.
@@ -424,6 +505,8 @@ enum Request {
     /// setpoint (mV); 5000 is each one's stop/restore.
     Fcp(u16),
     Scp(u16),
+    /// r314: a UFCS target (mV); 0 = Exit_UFCS_Mode.
+    Ufcs(u16),
 }
 
 fn request_from_statics() -> Request {
@@ -432,6 +515,7 @@ fn request_from_statics() -> Request {
         MODE_AFC => Request::Afc(AFC_TARGET.load(Ordering::Relaxed)),
         MODE_FCP => Request::Fcp(FCP_TARGET.load(Ordering::Relaxed)),
         MODE_SCP => Request::Scp(SCP_TARGET.load(Ordering::Relaxed)),
+        MODE_UFCS => Request::Ufcs(UFCS_TARGET.load(Ordering::Relaxed)),
         _ => Request::Fixed(
             Voltage::ALL[TARGET.load(Ordering::Relaxed) as usize % Voltage::ALL.len()],
         ),
@@ -441,9 +525,11 @@ fn request_from_statics() -> Request {
 fn request_mv(request: Request) -> u32 {
     match request {
         Request::Fixed(v) => u32::from(v.millivolts()),
-        Request::Continuous(t) | Request::Afc(t) | Request::Fcp(t) | Request::Scp(t) => {
-            u32::from(t)
-        }
+        Request::Continuous(t)
+        | Request::Afc(t)
+        | Request::Fcp(t)
+        | Request::Scp(t)
+        | Request::Ufcs(t) => u32::from(t),
     }
 }
 
@@ -459,8 +545,12 @@ pub async fn run() {
         let request = request_from_statics();
         let commit = COMMIT.swap(false, Ordering::Relaxed);
         // PA3 = D+ tap, PA2 = D− tap (user trace: 1 kΩ series each).
-        let dp_mv = adc::read_line_mv(3);
-        let dm_mv = adc::read_line_mv(2);
+        // r314: not while USART2 owns the taps (a UFCS session).
+        let (dp_mv, dm_mv) = if crate::ufcs_phy::claimed() {
+            (None, None)
+        } else {
+            (adc::read_line_mv(3), adc::read_line_mv(2))
+        };
         if let Some(v) = dp_mv {
             DP_MV.store(v, Ordering::Relaxed);
         }
@@ -470,7 +560,13 @@ pub async fn run() {
         let vbus_mv = u32::from(VBUS_MV.load(Ordering::Relaxed));
 
         state = update(state, now, request, commit, dp_mv, dm_mv, vbus_mv);
-        Timer::after_millis(50).await;
+        UFCS_EXCHANGE.store(
+            matches!(&state, State::Ufcs(u) if u.exchanging()),
+            Ordering::Relaxed,
+        );
+        // r314: a UFCS run ticks every ms (ACKs are due within 10 ms).
+        let fast = matches!(&state, State::Ufcs(u) if u.fast());
+        Timer::after_millis(if fast { 1 } else { 50 }).await;
     }
 }
 
@@ -511,6 +607,11 @@ enum State {
     },
     /// A 5 V stop request settles before the lines release.
     Stopping(u64),
+    /// r314: a commit from a QC2/QC3 session to a wire protocol (AFC,
+    /// FCP, SCP, UFCS). The QC 5 V request settles, the lines release so
+    /// the charger leaves QC mode and returns to its idle DCP state, then
+    /// the run restarts from Releasing (the same path as from Off).
+    Rearming { since: u64, released: bool },
     /// r198 (kws-x1's Promoting): D+ settled at the AFC data level
     /// (Mid) after the DCP entry, the 80 ms settle before the wire
     /// detection exchange, with the line levels verified.
@@ -557,6 +658,8 @@ enum State {
         /// (re-commit to enter) instead of the 5 V settle.
         switching: bool,
     },
+    /// r314: a UFCS run (qc_task/ufcs.rs).
+    Ufcs(ufcs::Ufcs),
 }
 
 fn update(
@@ -579,6 +682,7 @@ fn update(
                     | Request::Afc(5000)
                     | Request::Fcp(5000)
                     | Request::Scp(5000)
+                    | Request::Ufcs(0)
             ) {
                 // 5 V is the restore request; with the lines released
                 // there is nothing to drive.
@@ -610,6 +714,12 @@ fn update(
         State::Releasing(since) => {
             if now.saturating_sub(since) < RELEASE_MS {
                 return State::Releasing(since);
+            }
+            // r314: UFCS starts from the charger's BC1.2 DCP state (the
+            // lines released, D+/D- shorted): its own handshake, no QC
+            // entry.
+            if let Request::Ufcs(target) = request {
+                return State::Ufcs(ufcs::start(now, target, dp_mv, dm_mv));
             }
             // r211: the direct AFC path skips the QC2 handshake —
             // D+ at 0.6 V and straight to the promoting settle (the
@@ -932,6 +1042,47 @@ fn update(
             }
             dispatch(session, request, now, vbus_mv)
         }
+        State::Rearming { since, released } => {
+            let elapsed = now.saturating_sub(since);
+            if !released {
+                if elapsed < REQUEST_SETTLE_MS {
+                    return State::Rearming { since, released };
+                }
+                release_lines_logged();
+                return State::Rearming {
+                    since: now,
+                    released: true,
+                };
+            }
+            // A 5 V restore commit while re-arming: just stay released.
+            if matches!(
+                request,
+                Request::Fixed(Voltage::V5)
+                    | Request::Afc(5000)
+                    | Request::Fcp(5000)
+                    | Request::Scp(5000)
+                    | Request::Ufcs(0)
+            ) {
+                log(b"[qc] off: released (5v default)\r\n");
+                STATE.store(STATE_OFF, Ordering::Relaxed);
+                return State::Off;
+            }
+            // The charger needs a moment out of QC mode (D+ released) and
+            // VBUS back at 5 V before a fresh entry.
+            let in_window = ENTRY_VBUS_WINDOW.contains(&vbus_mv);
+            if elapsed < REARM_MIN_MS || (!in_window && elapsed < REARM_MAX_MS) {
+                return State::Rearming { since, released };
+            }
+            if !in_window {
+                log_dec(b"[qc] rearm: vbus not back at 5 V, vbus=", &[vbus_mv], &[b"mV\r\n"]);
+                FAILURE.store(5, Ordering::Relaxed);
+                STATE.store(STATE_FAILED, Ordering::Relaxed);
+                return State::Off;
+            }
+            log_dec(b"[qc] rearm: vbus=", &[vbus_mv], &[b"mV, restarting\r\n"]);
+            STATE.store(STATE_RELEASING, Ordering::Relaxed);
+            State::Releasing(now)
+        }
         State::Stopping(since) => {
             if now.saturating_sub(since) < REQUEST_SETTLE_MS {
                 return State::Stopping(since);
@@ -1239,6 +1390,10 @@ fn update(
                 sends,
             }
         }
+        State::Ufcs(u) => match ufcs::step(u, now, request, commit, vbus_mv) {
+            Some(u) => State::Ufcs(u),
+            None => State::Off,
+        },
         State::SwPromoting { since, kind, target } => {
             let dp_scp = SW_DP_SCP.load(Ordering::Relaxed);
             if now.saturating_sub(since) < DP_SETTLE_MS {
@@ -1593,6 +1748,15 @@ pub fn sw_failure_name(code: u8) -> &'static [u8] {
         11 => b"PROTECT",
         12 => b"READBACK",
         13 => b"NO SETPOINT",
+        // r314: UFCS (qc_task/ufcs.rs).
+        20 => b"NO HANDSHAKE",
+        21 => b"SHORTED",
+        22 => b"NO ACK",
+        23 => b"NO CAPS",
+        24 => b"NO ACCEPT",
+        25 => b"NO PWR RDY",
+        26 => b"WIRE",
+        27 => b"SRC EXIT",
         _ => b"",
     }
 }
@@ -1755,14 +1919,24 @@ fn afc_voltage(target_mv: u16) -> AfcVoltage {
 /// and steps toward it.
 fn dispatch(session: Session, request: Request, now: u64, vbus_mv: u32) -> State {
     match request {
-        // AFC never reaches dispatch (the wire takeover routes at the
-        // handshake); this arm is the honest unreachable guard.
-        Request::Afc(_) | Request::Fcp(_) | Request::Scp(_) => {
-            let _ = session;
-            log(b"[qc] internal: single-wire in dispatch\r\n");
-            release_lines();
-            STATE.store(STATE_OFF, Ordering::Relaxed);
-            State::Off
+        // r314: a wire protocol picked while a QC2/QC3 session runs (the
+        // entry handshake routes wire requests itself, so only a commit
+        // from an active session gets here). Up to r313 this logged
+        // "internal: single-wire in dispatch" and stopped. Now: request
+        // QC 5 V, release, and start over (State::Rearming).
+        Request::Afc(_) | Request::Fcp(_) | Request::Scp(_) | Request::Ufcs(_) => {
+            let (dp, dm) = session.request(Voltage::V5);
+            let (dp_mv, dm_mv) = drive_request(dp, dm);
+            log_dec(
+                b"[qc] switch to wire protocol: req 5v dp=",
+                &[dp_mv, dm_mv],
+                &[b"mV dm=", b"mV settle\r\n"],
+            );
+            STATE.store(STATE_RELEASING, Ordering::Relaxed);
+            State::Rearming {
+                since: now,
+                released: false,
+            }
         }
         Request::Fixed(Voltage::V5) => {
             let (dp, dm) = session.request(Voltage::V5);

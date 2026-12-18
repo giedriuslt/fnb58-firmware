@@ -7,7 +7,8 @@
 //!   (fixed, SPR PPS, SPR AVS, EPR AVS);
 //! - [`avs`]: the AVS page's ranges and its voltage editor;
 //! - [`menu`]: the TRIGGER picker's protocol list;
-//! - [`single_wire`]: the Huawei FCP/SCP trigger driver (r269).
+//! - [`single_wire`]: the Huawei FCP/SCP trigger driver (r269);
+//! - [`ufcs`]: the UFCS (T/TAF 083) sink - frames, handshake, session (r314).
 //!
 //! AVS is implemented against the USB PD 3.2 tables (6.15, 6.16, 6.22)
 //! and the engine's own reviewed request path; no AVS charger has been
@@ -20,3 +21,4 @@ pub mod avs;
 pub mod limits;
 pub mod menu;
 pub mod single_wire;
+pub mod ufcs;

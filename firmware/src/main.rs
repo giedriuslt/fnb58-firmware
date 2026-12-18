@@ -30,6 +30,7 @@ mod afc_phy;
 mod pd_phy;
 mod pd_task;
 mod qc_task;
+mod ufcs_phy;
 mod ripple;
 mod settings;
 mod buttons;
@@ -88,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r313",
+    None => b"r314",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -318,6 +319,8 @@ async fn main(spawner: Spawner) {
         // The speed was never the issue: the real r115-era root cause was
         // the never-armed selection (r149).
         let i2c = unsafe { I2c::new_i2c1(clocks.pclk1_hz, Speed::Standard) };
+        // r314: USART2's clock for the UFCS bit rates.
+        ufcs_phy::PCLK1_HZ.store(clocks.pclk1_hz, Ordering::Relaxed);
         // r254: the I2C driver's trace — time it from the bus's
         // creation (the AFC PHY starts the same counter when its task
         // runs; twice is harmless) and apply the timing knob (console
@@ -731,7 +734,7 @@ async fn main(spawner: Spawner) {
                 // r289: a legacy page after the PD-ACTIVE reboot: its row
                 // in the picker, the page in target selection on the
                 // restored target (OK requests it; nothing auto-fires).
-                Screen::Qc | Screen::Qc3 | Screen::Afc | Screen::Fcp | Screen::Scp => {
+                Screen::Qc | Screen::Qc3 | Screen::Afc | Screen::Fcp | Screen::Scp | Screen::Ufcs => {
                     if let Some(protocol) = crate::ui::protocol_of(screen) {
                         ui.trig_sel = protocol;
                     }
@@ -931,6 +934,25 @@ async fn main(spawner: Spawner) {
         // the doorbell; nothing is lost when several edges coalesce.
         MAIN_STAGE.store(1, Ordering::Relaxed); // stall watch: doorbell
         let _ = with_timeout(Duration::from_millis(10), DOORBELL.wait()).await;
+        // r314: a UFCS exchange is in flight - hold the loop (its LCD
+        // draws block the executor for up to ~230 ms, and the qc task must
+        // ACK the charger within a few ms). Button edges stay latched in
+        // EXTI_LATCH. Bounded, so a stuck flag cannot freeze the UI.
+        if qc_task::UFCS_EXCHANGE.load(Ordering::Relaxed) {
+            let held_from = embassy_time::Instant::now();
+            while qc_task::UFCS_EXCHANGE.load(Ordering::Relaxed)
+                && held_from.elapsed().as_millis() < 3_000
+            {
+                MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
+                // The console keeps draining (the 24-line log ring
+                // overflowed during a held exchange and lost its lines).
+                console::drain_pd_log(&mut sender);
+                if pc_link || boot_log().flush_step(unsafe { fnb58_usb_configured() } == 1) {
+                    sender.drain();
+                }
+                Timer::after_millis(2).await;
+            }
+        }
         let events = EXTI_LATCH.swap(0, Ordering::AcqRel);
         MAIN_STAGE.store(2, Ordering::Relaxed); // loop body
         MAIN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1025,6 +1047,10 @@ async fn main(spawner: Spawner) {
         }
         if ui.screen == Screen::Scp && !pd_task::BUSY.load(Ordering::Relaxed) && !ui.pd_modal {
             ui.draw_scp(&mut lcd).await;
+        }
+        // r314: the UFCS screen - same gate.
+        if ui.screen == Screen::Ufcs && !pd_task::BUSY.load(Ordering::Relaxed) && !ui.pd_modal {
+            ui.draw_ufcs(&mut lcd).await;
         }
         // r261: the TRIGGER picker and the AVS page - same gate (the
         // picker's identity redraws on cursor/status change only).
@@ -1207,6 +1233,7 @@ async fn main(spawner: Spawner) {
                     Screen::Afc => ui.draw_afc(&mut lcd).await,
                     Screen::Fcp => ui.draw_fcp(&mut lcd).await,
                     Screen::Scp => ui.draw_scp(&mut lcd).await,
+                    Screen::Ufcs => ui.draw_ufcs(&mut lcd).await,
                     Screen::Trigger => ui.draw_trigger(&mut lcd).await,
                     Screen::Avs => ui.draw_avs(&mut lcd, &pd_task::VIEW).await,
                     Screen::Ripple => {
@@ -1253,6 +1280,9 @@ async fn main(spawner: Spawner) {
                 match screen {
                     Screen::Qc3 => {
                         qc_task::cycle_m3_target(dir);
+                    }
+                    Screen::Ufcs => {
+                        qc_task::cycle_ufcs_target(dir);
                     }
                     _ => {
                         qc_task::cycle_scp_target(dir);
@@ -1379,7 +1409,12 @@ async fn main(spawner: Spawner) {
                     // instead; nothing is requested.
                     else if matches!(
                         ui.screen,
-                        Screen::Qc | Screen::Qc3 | Screen::Afc | Screen::Fcp | Screen::Scp
+                        Screen::Qc
+                            | Screen::Qc3
+                            | Screen::Afc
+                            | Screen::Fcp
+                            | Screen::Scp
+                            | Screen::Ufcs
                     ) && pd_task::blocks_legacy()
                     {
                         ui.pd_modal = true;
@@ -1403,6 +1438,9 @@ async fn main(spawner: Spawner) {
                     } else if ui.screen == Screen::Scp {
                         qc_task::commit_scp();
                         sender.push(b"[scp] commit\r\n");
+                    } else if ui.screen == Screen::Ufcs {
+                        qc_task::commit_ufcs();
+                        sender.push(b"[ufcs] commit\r\n");
                     } else if ui.screen == Screen::Profiles {
                         // r229: request the previewed profile through the
                         // r173 PD-native re-request (a session re-requests
@@ -1914,6 +1952,10 @@ async fn main(spawner: Spawner) {
                             b"[scp] tgt=",
                             u32::from(qc_task::cycle_scp_target(dir)),
                         ),
+                        Screen::Ufcs => (
+                            b"[ufcs] tgt=",
+                            u32::from(qc_task::cycle_ufcs_target(dir)),
+                        ),
                         // r235: no fallback — the PPS page's editors are
                         // PpsVolts/PpsAmps; fixed voltages live on the
                         // profiles screen.
@@ -1925,7 +1967,7 @@ async fn main(spawner: Spawner) {
                     // r302: QC3 and SCP take a held-button repeat (their
                     // ranges are 3.6-20 V / 3.3-12 V in 200 / 100 mV
                     // steps; the other QC pages cycle a short list).
-                    if matches!(ui.screen, Screen::Qc3 | Screen::Scp) {
+                    if matches!(ui.screen, Screen::Qc3 | Screen::Scp | Screen::Ufcs) {
                         step_repeat = Some((
                             if dir > 0 { 1u8 << buttons::RIGHT } else { 1u8 << buttons::LEFT },
                             dir,
@@ -2454,14 +2496,14 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             NEXT_SCREEN.store(true, Ordering::Relaxed);
             send_direct(b"[ui] advance armed\r\n");
         }
-        // r261: 'T' opens the TRIGGER picker, 'T0'..'T7' a protocol page
+        // r261: 'T' opens the TRIGGER picker, 'T0'..'T8' a protocol page
         // by its row (PD FIXED, PD PPS, PD AVS, QC 2.0, QC 3.0, AFC, and
-        // r269's HUAWEI FCP, HUAWEI SCP).
+        // r269's HUAWEI FCP, HUAWEI SCP, r314's UFCS).
         b'T' if cmd.len() == 1 => {
             OPEN_TRIGGER.store(0xFE, Ordering::Relaxed);
             send_direct(b"[ui] trigger armed\r\n");
         }
-        b'T' if cmd.len() == 2 && (b'0'..=b'7').contains(&cmd[1]) => {
+        b'T' if cmd.len() == 2 && (b'0'..=b'8').contains(&cmd[1]) => {
             OPEN_TRIGGER.store(cmd[1] - b'0', Ordering::Relaxed);
             send_direct(b"[ui] trigger page armed\r\n");
         }
@@ -2917,6 +2959,26 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             qc_task::SCP_TARGET.store(mv, Ordering::Relaxed);
             qc_task::commit_scp();
             send_direct(b"[scp] console target commit\r\n");
+        }
+        // r314: UFCS target + commit, "U<mV>" (U0 = stop: Exit_UFCS_Mode).
+        // The first commit runs the handshake and reads the source's
+        // output modes (logged as `[ufcs] cap ...`); a target outside
+        // every mode is logged as not offered and nothing is requested.
+        // r314 bench knob: "Um<n>" puts mode number n in the next Requests
+        // (Um0 = the target's own mode).
+        b'U' if cmd.len() > 2 && cmd[1] == b'm' && cmd[2..].iter().all(u8::is_ascii_digit) => {
+            let n = cmd[2..].iter().fold(0u8, |a, &c| a.saturating_mul(10).saturating_add(c - b'0'));
+            qc_task::UFCS_MODE_OVERRIDE.store(n.min(15), Ordering::Relaxed);
+            send_direct(b"[ufcs] request mode override set\r\n");
+        }
+        b'U' if cmd.len() > 1 && cmd[1..].iter().all(u8::is_ascii_digit) => {
+            let mut mv: u32 = 0;
+            for &c in &cmd[1..] {
+                mv = (mv * 10 + u32::from(c - b'0')).min(65_000);
+            }
+            qc_task::UFCS_TARGET.store(mv as u16, Ordering::Relaxed);
+            qc_task::commit_ufcs();
+            send_direct(b"[ufcs] console target commit\r\n");
         }
         // r214: ping-width sweep after the next DCP entry.
         b'a' if cmd == b"ar" => {

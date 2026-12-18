@@ -160,6 +160,15 @@ pub(crate) struct Sender {
     qlen: usize,
     /// Send attempts rejected by the busy endpoint since last take_fails().
     fails: u32,
+    /// r314: the bytes a send reads. usbd_ept_send sends a >64-byte line's
+    /// later packets from the CALLER's buffer on IN-complete, after
+    /// drain() returned; the old stack copy was dead by then and long
+    /// lines ([diag]) printed garbage past byte 64 once the stack was
+    /// reused. Two buffers, alternated on each accepted send: a rejected
+    /// send (the previous one still in flight) never touches the buffer
+    /// that send is reading.
+    tx: [[u8; 128]; 2],
+    tx_sel: usize,
 }
 
 impl Sender {
@@ -169,6 +178,8 @@ impl Sender {
             qhead: 0,
             qlen: 0,
             fails: 0,
+            tx: [[0; 128]; 2],
+            tx_sel: 0,
         }
     }
 
@@ -203,11 +214,17 @@ impl Sender {
             self.qlen -= 1;
             return;
         }
-        let line = self.queue[self.qhead];
+        let sel = self.tx_sel;
+        self.tx[sel] = self.queue[self.qhead];
+        let line = &self.tx[sel];
         let len = line.iter().position(|&b| b == 0).unwrap_or(line.len());
-        // SAFETY: single-threaded; the send is an endpoint buffer copy.
+        // SAFETY: single-threaded; `tx[sel]` lives in the Sender (the main
+        // task's pinned future) and is not written again until the next
+        // accepted send has switched buffers, so the endpoint's later
+        // packets read stable bytes.
         let ok = unsafe { fnb58_usb_send(line.as_ptr(), len as u16) } == 0;
         if ok {
+            self.tx_sel = sel ^ 1;
             self.qhead = (self.qhead + 1) % self.queue.len();
             self.qlen -= 1;
         } else {
