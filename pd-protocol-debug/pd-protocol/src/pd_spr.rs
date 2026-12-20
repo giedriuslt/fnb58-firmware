@@ -1149,6 +1149,9 @@ pub struct Selection<L: Limits> {
     established: Cell<Option<Target>>,
     request_in_flight: Cell<bool>,
     rejected: Cell<bool>,
+    /// The last target a fresh Source_Capabilities moved (old, new), until
+    /// the caller takes it ([`Selection::take_refit`]).
+    refit: Cell<Option<(Target, Target)>>,
     wait_until_ms: Cell<Option<u64>>,
     pending: Cell<Option<Target>>,
     rx_idle: Cell<bool>,
@@ -1204,6 +1207,7 @@ impl<L: Limits> Selection<L> {
             established: Cell::new(None),
             request_in_flight: Cell::new(false),
             rejected: Cell::new(false),
+            refit: Cell::new(None),
             wait_until_ms: Cell::new(None),
             pending: Cell::new(None),
             rx_idle: Cell::new(false),
@@ -1800,6 +1804,51 @@ impl<L: Limits> Selection<L> {
             supply: Supply::Avs(object),
         };
         self.offered(target).then_some(target)
+    }
+    /// `target` fitted to the current offer. A Source may send a new
+    /// Source_Capabilities during an explicit contract (a shared-power charger
+    /// whose other port changes load), and its objects can move: the object
+    /// position of a PPS or AVS target, and its current, are only valid for
+    /// the offer they came from (section 6.4.2). An offered target stays as it
+    /// is; otherwise the same kind at the same voltage in the new offer (the
+    /// PPS range with the most current, at most the old current; the AVS
+    /// current the new APDO allows), else vSafe5V, which a Source always
+    /// offers - never a request built from a stale position.
+    pub fn refit(&self, target: Target) -> Target {
+        if self.offered(target) {
+            return target;
+        }
+        let mut best: Option<Target> = None;
+        for option in &self.options.get()[..self.count.get()] {
+            let found = match (target.supply, option.supply) {
+                (Supply::Fixed, Supply::Fixed) if option.mv == target.mv => Some(*option),
+                (Supply::Avs(_), Supply::Avs(object)) => self.avs_target(object, target.mv),
+                (Supply::Pps(_), Supply::Pps(object)) => {
+                    let i = usize::from(object) - 1;
+                    let ma = target
+                        .ma
+                        .min(self.pps_max_ma.get()[i])
+                        .min(pps_ceiling_ma::<L>(target.mv));
+                    let fitted = Target {
+                        mv: target.mv,
+                        ma: ma - ma % PPS_CURRENT_UNIT_MA as u16,
+                        supply: option.supply,
+                    };
+                    self.offered(fitted).then_some(fitted)
+                }
+                _ => None,
+            };
+            if let Some(found) = found
+                && best.is_none_or(|best| found.ma > best.ma)
+            {
+                best = Some(found);
+            }
+        }
+        best.unwrap_or(Target::fixed(VSAFE5V_MV as u16, L::REQUEST_MA as u16))
+    }
+    /// The last (old, new) target a fresh Source_Capabilities moved, once.
+    pub fn take_refit(&self) -> Option<(Target, Target)> {
+        self.refit.take()
     }
     /// `target` is an advertised fixed option, or lies within an advertised
     /// PPS or SPR AVS range on its step, within this policy's limits.
@@ -2463,6 +2512,20 @@ impl<L: Limits> DevicePolicyManager for Policy<'_, '_, L> {
                 *object = pdo.to_raw();
             }
             selection.epr_offer.set(EprOffer::Received(objects));
+        }
+        // A re-offer during a contract may move or shrink the target's
+        // object: request what the new offer holds (Selection::refit).
+        if !self.shared.borrow().epr_active
+            && let Some(selection) = selection
+        {
+            let target = selection.target.get();
+            let fitted = selection.refit(target);
+            if fitted != target {
+                selection.target.set(fitted);
+                selection.candidate.set(fitted);
+                selection.adjust_current.set(false);
+                selection.refit.set(Some((target, fitted)));
+            }
         }
         let target = selection.map_or(
             Target::fixed(L::TARGET_MV as u16, L::REQUEST_MA as u16),

@@ -1560,3 +1560,68 @@ fn spr_avs_requests_follow_tables_6_15_and_6_22() {
     assert!(selection.avs_target(2, 15_000).is_none(), "a fixed object");
     drop(future);
 }
+
+/// A shared-power charger re-offers during a contract (bench r315: 65 W to
+/// 100 W moved its SPR AVS APDO from position 5 to 6 and the session failed
+/// on the stale position). `Selection::refit` moves the target onto the new
+/// offer instead.
+#[test]
+fn a_re_offer_refits_the_target_to_the_new_objects() {
+    struct Shared;
+    impl Limits for Shared {
+        const SESSION_POLICY: pd_spr::SessionPolicy = timing::SESSION_POLICY;
+        const SINK_IDENTITY: pd_spr::SinkIdentity = pd_spr::SinkIdentity::UNASSIGNED;
+        const MAX_REQUEST_MV: u32 = 20_000;
+        const MIN_PPS_MV: u32 = 5_000;
+        const MAX_PPS_MV: u32 = 11_000;
+        const TARGET_MV: u32 = 5_000;
+        const REQUEST_MA: u32 = 500;
+        const MAX_CURRENT_MA: u32 = 5_000;
+        const USB_COMMUNICATIONS_CAPABLE: bool = false;
+        const NO_USB_SUSPEND: bool = true;
+        const HIGHER_CAPABILITY: bool = true;
+        const UNCONSTRAINED_POWER: bool = false;
+        const SINK_POWER_MODES: u8 = 0b10;
+        const FIXED_TARGETS: &'static [u16] = &[5_000, 15_000, 20_000];
+        const PPS_REFRESH_MS: u64 = 3_000;
+        const SPR_AVS: bool = true;
+    }
+    // The "100 W" offer: 5/15/20 V fixed, SPR AVS at 4 (3 A / 5 A), PPS
+    // 5-11 V 5 A at 5.
+    let avs = 0xe000_0000 | (300 << 10) | 500;
+    let pps = 0xc000_0000 | (110 << 17) | (50 << 8) | 100;
+    let fixed20 = (400 << 10) | 500;
+    let mut wire = objects(0x5181, &[fixed(5000), fixed(15000), fixed20, avs, pps]);
+    wire.truncate(wire.len() - 4);
+    let mut driver = DriverModel {
+        rx: [wire, vec![0x83, 3], vec![0x86, 5]].into(),
+        tx: vec![],
+    };
+    let selection = pd_spr::Selection::<Shared>::new();
+    let trace = RefCell::new(pd_spr::MaintainedTrace::default());
+    let mut trial = pd_spr::Trial::<Shared>::maintained();
+    let mut future = Box::pin(trial.run_selectable::<_, Never>(&mut driver, &trace, &selection));
+    if let Poll::Ready(r) = poll(future.as_mut()) { panic!("ended: {r:?}"); }
+    let avs20 = selection.avs_target(4, 20_000).expect("AVS 20 V offered");
+    assert_eq!(avs20.supply, pd_spr::Supply::Avs(4));
+    assert_eq!(avs20.ma, 5_000);
+    let t = |mv, ma, supply| Target { mv, ma, supply };
+    // An offered target stays.
+    assert!(selection.refit(avs20) == avs20);
+    let fixed15 = t(15_000, 500, pd_spr::Supply::Fixed);
+    assert!(selection.refit(fixed15) == fixed15);
+    // AVS from the old position 3 (a fixed object now) moves to 4, at the
+    // new APDO's current; the same position with a stale current too.
+    assert!(selection.refit(t(20_000, 3_000, pd_spr::Supply::Avs(3))) == avs20);
+    assert!(selection.refit(t(20_000, 3_000, pd_spr::Supply::Avs(4))) == avs20);
+    // PPS moves to the range that holds the voltage, keeping its current.
+    assert!(
+        selection.refit(t(9_000, 3_000, pd_spr::Supply::Pps(6)))
+            == t(9_000, 3_000, pd_spr::Supply::Pps(5))
+    );
+    // Nothing holds it any more: vSafe5V.
+    let safe = t(5_000, 500, pd_spr::Supply::Fixed);
+    assert!(selection.refit(t(12_000, 3_000, pd_spr::Supply::Pps(5))) == safe);
+    assert!(selection.refit(t(12_000, 500, pd_spr::Supply::Fixed)) == safe);
+    assert!(selection.take_refit().is_none(), "refit alone moves nothing");
+}

@@ -2201,6 +2201,39 @@ async fn session() {
                     },
                     Ordering::Relaxed,
                 );
+                // r316: a fresh Source_Capabilities during a contract (a
+                // shared-power charger) moved the target onto the new
+                // objects (pd_spr::Selection::refit) - bench evidence.
+                if let Some((old, new)) = selection.take_refit() {
+                    let mut d = [0u8; 96];
+                    let mut n = 0;
+                    n = push_bytes(&mut d, n, b"[pd] re-offer refit ");
+                    for (k, t) in [old, new].into_iter().enumerate() {
+                        if k == 1 {
+                            n = push_bytes(&mut d, n, b" -> ");
+                        }
+                        n = push_bytes(
+                            &mut d,
+                            n,
+                            match t.supply {
+                                Supply::Fixed => b"fix",
+                                Supply::Pps(_) => b"pps",
+                                Supply::Avs(_) => b"avs",
+                            },
+                        );
+                        if let Supply::Pps(o) | Supply::Avs(o) = t.supply {
+                            n = push_bytes(&mut d, n, b" obj=");
+                            n = crate::push_dec(&mut d, n, u32::from(o));
+                        }
+                        n = push_byte(&mut d, n, b' ');
+                        n = crate::push_dec(&mut d, n, u32::from(t.mv));
+                        n = push_bytes(&mut d, n, b"mV ");
+                        n = crate::push_dec(&mut d, n, u32::from(t.ma));
+                        n = push_bytes(&mut d, n, b"mA");
+                    }
+                    n = push_crlf(&mut d, n);
+                    crate::pd_log(&d[..n]);
+                }
                 if let Some(target) = armed.get()
                     && !selection.has_pending()
                     && !selection.request_in_flight()
