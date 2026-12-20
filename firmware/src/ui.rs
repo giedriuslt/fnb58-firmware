@@ -3780,7 +3780,8 @@ impl Ui {
             // 4 cells ("100W" at most, x 210..257): a 12-cell pad ran
             // past the panel's right edge and under the ACTIVE badge.
             let mut w = Line12::new();
-            w.num_u32(u32::from(mv) * u32::from(ma) / 1_000_000, 0);
+            // r317: rounded, not truncated (9 V 2.22 A read 19W).
+            w.num_u32((u32::from(mv) * u32::from(ma) + 500_000) / 1_000_000, 0);
             w.push(b"W");
             field(lcd, 210, y, w.bytes(), 4, false, 2, GRAY).await;
             if contracted && mv == contract_mv {
