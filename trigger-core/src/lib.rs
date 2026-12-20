@@ -11,8 +11,8 @@
 //! - [`ufcs`]: the UFCS (T/TAF 083) sink - frames, handshake, session (r314).
 //!
 //! AVS is implemented against the USB PD 3.2 tables (6.15, 6.16, 6.22)
-//! and the engine's own reviewed request path; no AVS charger has been
-//! on the bench yet, so the on-device AVS request is UNTESTED.
+//! and the engine's own reviewed request path. r315: bench-verified on
+//! an AVS charger (VBUS follows 9-20 V in 100 mV steps).
 
 #![cfg_attr(not(test), no_std)]
 

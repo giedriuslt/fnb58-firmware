@@ -298,8 +298,12 @@ and row the same way, resets, and the next boot opens that page in listen mode
 - **AVS** (SPR Adjustable Voltage Supply, PD 3.2 Tables 6.15/6.22): the AVS
   ranges with their two currents, SET VOLTAGE in 100 mV steps (500 mV held),
   the current follows the APDO. EPR is not requested (the emulated e-marker
-  reports a 20 V cable). **No AVS charger has been on the bench: the on-device
-  AVS request is untested.**
+  reports a 20 V cable). Bench-verified (r315) on a charger offering SPR AVS
+  9–15 V 3 A / 15–20 V 5 A: VBUS follows every request from 9.0 to 20.0 V in
+  100 mV steps, and AVS ↔ PPS ↔ fixed switches work in place. (An earlier
+  charger Accepts AVS but holds 15 V; the page then shows the measured VBUS.)
+  The tester keeps the charger's object order and requests by object position,
+  so AVS works whether the Source lists it before or after PPS.
 - **TRIGGER** (the picker): one row per protocol (PD PROFILES, PD PPS, PD AVS,
   QC 2.0, QC 3.0, AFC, HUAWEI FCP, HUAWEI SCP) with OFFERED / NONE for the PD
   kinds the caps carry and ACTIVE on the protocol holding the output. OK opens

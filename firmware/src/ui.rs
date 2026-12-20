@@ -78,7 +78,7 @@ pub enum Screen {
     /// the screen cycle.
     Trigger,
     /// r261: the PD AVS page (SPR AVS, 9 V to 15/20 V in 100 mV steps;
-    /// the current follows the APDO). UNTESTED on hardware.
+    /// the current follows the APDO). Bench-verified r315 (9-20 V).
     Avs,
     /// r199: the ripple scope screen (kws-x1's Ripple tab).
     Ripple,
@@ -4272,7 +4272,8 @@ impl Ui {
     /// layout): the advertised SPR AVS ranges with their two currents, the
     /// SET VOLTAGE editor with the current the request will ask for, and
     /// the OUTPUT row (ACTIVE when an AVS contract holds the set voltage).
-    /// UNTESTED on hardware - the note says so on the page.
+    /// r315: bench-verified on an AVS charger (VBUS follows 9-20 V in
+    /// 100 mV steps), so the page no longer carries the UNTESTED note.
     pub async fn draw_avs(&mut self, lcd: &mut Lcd, view: &View) {
         use core::sync::atomic::Ordering;
         let (ranges, n) = avs_ranges();
@@ -4352,7 +4353,6 @@ impl Ui {
             m = push_byte(&mut b, m, b'A');
             text(lcd, 12, top + 44, &b[..m], 1, GRAY).await;
         }
-        text(lcd, 313 - 8 * 6, top + 44, b"UNTESTED", 1, ORANGE).await;
         // The OUTPUT row: the established contract, ACTIVE when it is an
         // AVS contract at the set voltage.
         let applied = contracted && kind == 2 && sel_mv == self.avs_mv;

@@ -188,6 +188,49 @@ mod tests {
         );
     }
 
+    /// r315 bench charger (the one AVS was verified on): 5/9/12/15/20 V
+    /// fixed, SPR AVS at object 6 (9-15 V 3 A, 15-20 V 5 A), then PPS
+    /// 5-21 V 5 A at object 7 - AVS listed before PPS (section 6.4.1).
+    const BENCH_R315: [u32; 7] = [
+        0x0801_912c,
+        0x0002_d12c,
+        0x0003_c12c,
+        0x0004_b12c,
+        0x0006_41f4,
+        0xe004_b1f4,
+        0xc9a4_3264,
+    ];
+
+    #[test]
+    fn rdo_positions_follow_the_source_order_of_avs_and_pps() {
+        let caps = caps(&BENCH_R315);
+        let avs = raw(pd_spr::request_avs::<FnbLimits>(&caps, 6, 15_100)).unwrap();
+        // Position 6, 15.1 V, the 15-20 V current (5 A, 100 W PDP).
+        assert_eq!(avs, 6 << 28 | 1 << 24 | (15_100 / 25) << 9 | 100);
+        let pps = raw(pd_spr::request_pps::<FnbLimits>(&caps, 7, 9_020, 5_000)).unwrap();
+        assert_eq!(pps >> 28, 7);
+        // The objects are not interchangeable.
+        assert!(pd_spr::request_avs::<FnbLimits>(&caps, 7, 15_100).is_err());
+        assert!(pd_spr::request_pps::<FnbLimits>(&caps, 6, 9_020, 5_000).is_err());
+        // The same offer with PPS listed first: positions swap, nothing
+        // assumes an order.
+        let mut swapped = BENCH_R315;
+        swapped.swap(5, 6);
+        let caps = caps_of(&swapped);
+        assert_eq!(raw(pd_spr::request_avs::<FnbLimits>(&caps, 7, 15_100)).unwrap() >> 28, 7);
+        assert_eq!(raw(pd_spr::request_pps::<FnbLimits>(&caps, 6, 9_020, 5_000)).unwrap() >> 28, 6);
+        // The AVS page's ranges carry the position too.
+        let mut out = [crate::avs::AvsRange::default(); crate::avs::MAX_RANGES];
+        assert_eq!(crate::avs::collect(&BENCH_R315, &mut out), 1);
+        assert_eq!((out[0].object, out[0].ma_15v, out[0].ma_20v), (6, 3_000, 5_000));
+        assert_eq!(crate::avs::collect(&swapped, &mut out), 1);
+        assert_eq!(out[0].object, 7);
+    }
+
+    fn caps_of(raws: &[u32]) -> source_capabilities::SourceCapabilities {
+        caps(raws)
+    }
+
     #[test]
     fn pps_and_fixed_requests_are_unchanged() {
         assert_eq!(pd_spr::spr_pdps::<FnbLimits>(), pd_spr::spr_pdps::<NoAvs>());

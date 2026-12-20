@@ -29,7 +29,7 @@ scriptable USB console.
 **Fast-charge triggers**
 
 - **USB PD 3.0**: fixed profiles, **PPS** (20 mV / 50 mA steps) and SPR
-  **AVS** (untested on a real AVS charger). At boot the tester only *listens*
+  **AVS** (9–20 V in 100 mV steps, bench-verified). At boot the tester only *listens*
   to the charger's offer, so the legacy protocols stay available on the same
   cable.
 - **Qualcomm QC 2.0 / QC 3.0** (3.6–20 V in 200 mV steps, VBUS-verified so a

@@ -152,7 +152,9 @@ pub fn commit_pps(mv: u16, ma: u16) {
 /// r313 bench: the wire exchange works (spec RDO, Accept/PS_RDY, Reject),
 /// but the only AVS charger so far (object 5 = 0xE004B12C, a copy of its
 /// fixed 15 V PDO) Accepts 9-15 V and stays at 15 V, and Rejects above
-/// 15 V: a real AVS voltage change is still unverified.
+/// 15 V. r315 bench: a second AVS charger (object 6 = 0xE004B1F4, 9-15 V
+/// 3 A / 15-20 V 5 A, listed before its PPS object 7) follows every
+/// request, 9.0-20.0 V in 100 mV steps, measured VBUS within 0.7 %.
 pub fn commit_avs(mv: u16) {
     DESIRED_MV.store(mv, Ordering::Relaxed);
     DESIRED_PPS.store(false, Ordering::Relaxed);

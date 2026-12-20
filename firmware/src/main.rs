@@ -89,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r314",
+    None => b"r315",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -1497,7 +1497,7 @@ async fn main(spawner: Spawner) {
                     } else if ui.screen == Screen::Avs {
                         // r261: the AVS request (the voltage editor's OK).
                         // Like PPS it needs the live session's Selection.
-                        // UNTESTED on hardware (no AVS charger yet).
+                        // Bench-verified r315 (VBUS follows 9-20 V).
                         if pd_task::SESSION_ACTIVE.load(Ordering::Relaxed) {
                             pd_task::commit_avs(ui.avs_mv);
                             let mut d = [0u8; 32];
