@@ -281,6 +281,12 @@ pub struct Trigger {
     /// r270: the SCP adapter reported no voltage or current step and the
     /// fallback steps are in use.
     scp_steps_defaulted: bool,
+    /// r318: a retarget that arrived while the session's queue was busy
+    /// (a keepalive or the previous setpoint's writes); applied as soon as
+    /// the queue drains, so no press is lost. Only the latest is kept.
+    pending: Option<u16>,
+    /// r318: the SCP readback that failed: (register, written, read).
+    readback: Option<(u8, u8, u8)>,
 }
 
 impl Trigger {
@@ -304,7 +310,20 @@ impl Trigger {
             transactions: 0,
             fcp_status: 0,
             scp_steps_defaulted: false,
+            pending: None,
+            readback: None,
         }
+    }
+
+    /// r318: a retarget is waiting for the session's queue to drain.
+    pub fn retarget_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// r318: the SCP readback that ended the session, if one did:
+    /// (register, written byte, read byte).
+    pub fn readback(&self) -> Option<(u8, u8, u8)> {
+        self.readback
     }
 
     pub fn requested(&self) -> Kind {
@@ -357,7 +376,10 @@ impl Trigger {
     pub fn phase(&self) -> Phase {
         match &self.state {
             State::DetectScp(_) | State::DetectFcp(_) => Phase::Detecting,
-            State::Scp(_) | State::Fcp(_) if !self.written => Phase::Setting,
+            // r318: a queued retarget counts as a setpoint still being set.
+            State::Scp(_) | State::Fcp(_) if !self.written || self.pending.is_some() => {
+                Phase::Setting
+            }
             State::Scp(_) | State::Fcp(_) => Phase::Holding,
             State::ClosingScp(_) | State::ClosingFcp(_) => Phase::Stopping,
             State::Stopped => Phase::Stopped,
@@ -369,7 +391,11 @@ impl Trigger {
     /// once a session runs (written or still being written).
     pub fn setpoint(&self) -> Option<(u16, Option<u16>)> {
         match &self.state {
-            State::Scp(s) => Some((s.output().millivolts(), Some(s.output().milliamps()))),
+            // r318: no current claimed for a voltage-only adapter.
+            State::Scp(s) => Some((
+                s.output().millivolts(),
+                s.current_control().then(|| s.output().milliamps()),
+            )),
             State::Fcp(s) => Some((s.output().millivolts(), None)),
             _ => None,
         }
@@ -454,6 +480,16 @@ impl Trigger {
                 }
             }
             State::Scp(mut session) => {
+                // r318: a retarget that met a busy queue goes first.
+                if !session.busy()
+                    && let Some(target) = self.pending.take()
+                    && let Some(adapter) = self.scp
+                    && let Some(output) = scp_output(adapter, target, self.preferred_ma)
+                    && session.set(output).is_ok()
+                {
+                    self.target_mv = target;
+                    self.written = false;
+                }
                 if !session.busy() && now_ms.saturating_sub(self.last_ms) >= REFRESH_MS {
                     session.refresh();
                 }
@@ -471,11 +507,26 @@ impl Trigger {
                         if let ControlError::Wire(e) = &error {
                             self.last_error = Some(error_name(e));
                         }
+                        self.readback = session.mismatch();
                         State::Failed(control(error))
                     }
                 }
             }
             State::Fcp(mut session) => {
+                if !session.busy()
+                    && let Some(target) = self.pending.take()
+                    && let Some(adapter) = self.fcp
+                    && let Some(level) = if self.fell_back {
+                        fcp_fallback_level(adapter.levels(), target)
+                    } else {
+                        fcp_level(adapter.levels(), target)
+                    }
+                    && let Ok(output) = session.request(level)
+                    && session.set(output).is_ok()
+                {
+                    self.target_mv = target;
+                    self.written = false;
+                }
                 if !session.busy() && now_ms.saturating_sub(self.last_ms) >= REFRESH_MS {
                     session.refresh();
                 }
@@ -527,14 +578,22 @@ impl Trigger {
 
     /// Request a new voltage for the running session. FCP takes a listed
     /// level ([`fcp_level`], or the fallback rule after an SCP fallback);
-    /// SCP the nearest valid setpoint ([`scp_output`]). Refused while the
-    /// previous procedure still runs (`Busy`) or with no session.
+    /// SCP the nearest valid setpoint ([`scp_output`]). r318: while the
+    /// previous procedure or a keepalive still runs the target is queued
+    /// ([`Trigger::retarget_pending`]) and applied once the queue drains -
+    /// it used to be refused (`Busy`), dropping the press. Refused with no
+    /// session.
     pub fn retarget(&mut self, target_mv: u16) -> Result<u16, RequestError> {
         match &mut self.state {
             State::Scp(session) => {
                 let adapter = self.scp.ok_or(RequestError::MissingRatings)?;
                 let output = scp_output(adapter, target_mv, self.preferred_ma)
                     .ok_or(RequestError::Range)?;
+                if session.busy() {
+                    self.pending = Some(target_mv);
+                    return Ok(output.millivolts());
+                }
+                self.pending = None;
                 session.set(output)?;
                 self.target_mv = target_mv;
                 self.written = false;
@@ -548,10 +607,22 @@ impl Trigger {
                     fcp_level(adapter.levels(), target_mv)
                 }
                 .ok_or(RequestError::Range)?;
-                session.set(session.request(level)?)?;
+                let output = session.request(level)?;
+                if session.busy() {
+                    self.pending = Some(target_mv);
+                    return Ok(level);
+                }
+                self.pending = None;
+                session.set(output)?;
                 self.target_mv = target_mv;
                 self.written = false;
                 Ok(level)
+            }
+            // r318: during detection the new target is the one the session
+            // will start at (it was refused, dropping the press).
+            State::DetectScp(_) | State::DetectFcp(_) => {
+                self.target_mv = target_mv;
+                Ok(target_mv)
             }
             _ => Err(RequestError::Busy),
         }
@@ -560,6 +631,7 @@ impl Trigger {
     /// Stop: a running session queues its protocol's stop (replacing any
     /// queued work); detection just ends. Poll until [`Trigger::done`].
     pub fn stop(&mut self) {
+        self.pending = None;
         self.state = match core::mem::replace(&mut self.state, State::Stopped) {
             State::Scp(mut session) => {
                 session.stop();

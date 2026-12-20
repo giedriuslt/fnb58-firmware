@@ -1446,6 +1446,11 @@ fn update(
                         trigger.stop();
                     }
                     Some(t) => match trigger.retarget(t) {
+                        Ok(mv) if trigger.retarget_pending() => {
+                            // r318: the queue is busy (keepalive / last
+                            // setpoint): applied as soon as it drains.
+                            log_tagged_mv(tag, b" retarget queued ", u32::from(mv));
+                        }
                         Ok(mv) => {
                             log_tagged_mv(tag, b" retarget ", u32::from(mv));
                         }
@@ -1486,9 +1491,9 @@ fn update(
                     // r270: one line - the failure, the wire error behind it,
                     // the transactions that had completed and the last
                     // exchange's D- envelope (raw counts).
-                    let mut d = [0u8; 128];
+                    let mut d = [0u8; 160];
                     let mut n = 0;
-                    let put = |d: &mut [u8; 128], n: &mut usize, b: &[u8]| {
+                    let put = |d: &mut [u8; 160], n: &mut usize, b: &[u8]| {
                         *n = push_bytes(d, *n, b);
                     };
                     put(&mut d, &mut n, tag);
@@ -1510,6 +1515,15 @@ fn update(
                     n = crate::push_dec(&mut d, n, u32::from(max));
                     put(&mut d, &mut n, b" n=");
                     n = crate::push_dec(&mut d, n, samples);
+                    // r318: which readback failed (register, written, read).
+                    if let Some((reg, want, got)) = trigger.readback() {
+                        put(&mut d, &mut n, b" rb=");
+                        n = crate::console::push_hex8(&mut d, n, u32::from(reg));
+                        put(&mut d, &mut n, b"/");
+                        n = crate::console::push_hex8(&mut d, n, u32::from(want));
+                        put(&mut d, &mut n, b"/");
+                        n = crate::console::push_hex8(&mut d, n, u32::from(got));
+                    }
                     put(&mut d, &mut n, b"\r\n");
                     log(&d[..n]);
                     FAILURE.store(code, Ordering::Relaxed);
@@ -1687,11 +1701,15 @@ fn sw_publish(trigger: &sw::Trigger) {
                 u32::from(adapter.type1.unwrap_or(0)),
                 u32::from(c.map_or(0, |c| c.min_mv)),
                 u32::from(c.map_or(0, |c| c.max_mv)),
+                u32::from(c.map_or(0, |c| c.min_ma)),
                 u32::from(c.map_or(0, |c| c.max_ma)),
                 u32::from(c.and_then(|c| c.vstep_mv).unwrap_or(0)),
+                u32::from(c.and_then(|c| c.istep_ma).unwrap_or(0)),
                 u32::from(c.and_then(|c| c.max_power_dw).unwrap_or(0)),
             ],
-            &[b" type1=", b" mV=", b"-", b" mA=", if trigger.scp_steps_defaulted() { b" step(default)=" } else { b" step=" }, b" dW=", b"\r\n"],
+            // r318: the current range and step too (the minimum current
+            // is the start's first current write).
+            &[b" type1=", b" mV=", b"-", b" mA=", b"-", if trigger.scp_steps_defaulted() { b" step(default)=" } else { b" step=" }, b"/", b" dW=", b"\r\n"],
         );
     }
     if let Some(adapter) = trigger.fcp_adapter() {

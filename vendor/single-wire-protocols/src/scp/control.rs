@@ -67,7 +67,7 @@ impl Output {
         }
         if !(mv - cap.min_mv).is_multiple_of(vstep)
             || !(ma - cap.min_ma).is_multiple_of(istep)
-            || (mv <= SHORT_MAX_MV
+            || (uses_short_voltage(adapter, mv)
                 && (mv < SHORT_OFFSET_MV || !(mv - SHORT_OFFSET_MV).is_multiple_of(SHORT_STEP_MV)))
             || (adapter.modes == Modes::LowVoltage
                 && (!ma.is_multiple_of(SHORT_STEP_MA) || ma / SHORT_STEP_MA > u16::from(u8::MAX)))
@@ -132,6 +132,14 @@ pub struct Session {
     queue: [Step; QUEUE_LEN],
     head: usize,
     len: usize,
+    /// fnb58 r318: the failed readback (register, expected, read).
+    mismatch: Option<(u8, u8, u8)>,
+    /// fnb58 r318: the adapter implements the current setpoint and the
+    /// boundary registers. Bench, 2026-12-20: a high-voltage-only adapter
+    /// (Type0 0xbd, 5.5-10 V, 0.3-2.2 A) reads ISET back as 0 after the
+    /// start's minimum current is written and NACKs both boundary writes,
+    /// yet follows VSET. Such an adapter runs voltage-only.
+    limits: bool,
 }
 
 impl Session {
@@ -148,6 +156,8 @@ impl Session {
             queue: [Step::CheckControl; QUEUE_LEN],
             head: 0,
             len: 0,
+            mismatch: None,
+            limits: true,
         };
         session.push(Step::CaptureControl);
         session.push(Step::CaptureTimer);
@@ -157,6 +167,46 @@ impl Session {
     /// The requested setpoint, written once the queue is empty.
     pub fn output(&self) -> Output {
         self.output
+    }
+
+    /// fnb58 r318: the readback that ended the session: (register,
+    /// written byte, read byte).
+    pub fn mismatch(&self) -> Option<(u8, u8, u8)> {
+        self.mismatch
+    }
+
+    /// fnb58 r318: the adapter takes a current setpoint (false: it runs
+    /// voltage-only, see `limits`).
+    pub fn current_control(&self) -> bool {
+        self.limits
+    }
+
+    /// fnb58 r318: remove the queued current and boundary writes (and
+    /// their readbacks), keeping the order of everything else.
+    fn drop_limit_steps(&mut self) {
+        let limit = |register: u8| {
+            matches!(register, CURRENT | SHORT_CURRENT)
+                || register == CURRENT + 1
+                || register == CURRENT_BOUND
+                || register == CURRENT_BOUND + 1
+                || register == VOLTAGE_BOUND
+                || register == VOLTAGE_BOUND + 1
+        };
+        let mut kept = [Step::CheckControl; QUEUE_LEN];
+        let mut n = 0;
+        while let Some(step) = self.pop() {
+            let drop = match step {
+                Step::Write { register, .. } | Step::Verify { register, .. } => limit(register),
+                _ => false,
+            };
+            if !drop {
+                kept[n] = step;
+                n += 1;
+            }
+        }
+        for step in &kept[..n] {
+            self.push(*step);
+        }
     }
 
     /// Transactions are still queued.
@@ -182,16 +232,20 @@ impl Session {
         // Reduce current before changing voltage; increase it only afterward.
         // This prevents an old high voltage / new high current combination
         // from exceeding the power of either validated endpoint.
-        self.current(self.output.ma.min(output.ma));
-        self.write(CURRENT_BOUND, &output.ma.to_be_bytes());
-        self.write(VOLTAGE_BOUND, &output.mv.to_be_bytes());
-        if output.mv <= SHORT_MAX_MV {
+        if self.limits {
+            self.current(self.output.ma.min(output.ma));
+            self.write(CURRENT_BOUND, &output.ma.to_be_bytes());
+            self.write(VOLTAGE_BOUND, &output.mv.to_be_bytes());
+        }
+        if uses_short_voltage(self.adapter, output.mv) {
             let value = ((output.mv - SHORT_OFFSET_MV) / SHORT_STEP_MV) as u8;
             self.write(SHORT_VOLTAGE, &[value]);
         } else {
             self.write(VOLTAGE, &output.mv.to_be_bytes());
         }
-        self.current(output.ma);
+        if self.limits {
+            self.current(output.ma);
+        }
         self.output = output;
         Ok(())
     }
@@ -275,7 +329,18 @@ impl Session {
                     // communication watchdog still ends the mode if the
                     // refreshes stop). Any other difference still fails.
                     self.control = got;
+                } else if self.limits
+                    && (register == CURRENT || register == CURRENT + 1)
+                    && got == 0
+                    && expected != 0
+                {
+                    // fnb58 r318: no current register (it reads 0 whatever
+                    // is written): drop the current and boundary writes,
+                    // keep every other readback strict.
+                    self.limits = false;
+                    self.drop_limit_steps();
                 } else if got != expected {
+                    self.mismatch = Some((register, expected, got));
                     return Err(ControlError::Readback);
                 }
             }
@@ -349,6 +414,15 @@ impl Session {
         self.len -= 1;
         Some(step)
     }
+}
+
+/// fnb58 r318: the one-byte low-voltage setpoint (VSSET, 0xca) belongs to
+/// adapters with a low-voltage (LVC) mode. A high-voltage-only adapter
+/// (Type0 bit 2 "no low voltage": the bench charger's 0xbc / 0xbd, 5.5-10 V)
+/// takes every voltage in the two-byte VSET (0xb8); written to 0xca, 5.5 V
+/// failed its readback and ended the session.
+fn uses_short_voltage(adapter: Adapter, mv: u16) -> bool {
+    mv <= SHORT_MAX_MV && adapter.modes != Modes::HighVoltage
 }
 
 fn minimum_current(adapter: Adapter, cap: Capabilities) -> Option<u16> {

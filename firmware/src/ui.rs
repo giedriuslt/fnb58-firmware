@@ -2450,6 +2450,9 @@ impl Ui {
                 let mut l = Line12::new();
                 if fell {
                     l.push(b"VIA FCP");
+                } else if ma == 0 {
+                    // r318: an adapter without a current setpoint.
+                    l.push(b"NO I LIMIT");
                 } else {
                     l.push(b"LIMIT ");
                     l.num_u32(u32::from(ma), 3);

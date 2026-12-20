@@ -48,6 +48,11 @@ struct Source {
     /// r269: registers this adapter NACKs (an FCP-only adapter's SCP
     /// identification registers).
     nack: Vec<u8>,
+    /// r318: registers whose writes are ACKed but not stored (an adapter
+    /// without a current setpoint: ISET reads 0) ...
+    ignore_write: Vec<u8>,
+    /// ... and registers whose writes are NACKed (its boundaries).
+    nack_write: Vec<u8>,
     /// r270: damage the CRC of this many next replies (after decoding
     /// and applying the command, as a real adapter would).
     bad_crc_next: u32,
@@ -73,6 +78,8 @@ impl Source {
             reject_write: false,
             corrupt_readback: false,
             nack: vec![],
+            ignore_write: vec![],
+            nack_write: vec![],
             bad_crc_next: 0,
         }
     }
@@ -114,6 +121,10 @@ impl Source {
             match command {
                 [0x0c, address] if self.nack.contains(address) => Reply::Nack,
                 [0x0c, address] => Reply::Ack(registers[usize::from(*address)]),
+                [0x0b | 0x1b, address, ..] if self.nack_write.contains(address) => Reply::Nack,
+                [0x0b | 0x1b, address, ..] if self.ignore_write.contains(address) => {
+                    Reply::WriteAck
+                }
                 [0x0b, address, value] if !self.reject_write => {
                     registers[usize::from(*address)] = value ^ u8::from(self.corrupt_readback);
                     Reply::WriteAck
@@ -495,7 +506,11 @@ fn scp_trigger_programs_the_watchdog_and_keeps_it_fed() {
     assert_eq!(drive(&mut t, &mut s, &mut now, 80, holding), Phase::Holding);
     let w = writes(&s, start);
     assert_eq!(w.last().unwrap(), &vec![0x1b, 0xba, 2, 0x07, 0xd0]);
-    assert_eq!(regs(&s)[0xca], ((5_000 - 3_000) / 10) as u8);
+    // r318: a high-voltage-only adapter (Type0 0x1c: no low-voltage mode)
+    // takes 5 V in the two-byte VSET; the one-byte LVC register stays
+    // untouched (the bench type 0xbc adapter failed its readback there).
+    assert_eq!(&regs(&s)[0xb8..=0xb9], &5_000u16.to_be_bytes());
+    assert_eq!(regs(&s)[0xca], 0, "no LVC write");
     // The stop leaves protocol mode; the adapter's watchdog is moot then.
     t.stop();
     assert_eq!(drive(&mut t, &mut s, &mut now, 20, |p| p == Phase::Stopped), Phase::Stopped);
@@ -644,8 +659,8 @@ fn neither_protocol_and_silence_are_reported() {
 fn a_busy_session_refuses_a_retarget_and_detection_stops_cleanly() {
     let mut s = source(scp_registers());
     let mut t = Trigger::new(Kind::Scp, 9_000, SCP_DEFAULT_MA, 0);
-    // No session during detection.
-    assert!(t.retarget(5_000).is_err());
+    // r318: during detection a retarget replaces the start target.
+    assert_eq!(t.retarget(5_000), Ok(5_000));
     t.poll(&mut s, 0);
     t.stop();
     assert_eq!(t.phase(), Phase::Stopped);
@@ -654,9 +669,76 @@ fn a_busy_session_refuses_a_retarget_and_detection_stops_cleanly() {
     let mut s = source(scp_registers());
     let mut now = 0;
     let mut t = Trigger::new(Kind::Scp, 9_000, SCP_DEFAULT_MA, now);
+    t.poll(&mut s, now);
+    assert_eq!(t.phase(), Phase::Detecting);
+    assert_eq!(t.retarget(9_600), Ok(9_600));
     drive(&mut t, &mut s, &mut now, 80, |p| p == Phase::Setting);
     assert_eq!(t.phase(), Phase::Setting);
-    assert!(t.retarget(5_000).is_err(), "busy");
+    assert_eq!(t.setpoint().map(|s| s.0), Some(9_600), "started at the retarget");
+    // r318: a retarget while the queue is busy is kept, not dropped, and
+    // applied once the queue drains (bench: OK presses landing on a
+    // keepalive were lost - the page showed 10 V, the output held 9.8 V).
+    assert_eq!(t.retarget(6_000), Ok(6_000));
+    assert!(t.retarget_pending());
+    // Only the latest counts.
+    assert_eq!(t.retarget(5_000), Ok(5_000));
+    assert_eq!(drive(&mut t, &mut s, &mut now, 200, |p| p == Phase::Holding), Phase::Holding);
+    assert!(!t.retarget_pending());
+    assert_eq!(t.setpoint().map(|s| s.0), Some(5_000));
+    assert_eq!(&regs(&s)[0xb8..=0xb9], &5_000u16.to_be_bytes());
+}
+
+/// r318: bench type 0xbd adapter (5.5-10 V): ISET reads back 0 and the
+/// boundary writes are NACKed, but VSET works. The session drops current
+/// control at the start's ISET readback and runs voltage-only, with every
+/// other readback still strict.
+#[test]
+fn an_adapter_without_current_registers_runs_voltage_only() {
+    let mut s = source(scp_registers());
+    s.ignore_write = vec![0xba, 0xbb];
+    s.nack_write = vec![0xb0, 0xb2];
+    let mut now = 0;
+    let mut t = Trigger::new(Kind::Scp, 9_000, SCP_DEFAULT_MA, now);
+    assert_eq!(drive(&mut t, &mut s, &mut now, 120, holding), Phase::Holding);
+    assert_eq!(t.setpoint(), Some((9_000, None)), "no current limit claimed");
+    assert_eq!(&regs(&s)[0xb8..=0xb9], &9_000u16.to_be_bytes());
+    let start = s.commands.len();
+    assert_eq!(t.retarget(5_600), Ok(5_600));
+    assert_eq!(drive(&mut t, &mut s, &mut now, 120, holding), Phase::Holding);
+    assert_eq!(&regs(&s)[0xb8..=0xb9], &5_600u16.to_be_bytes());
+    assert!(
+        writes(&s, start).iter().all(|w| w[1] == 0xb8),
+        "only VSET written: {:?}",
+        writes(&s, start)
+    );
+    // A real readback failure on VSET still ends the session.
+    s.corrupt_readback = true;
+    assert!(t.retarget(6_000).is_ok());
+    let phase = drive(&mut t, &mut s, &mut now, 120, |p| matches!(p, Phase::Failed(_)));
+    assert_eq!(phase, Phase::Failed(Failure::Readback));
+    assert_eq!(t.readback(), Some((0xb9, (6_000u16 & 0xff) as u8, (6_000u16 & 0xff) as u8 ^ 1)));
+}
+
+/// r318: a retarget that lands on a keepalive refresh (busy for three
+/// reads every REFRESH_MS) is applied right after it, every time.
+#[test]
+fn retargets_during_keepalives_are_never_lost() {
+    let mut s = source(scp_registers());
+    let mut now = 0;
+    let mut t = Trigger::new(Kind::Scp, 9_000, SCP_DEFAULT_MA, now);
+    assert_eq!(drive(&mut t, &mut s, &mut now, 80, holding), Phase::Holding);
+    for k in 0..20u16 {
+        let target = 9_000 + (k % 6) * 200;
+        // Let a keepalive start, then retarget in the middle of it.
+        while !(t.phase() == Phase::Holding && s.commands.last() == Some(&vec![0x0c, 0xa0])) {
+            t.poll(&mut s, now);
+            now += 50;
+        }
+        assert!(t.retarget(target).is_ok(), "{target}");
+        assert_eq!(drive(&mut t, &mut s, &mut now, 200, holding), Phase::Holding);
+        assert_eq!(t.setpoint().map(|s| s.0), Some(target));
+        assert_eq!(&regs(&s)[0xb8..=0xb9], &target.to_be_bytes());
+    }
 }
 
 /// The simulator's CRC is an independent bit-by-bit implementation:
