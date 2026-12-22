@@ -78,6 +78,13 @@ pub fn one_rd(alone: Option<u8>, before: u8, after: u8) -> bool {
     alone == Some(after) || after >= 2 && after > before
 }
 
+/// fnb58 r324: an Rp on both CCs at once (STATUS0 of each, Rd on). A charger's
+/// plug carries one; the other is then a device feeding VBUS itself, e.g. a
+/// phone, whose plug is the other way round.
+pub fn two_sources(status0: [u8; 2]) -> bool {
+    status0.iter().all(|cc| load(*cc) == Some(Load::Rd))
+}
+
 /// VBUS above this carries somebody's raised contract.
 pub const VBUS_DEFAULT_MAX_MV: u32 = 5_500;
 
@@ -384,6 +391,26 @@ mod tests {
         assert!(one_rd(Some(1), 0, 1));
         assert!(!one_rd(None, 0, 1));
         assert!(!one_rd(None, 1, 1));
+    }
+
+    #[test]
+    fn an_rp_on_both_ccs_is_a_flipped_device() {
+        // The start with a flipped plug and no PC, bench log r323.
+        assert!(two_sources([0x01, 0x01]));
+        // No source and a source just coming (bench logs), a charger alone, a
+        // charger with a device on the same CC, open lines.
+        for cc in [
+            [0x10, 0x10],
+            [0x41, 0x10],
+            [0x00, 0x00],
+            [0x13, 0x00],
+            [0x00, 0x13],
+            [0x12, 0x00],
+            [0x11, 0x00],
+            [0x23, 0x23],
+        ] {
+            assert!(!two_sources(cc), "{cc:02x?}");
+        }
     }
 
     #[test]
