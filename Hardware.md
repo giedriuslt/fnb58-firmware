@@ -325,7 +325,7 @@ A read of a real e-marker is not bench-verified yet.
 
 ### PD passthrough sniffer
 
-**Automatic (r319-r324; r324 is not bench-verified yet).** The normal
+**Automatic (r319-r325; r325 is not bench-verified yet).** The normal
 boot listens with Rd on and never transmits. Three things make the meter take
 its Rd off and look for a device's Rd on the CC:
 
@@ -356,9 +356,13 @@ charger leaves, even if the device never talks PD:
 - **Started with a flipped plug, no PC** (r324): the charger is off, so only a
   device that feeds VBUS itself keeps the meter on (one bench start: 5.28 V and
   D+/D- at 0 V, the charger gives 5.1 V and 2.7 V; most likely a phone). Both
-  CCs then carry an Rp (level 1 and 1), and the listener waits: three such
-  samples in a row show **FLIP PLUG**. On PC power a low load at the attach
+  CCs then carry an Rp (level 1 and 1), and the listener waits: 250 ms of that
+  show **FLIP PLUG** (bench-verified with a phone; an iron cannot feed VBUS, the
+  meter just goes dark). On PC power a low load at the attach
   shows it once VBUS has been missing for 1 s.
+- **FLIP PLUG** (r325) is in the title bar of every screen (not in PC-link mode)
+  and stays until the CC has read otherwise for 250 ms or the meter lets a
+  device's PD through. The phone's own messages on the other CC do not end it.
 - After a probe the load must look like one Rd: the level the meter's Rd alone
   gave, or level 2/3 and higher than before. Otherwise Rd goes back on
   (`cc=low`). A device's message still releases Rd. A device under a

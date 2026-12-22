@@ -80,9 +80,51 @@ pub fn one_rd(alone: Option<u8>, before: u8, after: u8) -> bool {
 
 /// fnb58 r324: an Rp on both CCs at once (STATUS0 of each, Rd on). A charger's
 /// plug carries one; the other is then a device feeding VBUS itself, e.g. a
-/// phone, whose plug is the other way round.
-pub fn two_sources(status0: [u8; 2]) -> bool {
-    status0.iter().all(|cc| load(*cc) == Some(Load::Rd))
+/// phone, whose plug is the other way round. `None` while BMC activity hides a
+/// line: that device's own PD messages, which no charger answers.
+pub fn two_sources(status0: [u8; 2]) -> Option<bool> {
+    let [a, b] = status0.map(load);
+    Some(a? == Load::Rd && b? == Load::Rd)
+}
+
+/// The flipped-plug hint changes only after this long of one reading.
+pub const FLIP_HOLD_MS: u64 = 250;
+
+/// fnb58 r325: the flipped-plug hint, held until the plug is really gone.
+#[derive(Debug, Default)]
+pub struct FlipHint {
+    shown: bool,
+    since: Option<u64>,
+}
+
+impl FlipHint {
+    pub const fn new() -> Self {
+        Self { shown: false, since: None }
+    }
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+    /// Certain already: the level drop, or PD heard between both ends.
+    pub fn set(&mut self, flipped: bool) {
+        self.shown = flipped;
+        self.since = None;
+    }
+    /// One reading; `None` (undecided) changes nothing. `true`: the hint just
+    /// changed.
+    pub fn sample(&mut self, flipped: Option<bool>, now_ms: u64) -> bool {
+        let Some(flipped) = flipped else {
+            return false;
+        };
+        if flipped == self.shown {
+            self.since = None;
+            return false;
+        }
+        if now_ms.saturating_sub(*self.since.get_or_insert(now_ms)) < FLIP_HOLD_MS {
+            return false;
+        }
+        self.set(flipped);
+        true
+    }
 }
 
 /// VBUS above this carries somebody's raised contract.
@@ -396,12 +438,15 @@ mod tests {
     #[test]
     fn an_rp_on_both_ccs_is_a_flipped_device() {
         // The start with a flipped plug and no PC, bench log r323.
-        assert!(two_sources([0x01, 0x01]));
+        assert_eq!(two_sources([0x01, 0x01]), Some(true));
+        assert_eq!(two_sources([0x01, 0x11]), Some(true)); // r324
+        // One line hidden by a message.
+        assert_eq!(two_sources([0x01, 0x41]), None);
+        assert_eq!(two_sources([0x41, 0x10]), None);
         // No source and a source just coming (bench logs), a charger alone, a
         // charger with a device on the same CC, open lines.
         for cc in [
             [0x10, 0x10],
-            [0x41, 0x10],
             [0x00, 0x00],
             [0x13, 0x00],
             [0x00, 0x13],
@@ -409,8 +454,38 @@ mod tests {
             [0x11, 0x00],
             [0x23, 0x23],
         ] {
-            assert!(!two_sources(cc), "{cc:02x?}");
+            assert_eq!(two_sources(cc), Some(false), "{cc:02x?}");
         }
+    }
+
+    #[test]
+    fn the_flip_hint_holds_through_messages_and_short_changes() {
+        let mut hint = FlipHint::new();
+        let mut now = 0;
+        let mut feed = |hint: &mut FlipHint, cc: [u8; 2], times: usize| {
+            for _ in 0..times {
+                now += 100;
+                hint.sample(two_sources(cc), now);
+            }
+            hint.shown()
+        };
+        // A plug just going in is not enough.
+        assert!(!feed(&mut hint, [0x01, 0x01], 2));
+        assert!(!feed(&mut hint, [0x10, 0x10], 1));
+        assert!(feed(&mut hint, [0x01, 0x01], 4));
+        // The phone's own messages, however long, and a short dropout.
+        assert!(feed(&mut hint, [0x01, 0x41], 50));
+        assert!(feed(&mut hint, [0x01, 0x00], 2));
+        assert!(feed(&mut hint, [0x01, 0x11], 1));
+        assert!(feed(&mut hint, [0x01, 0x00], 2));
+        // Unplugged.
+        assert!(!feed(&mut hint, [0x00, 0x00], 4));
+        // The level drop shows it at once, PD from both ends ends it at once.
+        hint.set(true);
+        assert!(hint.shown());
+        assert!(feed(&mut hint, [0x10, 0x10], 2));
+        hint.set(false);
+        assert!(!hint.shown());
     }
 
     #[test]

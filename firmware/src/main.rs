@@ -89,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r324",
+    None => b"r325",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -1013,6 +1013,12 @@ async fn main(spawner: Spawner) {
         // pd_task's sniffer log; the identity gates the redraw).
         if ui.screen == Screen::Sniff && !pd_task::BUSY.load(Ordering::Relaxed) {
             ui.draw_sniff(&mut lcd).await;
+        }
+
+        // r325: the flipped-plug tag in the title bar of every screen. One
+        // small draw when it changes.
+        if !pc_link && !pd_task::BUSY.load(Ordering::Relaxed) {
+            ui.draw_flip(&mut lcd, pd_task::FLIP_PLUG.load(Ordering::Relaxed)).await;
         }
 
         // r238: the CABLE screen — same gate, and it MATTERS here: the

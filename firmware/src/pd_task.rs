@@ -1426,6 +1426,22 @@ pub static SKIP_PROBE: AtomicBool = AtomicBool::new(false);
 /// r323: the charger's CC carries a load too low for a device's Rd: most likely
 /// a cable's Ra, the plug being the other way round. PD SNIFF says so.
 pub static FLIP_PLUG: AtomicBool = AtomicBool::new(false);
+
+/// r325: the hint's one owner (the listener); every change goes to the UI.
+struct Flip(fusb302_pd::pd_sniff::FlipHint);
+impl Flip {
+    fn set(&mut self, flipped: bool) {
+        self.0.set(flipped);
+        FLIP_PLUG.store(flipped, Ordering::Relaxed);
+    }
+    fn sample(&mut self, flipped: Option<bool>) -> bool {
+        let changed = self.0.sample(flipped, embassy_time::Instant::now().as_millis());
+        if changed {
+            FLIP_PLUG.store(self.0.shown(), Ordering::Relaxed);
+        }
+        changed && self.0.shown()
+    }
+}
 /// r320: a D+/D- trigger runs (qc_task sets it): no Rd probe meanwhile.
 pub static LEGACY_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Sniffer errors in a row (each within [`AUTO_ERROR_WINDOW_MS`] of the one
@@ -1870,8 +1886,8 @@ async fn listen() {
     // when listening began: never after a wait for a source.
     let mut wake_candidate = true;
     let mut last_wait: Option<[u8; 2]> = None;
-    // r324: waits in a row that saw an Rp on both CCs.
-    let mut two_sources = 0u8;
+    // r325: held over receiver restarts and the wait for a source.
+    let mut flip = Flip(fusb302_pd::pd_sniff::FlipHint::new());
     let mut failing = false;
     // r320: one Rd probe per attach, and the level watch for a device plugged
     // in later. Both outlive a receiver restart, which is no new attach.
@@ -1891,7 +1907,6 @@ async fn listen() {
     }
     'attach: loop {
         LISTEN_ATTACHED.store(false, Ordering::Relaxed);
-        FLIP_PLUG.store(false, Ordering::Relaxed);
         // --- wait for a source's Rp, Rd on ---
         let mut sniffer = loop {
             if restart_requested() {
@@ -1902,25 +1917,15 @@ async fn listen() {
             match attempt {
                 Listen::Started(sniffer) => {
                     failing = false;
-                    two_sources = 0;
-                    FLIP_PLUG.store(false, Ordering::Relaxed);
                     break sniffer;
                 }
                 Listen::NoSource(cc) => {
                     failing = false;
                     wake_candidate = false;
                     // r324: a flipped plug whose device feeds VBUS (and on no
-                    // PC power the meter too). Three in a row: not a plug
-                    // just going in.
-                    if fusb302_pd::pd_sniff::two_sources(cc) {
-                        two_sources = two_sources.saturating_add(1);
-                        if two_sources == 3 {
-                            FLIP_PLUG.store(true, Ordering::Relaxed);
-                            crate::pd_log(b"[pd] listen: Rp on both CC, flipped plug\r\n");
-                        }
-                    } else {
-                        two_sources = 0;
-                        FLIP_PLUG.store(false, Ordering::Relaxed);
+                    // PC power the meter too).
+                    if flip.sample(fusb302_pd::pd_sniff::two_sources(cc)) {
+                        crate::pd_log(b"[pd] listen: Rp on both CC, flipped plug\r\n");
                     }
                     // The BACK hold is about the charger present at boot.
                     if cc.iter().all(|cc| {
@@ -1994,6 +1999,7 @@ async fn listen() {
             if let Some((why, before, since)) = probe.take() {
                 match release_rd(&mut sniffer, why, before, since).await {
                     Release::Released { contract } => {
+                        flip.set(false);
                         probe_due = auto_pass(sniffer, &mut state, contract).await;
                         continue 'attach;
                     }
@@ -2054,7 +2060,7 @@ async fn listen() {
                 low_attach = Some(now);
                 if mv < fusb302_pd::pd_sniff::VBUS_ABSENT_MV {
                     low_attach = None;
-                    FLIP_PLUG.store(true, Ordering::Relaxed);
+                    flip.set(true);
                     crate::pd_log(b"[pd] auto: low load, no VBUS, flipped plug\r\n");
                 }
             }
@@ -2113,7 +2119,7 @@ async fn listen() {
                                 probe = Some((Why::Drop(alone), status0, polled));
                             }
                             Drop::Low => {
-                                FLIP_PLUG.store(true, Ordering::Relaxed);
+                                flip.set(true);
                                 low_since = Some(now);
                                 let mut d = [0u8; 48];
                                 let mut n = 0;
@@ -2129,7 +2135,8 @@ async fn listen() {
                             gone_since = None;
                             if rp != fusb302_pd::pd_sniff::Rp::Default {
                                 low_attach = None;
-                                FLIP_PLUG.store(false, Ordering::Relaxed);
+                                // One Rd again: the plug is out.
+                                flip.sample(Some(false));
                             }
                         } else if gone_since.is_none() {
                             gone_since = Some(now);
@@ -2188,6 +2195,7 @@ async fn listen() {
             }
         }
     }
+    flip.set(false);
     // A PD page's OK: hand the port to the sink session.
     // r283: off PC power, store the target first — the Hard Reset below
     // will likely power the meter off.

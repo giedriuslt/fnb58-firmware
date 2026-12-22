@@ -505,6 +505,8 @@ pub struct Ui {
     pub profiles_drawn: (bool, usize, usize, u16, bool),
     /// r233: the sniff body's identity (the message count).
     sniff_drawn: u16,
+    /// r325: the flipped-plug tag is in the title bar.
+    flip_drawn: bool,
     /// r238: the cable page — the browse mode (OK-gated sections, the
     /// r222 directive), the section on view, and the two draw gates (the
     /// static passthrough notice; the live state tuple).
@@ -892,6 +894,7 @@ impl Ui {
             profiles_sel: 0,
             profiles_drawn: (true, usize::MAX, 0, 0, false),
             sniff_drawn: u16::MAX,
+            flip_drawn: false,
             cable_browse: false,
             cable_page: 0,
             cable_notice: false,
@@ -1514,6 +1517,7 @@ impl Ui {
             Screen::Cal => (b"CAL", MAGENTA),
         };
         text(lcd, 8, 2, title, 3, accent).await;
+        self.flip_drawn = false;
         // r242: the four group pills are GONE (the user's request — the
         // screens aren't grouped, they were pure decoration).
         // r288: the three decorative page dots are gone too (user
@@ -1523,16 +1527,36 @@ impl Ui {
         // The font has no lowercase r, so the tag is shown upper-cased
         // ("FW R288", or "FW V1.0.0" on a release build).
         if screen == Screen::Settings {
-            let mut b = [0u8; 16];
-            let mut n = 0;
-            for &c in b"FW ".iter().chain(crate::BUILD.iter()).take(15) {
-                n = push_byte(&mut b, n, c.to_ascii_uppercase());
-            }
-            text(lcd, 316 - n as u16 * 12, 6, &b[..n], 2, GRAY).await;
+            Self::draw_build(lcd).await;
         }
         lcd.fill_window(4, 27, 315, 27, RULE).await;
         lcd.fill_window(8, 25, 8 + title.len() as u16 * 18 + 4, 27, accent).await;
         self.draw_hint(lcd).await;
+    }
+
+    async fn draw_build(lcd: &mut Lcd) {
+        let mut b = [0u8; 16];
+        let mut n = 0;
+        for &c in b"FW ".iter().chain(crate::BUILD.iter()).take(15) {
+            n = push_byte(&mut b, n, c.to_ascii_uppercase());
+        }
+        text(lcd, 316 - n as u16 * 12, 6, &b[..n], 2, GRAY).await;
+    }
+
+    /// r325: "FLIP PLUG" in the title bar's free right end (x 208..316, one
+    /// cell past the longest title), on whichever screen is open. SETTINGS
+    /// gets its build tag back afterwards.
+    pub async fn draw_flip(&mut self, lcd: &mut Lcd, flip: bool) {
+        if flip == self.flip_drawn {
+            return;
+        }
+        self.flip_drawn = flip;
+        lcd.fill_window(208, 6, 316, 20, BLACK).await;
+        if flip {
+            text(lcd, 208, 6, b"FLIP PLUG", 2, YELLOW).await;
+        } else if self.screen == Screen::Settings {
+            Self::draw_build(lcd).await;
+        }
     }
 
     /// Switch screens: full clear, title and static chrome. Any switch
