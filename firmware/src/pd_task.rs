@@ -1356,11 +1356,17 @@ pub fn auto_passthrough() -> bool {
     AUTO_PASS.load(Ordering::Relaxed)
 }
 
-/// Above this VBUS carries somebody's raised contract. Rd must not come back
-/// while the charger still holds it: the meter's Rd would keep e.g. 20 V on an
-/// output with no device. The CC stays open instead, so the charger sees the
-/// detach and goes back to 5 V.
-const VBUS_DEFAULT_MAX_MV: u32 = 5_500;
+/// A raised VBUS is somebody's contract. Rd must not come back while the
+/// charger still holds it after the device left: the meter's Rd would keep
+/// e.g. 20 V on an output with no device. The CC stays open instead, so the
+/// charger sees the detach and goes back to 5 V.
+use fusb302_pd::pd_sniff::VBUS_DEFAULT_MAX_MV;
+
+/// r320: BACK held at boot: no probe for the first attach, and Rd found off
+/// is put back. main sets it before it spawns the task.
+pub static SKIP_PROBE: AtomicBool = AtomicBool::new(false);
+/// r320: a D+/D- trigger runs (qc_task sets it): no Rd probe meanwhile.
+pub static LEGACY_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Sniffer errors in a row (each within [`AUTO_ERROR_WINDOW_MS`] of the one
 /// before) after which the automatic passthrough gives up and listens again.
 const AUTO_ERRORS_MAX: u8 = 5;
@@ -1388,8 +1394,9 @@ async fn vbus_mv(bus: &mut embassy_at32::i2c::I2c) -> Option<u32> {
 }
 
 enum Release {
-    /// Rd is off and a device's Rd loads the line.
-    Released,
+    /// Rd is off and a device's Rd loads the line. `contract`: that device
+    /// talks PD or holds a raised VBUS.
+    Released { contract: bool },
     /// No device Rd seen: Rd is back on, the listener goes on.
     Restored,
     /// The line is open under a raised VBUS: Rd stays off for the detach.
@@ -1398,34 +1405,53 @@ enum Release {
     Failed,
 }
 
-/// Take the meter's Rd off the line and prove a device's Rd is still there,
-/// in one go: one bus lease and no executor turn (worst case ~7 ms with Rd
-/// off, ~2 ms usually). `header` is the device's message, `heard` the cycle
-/// count at its detection; both are logged afterwards, not before.
+/// Why the meter takes its Rd off.
+enum Why {
+    /// r319: a device's message (its header) was heard.
+    Heard(u16),
+    /// r320: the one probe of a new attach.
+    Attach,
+    /// r320: the CC level dropped, as a second Rd makes it.
+    Drop,
+}
+
+/// Take the meter's Rd off the line and look for a device's Rd, in one go:
+/// one bus lease and no executor turn. Without a device Rd is back after
+/// ~3 ms, ~7 ms at worst (six samples). `before` is the last STATUS0 with Rd
+/// on, `since` the cycle count at the decision; the log lines come after.
 async fn release_rd(
     sniffer: &mut fusb302_pd::sniffer::ActiveSniffer,
-    header: u16,
-    heard: u32,
+    why: Why,
+    before: u8,
+    since: u32,
 ) -> Release {
     use cortex_m::peripheral::DWT;
-    use fusb302_pd::pd_sniff::Load;
+    use fusb302_pd::pd_sniff::{AfterRelease, Load};
     let mut guard = BUS.lock().await;
     let Some(bus) = guard.0.as_mut() else {
         return Release::Failed;
     };
-    let mut released = heard;
+    let mut off_at = since;
     let mut load = None;
+    let mut after = 0;
     let mut mv = None;
     let result = pd_phy::spin(async {
         // Read first: nothing extra happens while Rd is off.
         mv = vbus_mv(bus).await;
+        off_at = DWT::cycle_count();
         sniffer.release_pulldowns(bus).await?;
-        released = DWT::cycle_count();
-        load = sniffer.cc_load(bus, &mut BusyDelay).await?;
-        Ok(match load {
-            Some(Load::Rd) => Release::Released,
-            Some(Load::Open) if mv.is_none_or(|mv| mv > VBUS_DEFAULT_MAX_MV) => Release::Detach,
-            _ => {
+        (load, after) = sniffer.cc_load(bus, &mut BusyDelay).await?;
+        let heard = matches!(why, Why::Heard(_));
+        Ok(match fusb302_pd::pd_sniff::after_release(load, heard, mv) {
+            AfterRelease::Keep => Release::Released {
+                // A probe finds a silent contract by its raised VBUS (unless
+                // a D+/D- trigger raised it).
+                contract: heard
+                    || !LEGACY_ACTIVE.load(Ordering::Relaxed)
+                        && mv.is_some_and(|mv| mv > VBUS_DEFAULT_MAX_MV),
+            },
+            AfterRelease::Detach => Release::Detach,
+            AfterRelease::Restore => {
                 sniffer.restore_pulldowns(bus).await?;
                 Release::Restored
             }
@@ -1440,14 +1466,21 @@ async fn release_rd(
     });
     let done = DWT::cycle_count();
     drop(guard);
-    log_device(header);
-    let mut d = [0u8; 96];
+    let mut d = [0u8; 128];
     let mut n = 0;
+    n = push_bytes(&mut d, n, match why {
+        Why::Heard(header) => {
+            log_device(header);
+            b"[pd] auto: heard"
+        }
+        Why::Attach => b"[pd] auto: probe attach",
+        Why::Drop => b"[pd] auto: probe drop",
+    });
     n = push_bytes(&mut d, n, match result {
-        Release::Released => b"[pd] auto: Rd released",
-        Release::Restored => b"[pd] auto: Rd restored",
-        Release::Detach => b"[pd] auto: CC open, detach",
-        Release::Failed => b"[pd] auto: release FAIL",
+        Release::Released { .. } => b", Rd released",
+        Release::Restored => b", Rd restored",
+        Release::Detach => b", detach",
+        Release::Failed => b", FAIL",
     });
     n = push_bytes(&mut d, n, b" cc=");
     n = push_bytes(&mut d, n, match load {
@@ -1456,31 +1489,75 @@ async fn release_rd(
         Some(Load::NoSource) => b"none",
         None => b"?",
     });
+    n = push_bytes(&mut d, n, b" st0=");
+    n = crate::push_hex8(&mut d, n, u32::from(before));
+    n = push_bytes(&mut d, n, b">");
+    n = crate::push_hex8(&mut d, n, u32::from(after));
     n = push_bytes(&mut d, n, b" vbus=");
     n = crate::push_dec(&mut d, n, mv.unwrap_or(0));
-    n = push_bytes(&mut d, n, b"mV release=");
-    n = crate::push_dec(&mut d, n, released.wrapping_sub(heard) / CYCLES_PER_US);
-    n = push_bytes(&mut d, n, b"us verified=");
-    n = crate::push_dec(&mut d, n, done.wrapping_sub(heard) / CYCLES_PER_US);
+    n = push_bytes(&mut d, n, b"mV wait=");
+    n = crate::push_dec(&mut d, n, off_at.wrapping_sub(since) / CYCLES_PER_US);
+    n = push_bytes(&mut d, n, b"us off=");
+    n = crate::push_dec(&mut d, n, done.wrapping_sub(off_at) / CYCLES_PER_US);
     n = push_bytes(&mut d, n, b"us\r\n");
     crate::pd_log(&d[..n]);
     result
 }
 
+/// r320: Rd found off at boot: only the MCU was reset (a console reboot, an
+/// app update, a watchdog), the FUSB302 kept its registers and the passthrough
+/// was latched. Go on without putting Rd back in between. A power-up reads the
+/// reset value (both Rd on) and gets `None`.
+async fn resume_latched() -> Option<fusb302_pd::sniffer::ActiveSniffer> {
+    use embedded_hal_async::i2c::I2c as _;
+    use fusb302_pd::register::{SWITCHES0, switches0};
+    {
+        let mut guard = BUS.lock().await;
+        let mut switches = [0u8];
+        guard
+            .0
+            .as_mut()?
+            .write_read(fusb302_pd::snapshot::ADDRESS, &[SWITCHES0], &mut switches)
+            .await
+            .ok()?;
+        if switches[0] & (switches0::PDWN1 | switches0::PDWN2) != 0 {
+            return None;
+        }
+    }
+    let sniffer = match sniff_attempt(0).await {
+        Attempt::Started(sniffer) => Some(sniffer),
+        Attempt::Wait(_) | Attempt::Fail => None,
+    };
+    crate::pd_log(if sniffer.is_some() {
+        b"[pd] auto: Rd was off (MCU reset), passthrough goes on\r\n"
+    } else {
+        b"[pd] auto: Rd was off (MCU reset), no device: Rd back on\r\n"
+    });
+    sniffer
+}
+
 /// The automatic passthrough, from a verified release until the device or the
 /// source leaves. Returns with Rd still off; the caller's next listener start
-/// puts it back (`listen_attempt` writes the power-on set first).
-async fn auto_pass(mut sniffer: fusb302_pd::sniffer::ActiveSniffer, state: &mut SniffState) {
+/// puts it back (`listen_attempt` writes the power-on set first). r320: Rd is
+/// latched off until then, whether or not the device ever talks PD. Without
+/// `contract` the D+/D- triggers stay usable until it does. Returns whether
+/// the charger saw a detach (the next attach may be probed).
+async fn auto_pass(
+    mut sniffer: fusb302_pd::sniffer::ActiveSniffer,
+    state: &mut SniffState,
+    contract: bool,
+) -> bool {
     // A request that came in with the device: refused like a later one.
     if restart_requested() {
         crate::pd_log(b"[pd] auto: pending sink request dropped\r\n");
     }
     drop_requests();
-    EXTERNAL_PD.store(true, Ordering::Relaxed);
+    EXTERNAL_PD.store(contract, Ordering::Relaxed);
     AUTO_PASS.store(true, Ordering::Relaxed);
     SNIFFING.store(true, Ordering::Relaxed);
     let mut errors = 0u8;
     let mut last_error = embassy_time::Instant::now();
+    let mut fresh = true;
     let detach = loop {
         match sniff_loop(&mut sniffer, state, true).await {
             SniffEnd::DeviceGone => {
@@ -1517,6 +1594,7 @@ async fn auto_pass(mut sniffer: fusb302_pd::sniffer::ActiveSniffer, state: &mut 
             Some(restarted) => sniffer = restarted,
             None => {
                 crate::pd_log(b"[pd] auto: gave up\r\n");
+                fresh = false;
                 // Unknown what is left on the line: only a default VBUS
                 // allows Rd back at once.
                 let mut guard = BUS.lock().await;
@@ -1537,6 +1615,7 @@ async fn auto_pass(mut sniffer: fusb302_pd::sniffer::ActiveSniffer, state: &mut 
     AUTO_PASS.store(false, Ordering::Relaxed);
     EXTERNAL_PD.store(false, Ordering::Relaxed);
     crate::pd_log(b"[pd] auto: end, Rd back on\r\n");
+    fresh
 }
 
 // --- r282: the boot offer listener (kws-x1's "remember the offer") -------
@@ -1712,6 +1791,22 @@ async fn listen() {
     let mut wake_candidate = true;
     let mut last_wait: Option<[u8; 2]> = None;
     let mut failing = false;
+    // r320: one Rd probe per attach, and the level watch for a device plugged
+    // in later. Both outlive a receiver restart, which is no new attach.
+    let mut probe_due = !SKIP_PROBE.load(Ordering::Relaxed);
+    let mut level: Option<fusb302_pd::pd_sniff::LevelDrop> = None;
+    if probe_due && let Some(sniffer) = resume_latched().await {
+        LISTEN_FIRST.store(true, Ordering::Release);
+        let contract = {
+            let mut guard = BUS.lock().await;
+            match guard.0.as_mut() {
+                Some(bus) => vbus_mv(bus).await.is_some_and(|mv| mv > VBUS_DEFAULT_MAX_MV),
+                None => false,
+            }
+        };
+        wake_candidate = false;
+        probe_due = auto_pass(sniffer, &mut SniffState::new(), contract).await;
+    }
     'attach: loop {
         LISTEN_ATTACHED.store(false, Ordering::Relaxed);
         // --- wait for a source's Rp, Rd on ---
@@ -1729,6 +1824,14 @@ async fn listen() {
                 Listen::NoSource(cc) => {
                     failing = false;
                     wake_candidate = false;
+                    // The BACK hold is about the charger present at boot.
+                    if cc.iter().all(|cc| {
+                        fusb302_pd::pd_sniff::load(*cc)
+                            == Some(fusb302_pd::pd_sniff::Load::NoSource)
+                    }) {
+                        probe_due = true;
+                        level = None;
+                    }
                     if last_wait.is_none() {
                         let mut d = [0u8; 48];
                         let mut n = 0;
@@ -1773,10 +1876,36 @@ async fn listen() {
         let mut heard = false;
         // r319: what was heard so far, for a passthrough that takes over.
         let mut state = SniffState::new();
+        let before = sniffer.cc_status()[usize::from(sniffer.selected() - 1)];
+        let level =
+            level.get_or_insert_with(|| fusb302_pd::pd_sniff::LevelDrop::new(before));
+        let mut probe = (probe_due && !LEGACY_ACTIVE.load(Ordering::Relaxed)).then(|| {
+            probe_due = false;
+            *level = fusb302_pd::pd_sniff::LevelDrop::new(before);
+            (Why::Attach, before, cortex_m::peripheral::DWT::cycle_count())
+        });
         let mut gone_since: Option<embassy_time::Instant> = None;
         let mut next_check = attach_at + embassy_time::Duration::from_secs(1);
         let mut next_poll = attach_at;
         loop {
+            // r319/r320: a device may be on the line: get out of its way.
+            if let Some((why, before, since)) = probe.take() {
+                match release_rd(&mut sniffer, why, before, since).await {
+                    Release::Released { contract } => {
+                        probe_due = auto_pass(sniffer, &mut state, contract).await;
+                        continue 'attach;
+                    }
+                    Release::Restored => {}
+                    Release::Detach => {
+                        Timer::after_millis(WAKE_RELEASE_MS).await;
+                        continue 'attach;
+                    }
+                    Release::Failed => {
+                        Timer::after_millis(100).await;
+                        continue 'attach;
+                    }
+                }
+            }
             Timer::after_millis(1).await;
             if restart_requested() {
                 break 'attach;
@@ -1831,9 +1960,13 @@ async fn listen() {
             };
             drop(guard);
             let polled = cortex_m::peripheral::DWT::cycle_count();
-            let mut device = None;
             match result {
                 Ok(Some((outcome, status0))) => {
+                    if !LEGACY_ACTIVE.load(Ordering::Relaxed)
+                        && level.sample(status0, now.as_millis())
+                    {
+                        probe = Some((Why::Drop, status0, polled));
+                    }
                     if fusb302_pd::pd_sniff::quiet(status0) {
                         if fusb302_pd::pd_sniff::rp(status0).is_some() {
                             gone_since = None;
@@ -1844,7 +1977,7 @@ async fn listen() {
                     if let fusb302_pd::service::Outcome::Packet(packet) = outcome {
                         let frame = packet.frame();
                         if fusb302_pd::pd_sniff::from_sink(frame.sop(), frame.header()) {
-                            device = Some(frame.header());
+                            probe = Some((Why::Heard(frame.header()), status0, polled));
                         }
                         if frame.header() & fusb302_pd::header::EXTENDED == 0
                             && frame.source_capabilities().is_ok()
@@ -1883,24 +2016,6 @@ async fn listen() {
                     crate::pd_log(b"[pd] listen: rx stop, restart\r\n");
                     Timer::after_millis(100).await;
                     continue 'attach;
-                }
-            }
-            // r319: a device answers the charger: get out of its way.
-            if let Some(header) = device {
-                match release_rd(&mut sniffer, header, polled).await {
-                    Release::Released => {
-                        auto_pass(sniffer, &mut state).await;
-                        continue 'attach;
-                    }
-                    Release::Restored => {}
-                    Release::Detach => {
-                        Timer::after_millis(WAKE_RELEASE_MS).await;
-                        continue 'attach;
-                    }
-                    Release::Failed => {
-                        Timer::after_millis(100).await;
-                        continue 'attach;
-                    }
                 }
             }
             if gone_since.is_some_and(|since| {

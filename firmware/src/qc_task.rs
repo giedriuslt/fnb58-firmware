@@ -571,6 +571,7 @@ pub async fn run() {
             state = State::Off;
         }
         state = update(state, now, request, commit, dp_mv, dm_mv, vbus_mv);
+        crate::pd_task::LEGACY_ACTIVE.store(!matches!(state, State::Off), Ordering::Relaxed);
         UFCS_EXCHANGE.store(
             matches!(&state, State::Ufcs(u) if u.exchanging()),
             Ordering::Relaxed,

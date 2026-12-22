@@ -66,6 +66,107 @@ pub fn load(status0: u8) -> Option<Load> {
     }
 }
 
+/// VBUS above this carries somebody's raised contract.
+pub const VBUS_DEFAULT_MAX_MV: u32 = 5_500;
+
+/// fnb58 r320: what to do once the port's own Rd is off and the CC was sampled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterRelease {
+    /// A device's Rd holds the line: stay off (passthrough).
+    Keep,
+    /// Put Rd back at once.
+    Restore,
+    /// Stay off long enough for the charger to end a contract nobody holds.
+    Detach,
+}
+
+/// `device_heard`: a device's message caused the release. Its open CC under a
+/// raised (or unknown) VBUS is that device leaving. After a mere probe an open
+/// CC says nothing new, so Rd always comes back.
+pub fn after_release(
+    load: Option<Load>,
+    device_heard: bool,
+    vbus_mv: Option<u32>,
+) -> AfterRelease {
+    match load {
+        Some(Load::Rd) => AfterRelease::Keep,
+        Some(Load::Open)
+            if device_heard && vbus_mv.is_none_or(|mv| mv > VBUS_DEFAULT_MAX_MV) =>
+        {
+            AfterRelease::Detach
+        }
+        _ => AfterRelease::Restore,
+    }
+}
+
+/// A lower CC level lasting this long is a drop.
+pub const DROP_MS: u64 = 50;
+/// The least time between two hotplug probes, and the most of them per attach:
+/// a charger that keeps changing its Rp must not cause periodic Rd releases.
+pub const PROBE_GAP_MS: u64 = 2_000;
+pub const PROBES_MAX: u8 = 5;
+
+/// fnb58 r320: finds the CC level drop a second Rd causes (two in parallel
+/// halve the voltage). The default Rp may read 0 then, so 0 counts as a drop
+/// too: with no source at all the probe just finds nothing.
+#[derive(Debug)]
+pub struct LevelDrop {
+    level: u8,
+    candidate: Option<(u8, u64)>,
+    last_probe: Option<u64>,
+    probes: u8,
+}
+
+impl LevelDrop {
+    /// `status0`: the listened CC when the attach began, with Rd on.
+    pub const fn new(status0: u8) -> Self {
+        Self {
+            level: status0 & BC_LVL,
+            candidate: None,
+            last_probe: None,
+            probes: 0,
+        }
+    }
+    /// One STATUS0 sample with Rd on; `true`: probe now, once for this drop. A
+    /// drop inside [`PROBE_GAP_MS`] waits for its end (if it lasts), one past
+    /// [`PROBES_MAX`] is ignored.
+    pub fn sample(&mut self, status0: u8, now_ms: u64) -> bool {
+        if status0 & (ACTIVITY | COMP) != 0 {
+            return false;
+        }
+        let level = status0 & BC_LVL;
+        if level == self.level {
+            self.candidate = None;
+            return false;
+        }
+        let since = match self.candidate {
+            Some((candidate, since)) if candidate == level => since,
+            _ => {
+                self.candidate = Some((level, now_ms));
+                return false;
+            }
+        };
+        if now_ms.saturating_sub(since) < DROP_MS {
+            return false;
+        }
+        let probe = level < self.level && self.probes < PROBES_MAX;
+        if probe
+            && self
+                .last_probe
+                .is_some_and(|at| now_ms.saturating_sub(at) < PROBE_GAP_MS)
+        {
+            return false;
+        }
+        self.level = level;
+        self.candidate = None;
+        if probe {
+            self.last_probe = Some(now_ms);
+            self.probes += 1;
+        }
+        probe
+    }
+}
+
 /// An open CC lasting this long: the device left.
 pub const OPEN_MS: u64 = 30;
 /// No Rp for this long: the source left.
@@ -167,5 +268,63 @@ mod tests {
         assert_eq!(gone.sample(0, 1_100), None);
         assert_eq!(gone.sample(0, 1_100 + NO_SOURCE_MS - 1), None);
         assert_eq!(gone.sample(0, 1_100 + NO_SOURCE_MS), Some(Load::NoSource));
+    }
+
+    #[test]
+    fn a_probe_only_keeps_rd_off_for_a_device() {
+        use AfterRelease::*;
+        for heard in [false, true] {
+            for vbus in [None, Some(5_000), Some(20_000)] {
+                assert_eq!(after_release(Some(Load::Rd), heard, vbus), Keep);
+                assert_eq!(after_release(Some(Load::NoSource), heard, vbus), Restore);
+                assert_eq!(after_release(None, heard, vbus), Restore);
+            }
+        }
+        // Open: a heard device left its raised contract behind; a probe
+        // always restores.
+        assert_eq!(after_release(Some(Load::Open), true, Some(5_000)), Restore);
+        assert_eq!(after_release(Some(Load::Open), true, Some(20_000)), Detach);
+        assert_eq!(after_release(Some(Load::Open), true, None), Detach);
+        for vbus in [None, Some(5_000), Some(20_000)] {
+            assert_eq!(after_release(Some(Load::Open), false, vbus), Restore);
+        }
+    }
+
+    /// Feeds `status0` every 10 ms over `ms`; the times a probe was asked for.
+    fn feed(drop: &mut LevelDrop, status0: u8, ms: core::ops::Range<u64>) -> usize {
+        ms.step_by(10).filter(|now| drop.sample(status0, *now)).count()
+    }
+
+    #[test]
+    fn a_lasting_level_drop_asks_for_one_probe() {
+        let mut drop = LevelDrop::new(3);
+        assert_eq!(feed(&mut drop, 3, 0..500), 0);
+        // Too short, or only BMC activity / an open line: nothing.
+        assert_eq!(feed(&mut drop, 2, 500..540), 0);
+        assert_eq!(feed(&mut drop, 3, 540..600), 0);
+        assert_eq!(feed(&mut drop, ACTIVITY, 600..700), 0);
+        assert_eq!(feed(&mut drop, COMP | 3, 700..800), 0);
+        // One probe, however long it stays low; a rise asks for none.
+        assert_eq!(feed(&mut drop, 2, 1_000..9_000), 1);
+        assert_eq!(feed(&mut drop, 3, 9_000..10_000), 0);
+        // The default Rp under two Rd may read 0.
+        assert_eq!(feed(&mut drop, 0, 12_000..13_000), 1);
+    }
+
+    #[test]
+    fn hotplug_probes_are_spaced_and_limited() {
+        let mut drop = LevelDrop::new(3);
+        assert_eq!(feed(&mut drop, 2, 0..200), 1);
+        assert_eq!(feed(&mut drop, 3, 200..400), 0);
+        // Inside the gap: held back, then asked for once.
+        assert_eq!(feed(&mut drop, 2, 400..2_000), 0);
+        assert_eq!(feed(&mut drop, 2, 2_000..4_000), 1);
+        let mut probes = 2;
+        for round in 1..20 {
+            let at = round * 10_000;
+            feed(&mut drop, 3, at..at + 200);
+            probes += feed(&mut drop, 2, at + 200..at + 400);
+        }
+        assert_eq!(probes, usize::from(PROBES_MAX));
     }
 }

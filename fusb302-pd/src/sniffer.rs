@@ -364,28 +364,31 @@ impl ActiveSniffer {
         Ok(())
     }
     /// fnb58 r319: what loads the listened CC, meaningful with this port's Rd
-    /// released. `None`: no two equal quiet samples in a row.
+    /// released, and the last STATUS0. `None`: no two equal quiet samples in a
+    /// row.
     pub async fn cc_load<B: I2c, D: DelayNs>(
         &mut self,
         bus: &mut B,
         delay: &mut D,
-    ) -> Result<Option<pd_sniff::Load>, Error<B::Error>> {
+    ) -> Result<(Option<pd_sniff::Load>, u8), Error<B::Error>> {
         if self.stopped {
             return Err(Error::Stopped);
         }
         self.stopped = true;
         let mut last = None;
+        let mut status0 = 0;
         for _ in 0..LOAD_SAMPLES {
             delay.delay_us(LOAD_SAMPLE_US).await;
-            let load = pd_sniff::load(read(bus, STATUS0).await?);
+            status0 = read(bus, STATUS0).await?;
+            let load = pd_sniff::load(status0);
             if load.is_some() && load == last {
                 self.stopped = false;
-                return Ok(load);
+                return Ok((load, status0));
             }
             last = load;
         }
         self.stopped = false;
-        Ok(None)
+        Ok((None, status0))
     }
 }
 
@@ -553,7 +556,10 @@ mod tests {
         ] {
             let (mut phy, mut sniffer) = listener();
             phy.status0.extend(samples);
-            assert_eq!(run(sniffer.cc_load(&mut phy, &mut NoDelay)), Ok(expected));
+            assert_eq!(
+                run(sniffer.cc_load(&mut phy, &mut NoDelay)),
+                Ok((expected, *samples.last().unwrap()))
+            );
             assert!(phy.status0.is_empty());
             assert!(phy.writes.is_empty());
         }

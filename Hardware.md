@@ -325,37 +325,58 @@ A read of a real e-marker is not bench-verified yet.
 
 ### PD passthrough sniffer
 
-**Automatic (r319, not bench-verified yet).** The normal boot listens with Rd
-on and never transmits, so a message from a power sink (SOP, power-role bit 0:
-the GoodCRC answering the charger's offer, or the Request) means a device talks
-PD to the charger through the meter. The meter then goes passthrough by itself:
+**Automatic (r319/r320, not bench-verified yet).** The normal boot listens with
+Rd on and never transmits. Three things make the meter take its Rd off and look
+for a device's Rd on the CC:
+
+- **Attach probe**: once per charger attach, as soon as its Rp is found.
+- **Level drop**: the quiet CC level falls for 50 ms, as a second Rd in parallel
+  makes it. At most one probe per drop, 2 s apart, five per attach.
+- **A device's message** (SOP, power-role bit 0: the GoodCRC answering the
+  charger's offer, or the Request).
+
+The probes never run during a sink session, a stored-target boot, a cable read
+or a D+/D- trigger. **BACK** held at plug-in skips the attach probe. If another
+Rd loads the line, the meter's own stays off (latched) until the device or the
+charger leaves, even if the device never talks PD:
 
 - SWITCHES0 loses only PDWN1/PDWN2; the receiver keeps running and its FIFO is
   not flushed, so the rest of the negotiation is still read.
-- Without giving up the CPU it checks the released CC (two equal quiet STATUS0
-  samples, at most ~7 ms in all). No device Rd on it: Rd goes back on and the
-  listener continues. If the CC is open while VBUS is above 5.5 V, Rd stays off
-  for 400 ms so the charger ends the old contract.
+- Without giving up the CPU it checks the released CC: two equal quiet STATUS0
+  samples, so Rd is off for ~3 ms (calculated for 100 kHz I2C; ~7 ms at worst,
+  with traffic on the line). No device Rd: Rd goes back on and the listener
+  continues. Only after a device's message, an open CC with VBUS above 5.5 V
+  keeps Rd off for 400 ms, so the charger ends the old contract.
 - **PD SNIFF** shows the messages, the offer heard before the switch included.
   PROFILES and CABLE show **PASSTHROUGH: SINK OFF**. PD requests (pages and
-  console) are refused, never queued. The D+/D- triggers answer **PD BUSY**, and
-  one already running lets go of the lines.
+  console) are refused, never queued. Once the device talks PD (or VBUS was
+  already raised) the D+/D- triggers answer **PD BUSY**, and one already running
+  lets go of the lines.
 - A Hard Reset, an overrun or another receive error restarts the receiver with
   Rd off; after five in a row the meter goes back to listening.
 - CC open for 30 ms (device gone): Rd stays off for 400 ms, so the charger
   sees the detach and drops a raised voltage, then the listener starts again.
   On charger-only power VBUS goes off with it: the meter reboots into the
   listener. No Rp for 300 ms (charger gone): straight back to listening.
-- A contract made before the receiver was up stays unnoticed until the device
-  next sends something (a PPS device repeats its Request within 10 s; a
-  fixed-voltage one may stay silent).
-- Log: `[pd] auto: device heard <msg> hdr=`, then
-  `[pd] auto: Rd released cc= vbus= release=<us> verified=<us>` (times since
-  detection), `device gone` / `source gone`, `end, Rd back on`.
+- An MCU-only reset (console `reboot`, app update) leaves the FUSB302 powered
+  with its registers, and nothing before the PD task writes them. The listener
+  reads SWITCHES0 first: Rd found off means a latched passthrough, which goes on
+  without Rd coming back (**BACK** held: Rd comes back). A stored-target sink
+  boot and any power-up start with Rd on.
+- Known limits: a plain Rd load (no PD) also latches the passthrough, so the
+  meter cannot request PD voltages then; hold **BACK** at plug-in with the load
+  attached. A default-current Rp under two Rd reads ~0.2 V, at the edge of what
+  the FUSB302 sees as a source, so a device attached before the meter starts
+  may go unnoticed there.
+- Log: `[pd] auto: probe attach|probe drop|heard, Rd released|Rd restored|detach
+  cc=<rd|open|none|?> st0=<before>><after> vbus= wait=<us> off=<us>` (`off` runs
+  until Rd was back, or until the decision to keep it off), then `device gone` /
+  `source gone` and `end, Rd back on`.
 
 **Forced at boot.** Some chargers may not attach with the meter's Rd in
 parallel with the device's; for those the SET screen's **PD PASS** row selects
-kws-x1's receive-only passthrough sniffer for the next boot: the meter releases its CC pull-downs (Rd), listens
+kws-x1's receive-only passthrough sniffer for the next boot: the meter releases
+its CC pull-downs (Rd), listens
 on the CC line it shares with the downstream device without ever transmitting
 or acknowledging, and the **PD SNIFF** screen shows the last seven messages
 (head `SNIFF CC<n> RP<level> M:<count>`). Bench-verified with a charger and a
@@ -369,8 +390,8 @@ downstream PD sink (9/15/20 V contracts heard).
 - **Sink fallback**: a source with VBUS on and no device Rd is the charger-only
   case, where releasing Rd would cut the meter's own power; Rd is restored at
   once and the normal PD flow runs for this boot (automatic passthrough
-  included). The main loop waits up to 300 ms for the sniffer's first decision, so Rd is off only
-  for ~25 ms in that case.
+  included). The main loop waits up to 300 ms for the sniffer's first decision,
+  so Rd is off only for ~25 ms in that case.
 - Holding **BACK** at plug-in skips passthrough for that boot.
 - A runtime error parks the sniffer with Rd still off: **SNIFFER STOPPED -
   REBOOT**. The meter and accelerometer keep running.
