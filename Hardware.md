@@ -325,7 +325,7 @@ A read of a real e-marker is not bench-verified yet.
 
 ### PD passthrough sniffer
 
-**Automatic (r319-r322; the r322 fix is not bench-verified yet).** The normal
+**Automatic (r319-r323; r323 is not bench-verified yet).** The normal
 boot listens with Rd on and never transmits. Three things make the meter take
 its Rd off and look for a device's Rd on the CC:
 
@@ -342,6 +342,21 @@ charger leaves, even if the device never talks PD:
 
 - SWITCHES0 loses only PDWN1/PDWN2; the receiver keeps running and its FIFO is
   not flushed, so the rest of the negotiation is still read.
+- **A plug the other way round** (r323): the meter has one CC through, the
+  charger's. A flipped device plug puts its Ra/VCONN pin there and the device's
+  CC on the other one, so no PD is possible. Four bench plug-ins read level 1
+  under a 3 A Rp, before and after the release; the real ones read 2, then 3.
+  r320/r322 took that for a device, stayed off, and VBUS (5.09 V just before
+  the release) was gone within a second. Whether the charger would cut it anyway
+  is open: Ra and Rd in parallel are in the Ra range for it too. Two Rd cannot
+  read that low, so now Rd stays on without a probe, PD SNIFF shows **FLIP
+  PLUG**, and the log says `low load, Rd stays st0=`, then `VBUS lost|stays
+  <mv> t=<ms>`.
+- After a probe the load must look like one Rd: the level the meter's Rd alone
+  gave, or level 2/3 and higher than before. Otherwise Rd goes back on
+  (`cc=low`). A device's message still releases Rd. A device under a
+  default-current Rp that is there before the first probe waits for its message.
+- No VBUS for 2 s and no message heard: back to listening (r323).
 - Without giving up the CPU it checks the released CC: two equal quiet STATUS0
   samples, so Rd is off for ~3 ms (calculated for 100 kHz I2C; ~7 ms at worst,
   with traffic on the line; the r320 bench log shows 4.7-5.5 ms). No device
@@ -353,7 +368,7 @@ charger leaves, even if the device never talks PD:
   already raised) the D+/D- triggers answer **PD BUSY**, and one already running
   lets go of the lines.
 - **A received Hard Reset leaves the FUSB302 deaf until RESET.PD_RESET** (r322,
-  every receiver start writes it). Seen with r320 and a PD iron: its first Hard
+  every receiver start writes it; bench-verified). Seen with r320 and a PD iron: its first Hard
   Reset was noticed, after it no message at all, while the CC levels and the
   configuration read fine; power switching, RX_FLUSH, an MCU reset and an app
   update did not help. A sink session (which writes PD_RESET) did.
@@ -374,7 +389,7 @@ charger leaves, even if the device never talks PD:
   the FUSB302 sees as a source, so a device attached before the meter starts
   may go unnoticed there.
 - Log: `[pd] auto: probe attach|probe drop|heard, Rd released|Rd restored|detach
-  cc=<rd|open|none|?> st0=<before>><after> vbus= wait=<us> off=<us>` (`off` runs
+  cc=<rd|low|open|none|?> st0=<before>><after> vbus= wait=<us> off=<us>` (`off` runs
   until Rd was back, or until the decision to keep it off), then `device gone` /
   `source gone` and `end, Rd back on, heard=<messages>`. While it runs:
   `[pd] auto: rx <n> <message> hdr=` (no GoodCRC, up to n = 60) and what stopped

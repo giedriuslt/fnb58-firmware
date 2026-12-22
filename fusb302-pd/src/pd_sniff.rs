@@ -66,6 +66,18 @@ pub fn load(status0: u8) -> Option<Load> {
     }
 }
 
+/// fnb58 r323: whether a loaded CC, sampled with the port's own Rd off
+/// (`after`), carries exactly one Rd; a cable's Ra (or a bad contact) also
+/// counts as [`Load::Rd`]. `before`: the last sample with Rd on. `alone`: the
+/// level the own Rd gave before the device came, if known. One Rd gives that
+/// level again, and more than two in parallel gave. An Ra under a 3 A Rp reads
+/// 1 (~0.33 V, an Rd 1.7 V) either way. Level 1 with `alone` unknown may also
+/// be an Rd under the default Rp: not taken as a device.
+pub fn one_rd(alone: Option<u8>, before: u8, after: u8) -> bool {
+    let (before, after) = (before & BC_LVL, after & BC_LVL);
+    alone == Some(after) || after >= 2 && after > before
+}
+
 /// VBUS above this carries somebody's raised contract.
 pub const VBUS_DEFAULT_MAX_MV: u32 = 5_500;
 
@@ -82,14 +94,16 @@ pub enum AfterRelease {
 
 /// `device_heard`: a device's message caused the release. Its open CC under a
 /// raised (or unknown) VBUS is that device leaving. After a mere probe an open
-/// CC says nothing new, so Rd always comes back.
+/// CC says nothing new, so Rd always comes back. `one_rd`: [`one_rd`]; a
+/// heard device needs no such proof.
 pub fn after_release(
     load: Option<Load>,
+    one_rd: bool,
     device_heard: bool,
     vbus_mv: Option<u32>,
 ) -> AfterRelease {
     match load {
-        Some(Load::Rd) => AfterRelease::Keep,
+        Some(Load::Rd) if one_rd || device_heard => AfterRelease::Keep,
         Some(Load::Open)
             if device_heard && vbus_mv.is_none_or(|mv| mv > VBUS_DEFAULT_MAX_MV) =>
         {
@@ -109,6 +123,22 @@ pub const PROBES_MAX: u8 = 5;
 /// fnb58 r320: finds the CC level drop a second Rd causes (two in parallel
 /// halve the voltage). The default Rp may read 0 then, so 0 counts as a drop
 /// too: with no source at all the probe just finds nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drop {
+    /// Take Rd off and look; the level before the drop.
+    Probe(u8),
+    /// Too low for a second Rd (r323): a cable's Ra on the charger's CC, as a
+    /// plug the other way round puts it there. Leave Rd on.
+    Low,
+}
+
+/// fnb58 r323: whether a second Rd can take the line from `alone` down to
+/// `level`: 3 A 1.7 V -> 0.84 V, 1.5 A 0.92 V -> 0.46 V, default 0.41 V ->
+/// 0.2 V.
+const fn second_rd(alone: u8, level: u8) -> bool {
+    level + 1 >= alone
+}
+
 #[derive(Debug)]
 pub struct LevelDrop {
     level: u8,
@@ -127,27 +157,32 @@ impl LevelDrop {
             probes: 0,
         }
     }
-    /// One STATUS0 sample with Rd on; `true`: probe now, once for this drop. A
-    /// drop inside [`PROBE_GAP_MS`] waits for its end (if it lasts), one past
+    /// One STATUS0 sample with Rd on; `Some` once for this drop. A
+    /// [`Drop::Low`] costs no probe. A drop inside [`PROBE_GAP_MS`] waits for its end (if it lasts), one past
     /// [`PROBES_MAX`] is ignored.
-    pub fn sample(&mut self, status0: u8, now_ms: u64) -> bool {
+    pub fn sample(&mut self, status0: u8, now_ms: u64) -> Option<Drop> {
         if status0 & (ACTIVITY | COMP) != 0 {
-            return false;
+            return None;
         }
         let level = status0 & BC_LVL;
         if level == self.level {
             self.candidate = None;
-            return false;
+            return None;
         }
         let since = match self.candidate {
             Some((candidate, since)) if candidate == level => since,
             _ => {
                 self.candidate = Some((level, now_ms));
-                return false;
+                return None;
             }
         };
         if now_ms.saturating_sub(since) < DROP_MS {
-            return false;
+            return None;
+        }
+        if !second_rd(self.level, level) {
+            self.level = level;
+            self.candidate = None;
+            return Some(Drop::Low);
         }
         let probe = level < self.level && self.probes < PROBES_MAX;
         if probe
@@ -155,15 +190,38 @@ impl LevelDrop {
                 .last_probe
                 .is_some_and(|at| now_ms.saturating_sub(at) < PROBE_GAP_MS)
         {
-            return false;
+            return None;
         }
-        self.level = level;
+        let alone = core::mem::replace(&mut self.level, level);
         self.candidate = None;
         if probe {
             self.last_probe = Some(now_ms);
             self.probes += 1;
         }
-        probe
+        probe.then_some(Drop::Probe(alone))
+    }
+}
+
+/// fnb58 r323: a passthrough with VBUS below [`VBUS_ABSENT_MV`] all of this
+/// time, and nothing heard, serves no device. A Hard Reset keeps VBUS off for
+/// at most 1.3 s (tSrcRecover + tSrcTurnOn).
+pub const NO_POWER_MS: u64 = 2_000;
+pub const VBUS_ABSENT_MV: u32 = 2_500;
+
+#[derive(Debug, Default)]
+pub struct NoPower(Option<u64>);
+
+impl NoPower {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+    /// One VBUS reading; an unknown one starts over. `true`: give up.
+    pub fn sample(&mut self, vbus_mv: Option<u32>, now_ms: u64) -> bool {
+        if vbus_mv.is_none_or(|mv| mv >= VBUS_ABSENT_MV) {
+            self.0 = None;
+            return false;
+        }
+        now_ms.saturating_sub(*self.0.get_or_insert(now_ms)) >= NO_POWER_MS
     }
 }
 
@@ -275,24 +333,78 @@ mod tests {
         use AfterRelease::*;
         for heard in [false, true] {
             for vbus in [None, Some(5_000), Some(20_000)] {
-                assert_eq!(after_release(Some(Load::Rd), heard, vbus), Keep);
-                assert_eq!(after_release(Some(Load::NoSource), heard, vbus), Restore);
-                assert_eq!(after_release(None, heard, vbus), Restore);
+                assert_eq!(after_release(Some(Load::Rd), true, heard, vbus), Keep);
+                // Not one Rd: only a heard device keeps Rd off.
+                let other = if heard { Keep } else { Restore };
+                assert_eq!(after_release(Some(Load::Rd), false, heard, vbus), other);
+                assert_eq!(after_release(Some(Load::NoSource), false, heard, vbus), Restore);
+                assert_eq!(after_release(None, false, heard, vbus), Restore);
             }
         }
         // Open: a heard device left its raised contract behind; a probe
         // always restores.
-        assert_eq!(after_release(Some(Load::Open), true, Some(5_000)), Restore);
-        assert_eq!(after_release(Some(Load::Open), true, Some(20_000)), Detach);
-        assert_eq!(after_release(Some(Load::Open), true, None), Detach);
+        assert_eq!(after_release(Some(Load::Open), false, true, Some(5_000)), Restore);
+        assert_eq!(after_release(Some(Load::Open), false, true, Some(20_000)), Detach);
+        assert_eq!(after_release(Some(Load::Open), false, true, None), Detach);
         for vbus in [None, Some(5_000), Some(20_000)] {
-            assert_eq!(after_release(Some(Load::Open), false, vbus), Restore);
+            assert_eq!(after_release(Some(Load::Open), false, false, vbus), Restore);
         }
+    }
+
+    /// STATUS0 before and after the release, from the r320/r322 bench logs
+    /// (3 A Rp, 0x10 is CRC_CHK).
+    #[test]
+    fn the_logged_devices_are_kept_and_the_dead_outputs_are_not() {
+        let after = |alone, before, after| {
+            after_release(load(after), one_rd(alone, before, after), false, Some(5_090))
+        };
+        // The iron and the phone (11 V PPS, 20 V, the Hard Reset): hotplug,
+        // and already there at the attach.
+        for before in [0x02, 0x12] {
+            assert_eq!(after(Some(3), before, before | 3), AfterRelease::Keep);
+            assert_eq!(after(None, before, before | 3), AfterRelease::Keep);
+        }
+        // The three plug-ins that left the output without power.
+        for status0 in [0x01, 0x11] {
+            assert_eq!(after(Some(3), status0, status0), AfterRelease::Restore);
+            assert_eq!(after(None, status0, status0), AfterRelease::Restore);
+        }
+        // No device: open.
+        assert_eq!(after(None, 0x13, 0x23), AfterRelease::Restore);
+    }
+
+    #[test]
+    fn one_rd_at_the_lower_rp_levels() {
+        // 1.5 A: 0.46 V under two Rd, 0.92 V under one; an Ra reads 0.
+        assert!(one_rd(Some(2), 1, 2));
+        assert!(one_rd(None, 1, 2));
+        assert!(!one_rd(Some(2), 0, 0));
+        // Default: 0.2 V, then 0.41 V. Without the level before the device,
+        // that could be an Ra under 3 A.
+        assert!(one_rd(Some(1), 0, 1));
+        assert!(!one_rd(None, 0, 1));
+        assert!(!one_rd(None, 1, 1));
+    }
+
+    #[test]
+    fn a_passthrough_without_vbus_ends() {
+        let mut power = NoPower::new();
+        assert!(!power.sample(Some(17), 1_000));
+        assert!(!power.sample(Some(12), 1_000 + NO_POWER_MS - 1));
+        // Power back, or an unknown reading: from the start.
+        for reset in [Some(5_090), None] {
+            assert!(!power.sample(reset, 3_000));
+            assert!(!power.sample(Some(0), 3_100));
+            assert!(!power.sample(Some(0), 3_100 + NO_POWER_MS - 1));
+        }
+        assert!(power.sample(Some(0), 3_100 + NO_POWER_MS));
     }
 
     /// Feeds `status0` every 10 ms over `ms`; the times a probe was asked for.
     fn feed(drop: &mut LevelDrop, status0: u8, ms: core::ops::Range<u64>) -> usize {
-        ms.step_by(10).filter(|now| drop.sample(status0, *now)).count()
+        ms.step_by(10)
+            .filter(|now| matches!(drop.sample(status0, *now), Some(Drop::Probe(_))))
+            .count()
     }
 
     #[test]
@@ -308,7 +420,34 @@ mod tests {
         assert_eq!(feed(&mut drop, 2, 1_000..9_000), 1);
         assert_eq!(feed(&mut drop, 3, 9_000..10_000), 0);
         // The default Rp under two Rd may read 0.
+        let mut drop = LevelDrop::new(1);
         assert_eq!(feed(&mut drop, 0, 12_000..13_000), 1);
+        // The level before the drop comes with it.
+        let mut drop = LevelDrop::new(0x13);
+        assert_eq!(drop.sample(0x12, 0), None);
+        assert_eq!(drop.sample(0x12, DROP_MS), Some(Drop::Probe(3)));
+    }
+
+    #[test]
+    fn a_flipped_plug_is_never_probed_and_uses_up_nothing() {
+        let mut drop = LevelDrop::new(0x13);
+        for round in 0..u64::from(PROBES_MAX) + 3 {
+            let at = round * 1_000;
+            assert_eq!(drop.sample(0x11, at), None);
+            assert_eq!(drop.sample(0x11, at + DROP_MS), Some(Drop::Low));
+            // Once, however long it stays.
+            for ms in (at + DROP_MS + 10..at + 900).step_by(10) {
+                assert_eq!(drop.sample(0x11, ms), None);
+            }
+            assert_eq!(feed(&mut drop, 0x13, at + 900..at + 990), 0);
+        }
+        // The plug the right way round.
+        assert_eq!(feed(&mut drop, 0x12, 20_000..20_200), 1);
+        for (alone, level, second) in
+            [(3, 2, true), (3, 1, false), (3, 0, false), (2, 1, true), (2, 0, false), (1, 0, true)]
+        {
+            assert_eq!(second_rd(alone, level), second);
+        }
     }
 
     #[test]

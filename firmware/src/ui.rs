@@ -4049,7 +4049,10 @@ impl Ui {
             // r319: the boot listener switches over by itself (0xFFFA).
             let auto = waiting == 0
                 && crate::pd_task::LISTENING.load(Ordering::Relaxed);
+            // r323: the device's plug is the other way round (0xFFF9).
+            let flip = auto && crate::pd_task::FLIP_PLUG.load(Ordering::Relaxed);
             let tag = match waiting {
+                0 if flip => 0xFFF9,
                 0 if auto => 0xFFFA,
                 0 if stored => 0xFFFD,
                 0 => 0xFFFE,
@@ -4065,6 +4068,9 @@ impl Ui {
                 } else if waiting != 0 {
                     text(lcd, 60, 92, b"SNIFF WAIT DEVICE", 2, YELLOW).await;
                     text(lcd, 76, 122, b"RD OFF - PLUG DEVICE", 1, GRAY).await;
+                } else if flip {
+                    text(lcd, 100, 92, b"FLIP PLUG", 2, YELLOW).await;
+                    text(lcd, 76, 122, b"NO PD THIS WAY ROUND", 1, GRAY).await;
                 } else if auto {
                     text(lcd, 52, 92, b"WAITING FOR DEVICE", 2, GRAY).await;
                     text(lcd, 76, 122, b"AUTO: CHARGER + DEVICE", 1, GRAY).await;

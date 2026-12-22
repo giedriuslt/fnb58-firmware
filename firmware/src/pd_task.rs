@@ -1207,6 +1207,8 @@ enum SniffEnd {
     /// Auto passthrough only: CC open, or no Rp left (debounced).
     DeviceGone,
     SourceGone,
+    /// Auto passthrough only (r323): no VBUS and no message for a while.
+    NoPower,
 }
 
 /// The passthrough listen loop, shared by the boot-chosen sniffer and (r319)
@@ -1224,6 +1226,8 @@ async fn sniff_loop(
     let mut next_check =
         embassy_time::Instant::now() + embassy_time::Duration::from_secs(1);
     let mut next_poll = embassy_time::Instant::now();
+    let mut no_power = fusb302_pd::pd_sniff::NoPower::new();
+    let mut next_power = next_poll;
     loop {
         Timer::after_millis(1).await;
         let mut guard = BUS.lock().await;
@@ -1251,6 +1255,12 @@ async fn sniff_loop(
                 Err(error) => Err(error),
             }
         };
+        // r323: the output must not stay dead for a load that is no device.
+        let mut dead = false;
+        if auto && state.heard == 0 && now >= next_power {
+            next_power = now + embassy_time::Duration::from_millis(100);
+            dead = no_power.sample(vbus_mv(bus).await, now.as_millis());
+        }
         // Released before anything else waits: holding it froze the main
         // loop on its next meter/accel read (r264).
         drop(guard);
@@ -1294,6 +1304,9 @@ async fn sniff_loop(
                 }
                 return SniffEnd::Error;
             }
+        }
+        if dead && state.heard == 0 {
+            return SniffEnd::NoPower;
         }
         if changed {
             publish_sniff(&state.log, cc, state.rp).await;
@@ -1410,6 +1423,9 @@ use fusb302_pd::pd_sniff::VBUS_DEFAULT_MAX_MV;
 /// r320: BACK held at boot: no probe for the first attach, and Rd found off
 /// is put back. main sets it before it spawns the task.
 pub static SKIP_PROBE: AtomicBool = AtomicBool::new(false);
+/// r323: the charger's CC carries a load too low for a device's Rd: most likely
+/// a cable's Ra, the plug being the other way round. PD SNIFF says so.
+pub static FLIP_PLUG: AtomicBool = AtomicBool::new(false);
 /// r320: a D+/D- trigger runs (qc_task sets it): no Rd probe meanwhile.
 pub static LEGACY_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Sniffer errors in a row (each within [`AUTO_ERROR_WINDOW_MS`] of the one
@@ -1456,8 +1472,8 @@ enum Why {
     Heard(u16),
     /// r320: the one probe of a new attach.
     Attach,
-    /// r320: the CC level dropped, as a second Rd makes it.
-    Drop,
+    /// r320: the CC level dropped, as a second Rd makes it; from this level.
+    Drop(u8),
 }
 
 /// Take the meter's Rd off the line and look for a device's Rd, in one go:
@@ -1487,7 +1503,13 @@ async fn release_rd(
         sniffer.release_pulldowns(bus).await?;
         (load, after) = sniffer.cc_load(bus, &mut BusyDelay).await?;
         let heard = matches!(why, Why::Heard(_));
-        Ok(match fusb302_pd::pd_sniff::after_release(load, heard, mv) {
+        // r323: a cable's Ra loads the line too.
+        let alone = match why {
+            Why::Drop(alone) => Some(alone),
+            Why::Heard(_) | Why::Attach => None,
+        };
+        let one_rd = fusb302_pd::pd_sniff::one_rd(alone, before, after);
+        Ok(match fusb302_pd::pd_sniff::after_release(load, one_rd, heard, mv) {
             AfterRelease::Keep => Release::Released {
                 // A probe finds a silent contract by its raised VBUS (unless
                 // a D+/D- trigger raised it).
@@ -1519,7 +1541,7 @@ async fn release_rd(
             b"[pd] auto: heard"
         }
         Why::Attach => b"[pd] auto: probe attach",
-        Why::Drop => b"[pd] auto: probe drop",
+        Why::Drop(_) => b"[pd] auto: probe drop",
     });
     n = push_bytes(&mut d, n, match result {
         Release::Released { .. } => b", Rd released",
@@ -1529,6 +1551,7 @@ async fn release_rd(
     });
     n = push_bytes(&mut d, n, b" cc=");
     n = push_bytes(&mut d, n, match load {
+        Some(Load::Rd) if matches!(result, Release::Restored) => b"low",
         Some(Load::Rd) => b"rd",
         Some(Load::Open) => b"open",
         Some(Load::NoSource) => b"none",
@@ -1611,6 +1634,12 @@ async fn auto_pass(
             }
             SniffEnd::SourceGone => {
                 crate::pd_log(b"[pd] auto: source gone\r\n");
+                break false;
+            }
+            SniffEnd::NoPower => {
+                crate::pd_log(b"[pd] auto: no VBUS, no PD\r\n");
+                // No probe of the same load again.
+                fresh = false;
                 break false;
             }
             SniffEnd::Error => {}
@@ -1859,6 +1888,7 @@ async fn listen() {
     }
     'attach: loop {
         LISTEN_ATTACHED.store(false, Ordering::Relaxed);
+        FLIP_PLUG.store(false, Ordering::Relaxed);
         // --- wait for a source's Rp, Rd on ---
         let mut sniffer = loop {
             if restart_requested() {
@@ -1935,6 +1965,8 @@ async fn listen() {
             (Why::Attach, before, cortex_m::peripheral::DWT::cycle_count())
         });
         let mut gone_since: Option<embassy_time::Instant> = None;
+        // r323: when a low load came, until its VBUS log line.
+        let mut low_since: Option<embassy_time::Instant> = None;
         let mut next_check = attach_at + embassy_time::Duration::from_secs(1);
         let mut next_poll = attach_at;
         loop {
@@ -1990,6 +2022,30 @@ async fn listen() {
             let Some(bus) = guard.0.as_mut() else {
                 continue;
             };
+            // r323: does the charger cut VBUS by itself, with Rd on? Once per
+            // low load: when it went, or that it was still there after 1 s.
+            if let Some(since) = low_since
+                && now >= next_poll
+                && let Some(mv) = vbus_mv(bus).await
+            {
+                let ms = now.saturating_duration_since(since).as_millis();
+                let lost = mv < fusb302_pd::pd_sniff::VBUS_ABSENT_MV;
+                if lost || ms >= 1_000 {
+                    low_since = None;
+                    let mut d = [0u8; 64];
+                    let mut n = 0;
+                    n = push_bytes(&mut d, n, if lost {
+                        b"[pd] auto: low load, VBUS lost "
+                    } else {
+                        b"[pd] auto: low load, VBUS stays "
+                    });
+                    n = crate::push_dec(&mut d, n, mv);
+                    n = push_bytes(&mut d, n, b"mV t=");
+                    n = crate::push_dec(&mut d, n, ms as u32);
+                    n = push_bytes(&mut d, n, b"ms\r\n");
+                    crate::pd_log(&d[..n]);
+                }
+            }
             let result = if now >= next_check {
                 next_check += embassy_time::Duration::from_secs(1);
                 sniffer.check(bus).await.map(|()| None)
@@ -2013,13 +2069,31 @@ async fn listen() {
             match result {
                 Ok(Some((outcome, status0))) => {
                     if !LEGACY_ACTIVE.load(Ordering::Relaxed)
-                        && level.sample(status0, now.as_millis())
+                        && let Some(drop) = level.sample(status0, now.as_millis())
                     {
-                        probe = Some((Why::Drop, status0, polled));
+                        use fusb302_pd::pd_sniff::Drop;
+                        match drop {
+                            Drop::Probe(alone) => {
+                                probe = Some((Why::Drop(alone), status0, polled));
+                            }
+                            Drop::Low => {
+                                FLIP_PLUG.store(true, Ordering::Relaxed);
+                                low_since = Some(now);
+                                let mut d = [0u8; 48];
+                                let mut n = 0;
+                                n = push_bytes(&mut d, n, b"[pd] auto: low load, Rd stays st0=");
+                                n = crate::push_hex8(&mut d, n, u32::from(status0));
+                                n = push_crlf(&mut d, n);
+                                crate::pd_log(&d[..n]);
+                            }
+                        }
                     }
                     if fusb302_pd::pd_sniff::quiet(status0) {
-                        if fusb302_pd::pd_sniff::rp(status0).is_some() {
+                        if let Some(rp) = fusb302_pd::pd_sniff::rp(status0) {
                             gone_since = None;
+                            if rp != fusb302_pd::pd_sniff::Rp::Default {
+                                FLIP_PLUG.store(false, Ordering::Relaxed);
+                            }
                         } else if gone_since.is_none() {
                             gone_since = Some(now);
                         }
