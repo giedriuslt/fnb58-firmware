@@ -1119,6 +1119,8 @@ struct SniffState {
     caps_n: usize,
     uncaptured: Option<usize>,
     rp: Option<pd_protocol::pd_sniff::Rp>,
+    /// r321: messages heard, for the auto passthrough's log lines.
+    heard: u32,
 }
 
 impl SniffState {
@@ -1129,8 +1131,29 @@ impl SniffState {
             caps_n: 0,
             uncaptured: None,
             rp: None,
+            heard: 0,
         }
     }
+
+    /// r321: one console line per message of an automatic passthrough. No
+    /// GoodCRC, and only the first [`Self::LOGGED`]: a PPS sink never stops.
+    fn log_heard(&mut self, header: u16) {
+        self.heard += 1;
+        if pd_protocol::pd_sniff::is_goodcrc(header) || self.heard > Self::LOGGED {
+            return;
+        }
+        let mut d = [0u8; 64];
+        let mut n = 0;
+        n = push_bytes(&mut d, n, b"[pd] auto: rx ");
+        n = crate::push_dec(&mut d, n, self.heard);
+        n = push_bytes(&mut d, n, b" ");
+        n = push_bytes(&mut d, n, pd_protocol::pd_sniff::name(header).unwrap_or(b"?"));
+        n = push_bytes(&mut d, n, b" hdr=");
+        n = crate::console::push_hex16(&mut d, n, u32::from(header));
+        n = push_crlf(&mut d, n);
+        crate::pd_log(&d[..n]);
+    }
+    const LOGGED: u32 = 60;
 
     fn record(&mut self, frame: &fusb302_pd::pd_rx::Frame<'_>) {
         // Source_Capabilities replace the stored PDOs first, so a later
@@ -1161,6 +1184,20 @@ impl SniffState {
         }
         self.log.push(entry);
     }
+}
+
+/// r321: what stopped the passthrough's receiver.
+fn log_rx_stop<E>(error: &fusb302_pd::sniffer::Error<E>) {
+    use fusb302_pd::service::Error as Rx;
+    use fusb302_pd::sniffer::Error;
+    crate::pd_log(match error {
+        Error::Rx(Rx::HardReset) => b"[pd] auto: Hard Reset on the line\r\n",
+        Error::Rx(Rx::RxFull) => b"[pd] auto: rx FIFO full\r\n",
+        Error::Rx(Rx::Frame(_)) => b"[pd] auto: bad frame\r\n",
+        Error::Rx(Rx::Bus { .. }) | Error::Config(_) => b"[pd] auto: bus error\r\n",
+        Error::Drift { .. } => b"[pd] auto: PHY config changed\r\n",
+        _ => b"[pd] auto: rx fault\r\n",
+    });
 }
 
 /// Why [`sniff_loop`] returned.
@@ -1234,6 +1271,9 @@ async fn sniff_loop(
                         EXTERNAL_PD.store(true, Ordering::Relaxed);
                     }
                     state.record(&frame);
+                    if auto {
+                        state.log_heard(frame.header());
+                    }
                     changed = true;
                 }
                 if let Some(load) = departure.sample(status0, now.as_millis()) {
@@ -1248,7 +1288,12 @@ async fn sniff_loop(
                 }
             }
             Ok(None) => {}
-            Err(_) => return SniffEnd::Error,
+            Err(error) => {
+                if auto {
+                    log_rx_stop(&error);
+                }
+                return SniffEnd::Error;
+            }
         }
         if changed {
             publish_sniff(&state.log, cc, state.rp).await;
@@ -1614,7 +1659,12 @@ async fn auto_pass(
     SNIFFING.store(false, Ordering::Relaxed);
     AUTO_PASS.store(false, Ordering::Relaxed);
     EXTERNAL_PD.store(false, Ordering::Relaxed);
-    crate::pd_log(b"[pd] auto: end, Rd back on\r\n");
+    let mut d = [0u8; 64];
+    let mut n = 0;
+    n = push_bytes(&mut d, n, b"[pd] auto: end, Rd back on, heard=");
+    n = crate::push_dec(&mut d, n, state.heard);
+    n = push_crlf(&mut d, n);
+    crate::pd_log(&d[..n]);
     fresh
 }
 
@@ -1895,7 +1945,15 @@ async fn listen() {
                         probe_due = auto_pass(sniffer, &mut state, contract).await;
                         continue 'attach;
                     }
-                    Release::Restored => {}
+                    Release::Restored => {
+                        // r321: the receiver is deaf after this (no offer, no
+                        // Hard Reset): start it again, Rd stays on. What was
+                        // heard so far and the wake below are kept.
+                        match listen_attempt(true).await {
+                            Listen::Started(restarted) => sniffer = restarted,
+                            Listen::NoSource(_) | Listen::Fail => continue 'attach,
+                        }
+                    }
                     Release::Detach => {
                         Timer::after_millis(WAKE_RELEASE_MS).await;
                         continue 'attach;

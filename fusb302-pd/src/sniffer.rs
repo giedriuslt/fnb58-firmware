@@ -5,6 +5,8 @@
 //!
 //! fnb58 r319: that listener can drop its Rd and put it back while receiving
 //! (`release_pulldowns`/`restore_pulldowns`): one SWITCHES0 write each, no flush.
+//! fnb58 r321: the receiver hears nothing more after a restore, so that ends the
+//! sniffer: start a new one.
 //!
 //! Write allowlist: POWER 07/09, SWITCHES0 04/08 (measure CC1/CC2; no Rd, Rp or
 //! VCONN), one CONTROL1 RX_FLUSH. SWITCHES1 (AUTO_CRC, TXCC), CONTROL0
@@ -343,10 +345,16 @@ impl ActiveSniffer {
     pub async fn release_pulldowns<B: I2c>(&mut self, bus: &mut B) -> Result<(), Error<B::Error>> {
         self.pulldowns(bus, 0).await
     }
-    /// fnb58 r319: put Rd back on both CCs, again without touching the receiver.
+    /// fnb58 r319: put Rd back on both CCs. r321: this stops the sniffer for
+    /// good. On the bench the PHY received nothing more once its CC had gone
+    /// open and Rd came back (configuration intact, CC levels still read, no
+    /// message and no Hard Reset seen), until a new start flushed it and
+    /// switched the receiver off and on.
     pub async fn restore_pulldowns<B: I2c>(&mut self, bus: &mut B) -> Result<(), Error<B::Error>> {
         self.pulldowns(bus, switches0::PDWN1 | switches0::PDWN2)
-            .await
+            .await?;
+        self.stopped = true;
+        Ok(())
     }
     async fn pulldowns<B: I2c>(&mut self, bus: &mut B, rd: u8) -> Result<(), Error<B::Error>> {
         if self.stopped {
@@ -522,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn release_and_restore_touch_only_rd_and_keep_the_fifo() {
+    fn release_touches_only_rd_and_keeps_the_fifo() {
         let (mut phy, mut sniffer) = listener();
         phy.receive(0x1042 & 0x0fff);
         run(sniffer.release_pulldowns(&mut phy)).unwrap();
@@ -531,14 +539,42 @@ mod tests {
         // The message that arrived meanwhile is still there.
         let (outcome, _) = run(sniffer.poll(&mut phy)).unwrap();
         assert!(matches!(outcome, pd_service::Outcome::Packet(_)));
-        run(sniffer.restore_pulldowns(&mut phy)).unwrap();
-        assert_eq!(phy.writes[1..], [(register::SWITCHES0, 0x07)]);
-        run(sniffer.check(&mut phy)).unwrap();
         // An Rd that changed behind its back is still a drift.
-        phy.registers[register::SWITCHES0 as usize] = switches0::MEAS_CC1;
+        phy.registers[register::SWITCHES0 as usize] = 0x07;
         assert!(matches!(
             run(sniffer.check(&mut phy)),
             Err(Error::Drift { register: register::SWITCHES0, .. })
+        ));
+    }
+
+    #[test]
+    fn a_restore_ends_the_sniffer_and_a_new_start_hears_again() {
+        let (mut phy, mut sniffer) = listener();
+        run(sniffer.release_pulldowns(&mut phy)).unwrap();
+        run(sniffer.restore_pulldowns(&mut phy)).unwrap();
+        assert_eq!(phy.writes[1..], [(register::SWITCHES0, 0x07)]); // Rd is on
+        assert!(matches!(run(sniffer.poll(&mut phy)), Err(Error::Stopped)));
+        assert!(matches!(run(sniffer.pending(&mut phy)), Err(Error::Stopped)));
+        assert!(matches!(run(sniffer.check(&mut phy)), Err(Error::Stopped)));
+        // The restart: the power-on set, then the receiver off, flushed and on.
+        phy.registers[register::SWITCHES0 as usize] = BASELINE[1];
+        phy.registers[register::POWER as usize] = BASELINE[7];
+        let released = run(pd::snapshot(&mut phy)).unwrap();
+        phy.status0.clear();
+        phy.status0.extend([LOADED, 0]);
+        phy.writes.clear();
+        let mut sniffer =
+            run(Sniffer::once(BASELINE, 0x31).start(&mut phy, &mut NoDelay, released))
+                .ok()
+                .unwrap();
+        assert!(phy.writes.contains(&(register::CONTROL1, control1::RX_FLUSH)));
+        assert!(phy.writes.iter().all(|(register, value)| {
+            *register != register::SWITCHES0 || value & 0x03 == 0x03 // Rd stays on
+        }));
+        phy.receive(0x0041);
+        assert!(matches!(
+            run(sniffer.poll(&mut phy)),
+            Ok((pd_service::Outcome::Packet(_), _))
         ));
     }
 

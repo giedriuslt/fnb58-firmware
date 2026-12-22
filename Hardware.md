@@ -325,9 +325,9 @@ A read of a real e-marker is not bench-verified yet.
 
 ### PD passthrough sniffer
 
-**Automatic (r319/r320, not bench-verified yet).** The normal boot listens with
-Rd on and never transmits. Three things make the meter take its Rd off and look
-for a device's Rd on the CC:
+**Automatic (r319-r321; the r321 fix is not bench-verified yet).** The normal
+boot listens with Rd on and never transmits. Three things make the meter take
+its Rd off and look for a device's Rd on the CC:
 
 - **Attach probe**: once per charger attach, as soon as its Rp is found.
 - **Level drop**: the quiet CC level falls for 50 ms, as a second Rd in parallel
@@ -344,8 +344,11 @@ charger leaves, even if the device never talks PD:
   not flushed, so the rest of the negotiation is still read.
 - Without giving up the CPU it checks the released CC: two equal quiet STATUS0
   samples, so Rd is off for ~3 ms (calculated for 100 kHz I2C; ~7 ms at worst,
-  with traffic on the line). No device Rd: Rd goes back on and the listener
-  continues. Only after a device's message, an open CC with VBUS above 5.5 V
+  with traffic on the line; the r320 bench log shows 4.7-5.5 ms). No device
+  Rd: Rd goes back on and the receiver is started again (r321), because the
+  FUSB302 hears nothing more after its CC went open and Rd came back: with r320
+  every attach probe left it deaf, a PD iron reached 20 V and PD SNIFF showed
+  no message. The cause inside the PHY is unknown. Only after a device's message, an open CC with VBUS above 5.5 V
   keeps Rd off for 400 ms, so the charger ends the old contract.
 - **PD SNIFF** shows the messages, the offer heard before the switch included.
   PROFILES and CABLE show **PASSTHROUGH: SINK OFF**. PD requests (pages and
@@ -371,7 +374,9 @@ charger leaves, even if the device never talks PD:
 - Log: `[pd] auto: probe attach|probe drop|heard, Rd released|Rd restored|detach
   cc=<rd|open|none|?> st0=<before>><after> vbus= wait=<us> off=<us>` (`off` runs
   until Rd was back, or until the decision to keep it off), then `device gone` /
-  `source gone` and `end, Rd back on`.
+  `source gone` and `end, Rd back on, heard=<messages>`. While it runs:
+  `[pd] auto: rx <n> <message> hdr=` (no GoodCRC, up to n = 60) and what stopped
+  the receiver, e.g. `Hard Reset on the line`.
 
 **Forced at boot.** Some chargers may not attach with the meter's Rd in
 parallel with the device's; for those the SET screen's **PD PASS** row selects
