@@ -325,20 +325,26 @@ A read of a real e-marker is not bench-verified yet.
 
 ### PD passthrough sniffer
 
-**Automatic (r319-r326, bench-verified with an iron and a phone).** The normal
-boot listens with Rd on and never transmits. Three things make the meter take
+**Automatic (r319-r327, bench-verified with an iron and a phone up to r326).** The
+normal boot listens with Rd on and never transmits. Two things make the meter take
 its Rd off and look for a device's Rd on the CC:
 
-- **Attach probe**: once per charger attach, as soon as its Rp is found.
-- **Level drop**: the quiet CC level falls for 50 ms, as a second Rd in parallel
-  makes it. At most one probe per drop, 2 s apart, five per attach.
+- **Level drop**, only while a PC is connected (USB configured): the quiet CC level
+  falls for 50 ms, as a second Rd in parallel makes it. At most one probe per drop, 2 s apart, five per attach.
 - **A device's message** (SOP, power-role bit 0: the GoodCRC answering the
   charger's offer, or the Request).
 
-The probes never run during a sink session, a stored-target boot, a cable read
-or a D+/D- trigger. **BACK** held at plug-in skips the attach probe. If another
-Rd loads the line, the meter's own stays off (latched) until the device or the
-charger leaves, even if the device never talks PD:
+**On charger-only power Rd is never released without positive evidence of another
+Rd** (r327): only a device's message counts, a level drop may be the charger
+changing its own Rp. v0.9.2 (r320-r326) also probed once at every attach, Rd off
+for 3-7 ms, on charger-only power too. One charger there makes the meter restart
+over and over (r326; most likely it cuts VBUS as soon as the CC opens, no log
+yet). A device already plugged in is now found by its PD messages.
+
+The probe never runs during a sink session, a stored-target boot, a cable read
+or a D+/D- trigger. If another Rd loads the line, the meter's own stays off
+(latched) until the device or the charger leaves, even if the device never talks
+PD:
 
 - SWITCHES0 loses only PDWN1/PDWN2; the receiver keeps running and its FIFO is
   not flushed, so the rest of the negotiation is still read.
@@ -359,7 +365,7 @@ charger leaves, even if the device never talks PD:
   CCs then carry an Rp (level 1 and 1), and the listener waits: 250 ms of that
   show **FLIP PLUG** (bench-verified with a phone; an iron cannot feed VBUS, the
   meter just goes dark). On PC power a low load at the attach
-  shows it once VBUS has been missing for 1 s.
+  shows it once VBUS has been missing for 2 s (r327, seen with Rd on).
 - **FLIP PLUG** (r325) is in the title bar of every screen (not in PC-link mode)
   and stays until the CC has read otherwise for 250 ms or the meter lets a
   device's PD through. The phone's own messages on the other CC do not end it.
@@ -372,8 +378,7 @@ charger leaves, even if the device never talks PD:
   device that never talks PD leaves the pages as they were.
 - After a probe the load must look like one Rd: the level the meter's Rd alone
   gave, or level 2/3 and higher than before. Otherwise Rd goes back on
-  (`cc=low`). A device's message still releases Rd. A device under a
-  default-current Rp that is there before the first probe waits for its message.
+  (`cc=low`). A device's message still releases Rd.
 - No VBUS for 2 s and no message heard: back to listening (r323).
 - Without giving up the CPU it checks the released CC: two equal quiet STATUS0
   samples, so Rd is off for ~3 ms (calculated for 100 kHz I2C; ~7 ms at worst,
@@ -401,12 +406,13 @@ charger leaves, even if the device never talks PD:
   reads SWITCHES0 first: Rd found off means a latched passthrough, which goes on
   without Rd coming back (**BACK** held: Rd comes back). A stored-target sink
   boot and any power-up start with Rd on.
-- Known limits: a plain Rd load (no PD) also latches the passthrough, so the
-  meter cannot request PD voltages then; hold **BACK** at plug-in with the load
-  attached. A default-current Rp under two Rd reads ~0.2 V, at the edge of what
+- Known limits: a plain Rd load (no PD) is noticed only when it is plugged in
+  while a PC is connected. It then latches the passthrough, so the meter cannot
+  request PD voltages. Otherwise the meter's Rd stays on next to it, and a PD
+  voltage the meter requests reaches that load too. A default-current Rp under two Rd reads ~0.2 V, at the edge of what
   the FUSB302 sees as a source, so a device attached before the meter starts
   may go unnoticed there.
-- Log: `[pd] auto: probe attach|probe drop|heard, Rd released|Rd restored|detach
+- Log: `[pd] auto: probe drop|heard, Rd released|Rd restored|detach
   cc=<rd|low|open|none|?> st0=<before>><after> vbus= wait=<us> off=<us>` (`off` runs
   until Rd was back, or until the decision to keep it off), then `device gone` /
   `source gone` and `end, Rd back on, heard=<messages>`. While it runs:

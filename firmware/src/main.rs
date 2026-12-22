@@ -89,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r326",
+    None => b"r327",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -506,7 +506,7 @@ async fn main(spawner: Spawner) {
                 spawner.spawn(pd_task::sink_boot().expect("one pd task"));
                 sink_booting = true;
             } else {
-                pd_task::SKIP_PROBE.store(skip, Ordering::Relaxed);
+                pd_task::SKIP_RESUME.store(skip, Ordering::Relaxed);
                 spawner.spawn(pd_task::run().expect("one pd task"));
                 // r319: the listener's receiver up first (~25 ms), as the
                 // passthrough sniffer above.

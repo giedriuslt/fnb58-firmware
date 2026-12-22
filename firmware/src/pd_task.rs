@@ -1469,9 +1469,9 @@ pub fn auto_passthrough() -> bool {
 /// charger sees the detach and goes back to 5 V.
 use fusb302_pd::pd_sniff::VBUS_DEFAULT_MAX_MV;
 
-/// r320: BACK held at boot: no probe for the first attach, and Rd found off
-/// is put back. main sets it before it spawns the task.
-pub static SKIP_PROBE: AtomicBool = AtomicBool::new(false);
+/// r320: BACK held at boot: Rd found off is put back. main sets it before it
+/// spawns the task.
+pub static SKIP_RESUME: AtomicBool = AtomicBool::new(false);
 /// r323: the charger's CC carries a load too low for a device's Rd: most likely
 /// a cable's Ra, the plug being the other way round. PD SNIFF says so.
 pub static FLIP_PLUG: AtomicBool = AtomicBool::new(false);
@@ -1536,14 +1536,15 @@ enum Release {
 enum Why {
     /// r319: a device's message (its header) was heard.
     Heard(u16),
-    /// r320: the one probe of a new attach.
-    Attach,
     /// r320: the CC level dropped, as a second Rd makes it; from this level.
+    /// r327: only on PC power.
     Drop(u8),
 }
 
 /// Take the meter's Rd off the line and look for a device's Rd, in one go:
-/// one bus lease and no executor turn. Without a device Rd is back after
+/// one bus lease and no executor turn. r327: a charger may cut VBUS within
+/// these few ms, so on charger-only power only a heard device may lead here:
+/// its own Rd is on the line then. Without a device Rd is back after
 /// ~3 ms, ~7 ms at worst (six samples). `before` is the last STATUS0 with Rd
 /// on, `since` the cycle count at the decision; the log lines come after.
 async fn release_rd(
@@ -1572,7 +1573,7 @@ async fn release_rd(
         // r323: a cable's Ra loads the line too.
         let alone = match why {
             Why::Drop(alone) => Some(alone),
-            Why::Heard(_) | Why::Attach => None,
+            Why::Heard(_) => None,
         };
         let one_rd = fusb302_pd::pd_sniff::one_rd(alone, before, after);
         Ok(match fusb302_pd::pd_sniff::after_release(load, one_rd, heard, mv) {
@@ -1606,7 +1607,6 @@ async fn release_rd(
             log_device(header);
             b"[pd] auto: heard"
         }
-        Why::Attach => b"[pd] auto: probe attach",
         Why::Drop(_) => b"[pd] auto: probe drop",
     });
     n = push_bytes(&mut d, n, match result {
@@ -1675,7 +1675,7 @@ async fn resume_latched() -> Option<fusb302_pd::sniffer::ActiveSniffer> {
 /// puts it back (`listen_attempt` writes the power-on set first). r320: Rd is
 /// latched off until then, whether or not the device ever talks PD. Without
 /// `contract` the D+/D- triggers stay usable until it does. Returns whether
-/// the charger saw a detach (the next attach may be probed).
+/// the charger saw a detach (the next attach starts a new level watch).
 async fn auto_pass(
     mut sniffer: fusb302_pd::sniffer::ActiveSniffer,
     state: &mut SniffState,
@@ -1704,7 +1704,7 @@ async fn auto_pass(
             }
             SniffEnd::NoPower => {
                 crate::pd_log(b"[pd] auto: no VBUS, no PD\r\n");
-                // No probe of the same load again.
+                // The same load asks for no new probe.
                 fresh = false;
                 break false;
             }
@@ -1940,11 +1940,11 @@ async fn listen() {
     // r325: held over receiver restarts and the wait for a source.
     let mut flip = Flip(fusb302_pd::pd_sniff::FlipHint::new());
     let mut failing = false;
-    // r320: one Rd probe per attach, and the level watch for a device plugged
-    // in later. Both outlive a receiver restart, which is no new attach.
-    let mut probe_due = !SKIP_PROBE.load(Ordering::Relaxed);
+    // r320: the level watch for a device plugged in later. It outlives a
+    // receiver restart, which is no new attach. r327: no probe at the attach any
+    // more; a device already there is found by its PD messages.
     let mut level: Option<fusb302_pd::pd_sniff::LevelDrop> = None;
-    if probe_due && let Some(sniffer) = resume_latched().await {
+    if !SKIP_RESUME.load(Ordering::Relaxed) && let Some(sniffer) = resume_latched().await {
         LISTEN_FIRST.store(true, Ordering::Release);
         let contract = {
             let mut guard = BUS.lock().await;
@@ -1954,7 +1954,7 @@ async fn listen() {
             }
         };
         wake_candidate = false;
-        probe_due = auto_pass(sniffer, &mut SniffState::new(), contract).await;
+        auto_pass(sniffer, &mut SniffState::new(), contract).await;
     }
     'attach: loop {
         LISTEN_ATTACHED.store(false, Ordering::Relaxed);
@@ -1978,12 +1978,10 @@ async fn listen() {
                     if flip.sample(fusb302_pd::pd_sniff::two_sources(cc)) {
                         crate::pd_log(b"[pd] listen: Rp on both CC, flipped plug\r\n");
                     }
-                    // The BACK hold is about the charger present at boot.
                     if cc.iter().all(|cc| {
                         fusb302_pd::pd_sniff::load(*cc)
                             == Some(fusb302_pd::pd_sniff::Load::NoSource)
                     }) {
-                        probe_due = true;
                         level = None;
                     }
                     if last_wait.is_none() {
@@ -2031,18 +2029,16 @@ async fn listen() {
         // r319: what was heard so far, for a passthrough that takes over.
         let mut state = SniffState::new();
         let before = sniffer.cc_status()[usize::from(sniffer.selected() - 1)];
-        let level =
+        let watch =
             level.get_or_insert_with(|| fusb302_pd::pd_sniff::LevelDrop::new(before));
-        let mut probe = (probe_due && !LEGACY_ACTIVE.load(Ordering::Relaxed)).then(|| {
-            probe_due = false;
-            *level = fusb302_pd::pd_sniff::LevelDrop::new(before);
-            (Why::Attach, before, cortex_m::peripheral::DWT::cycle_count())
-        });
+        let mut probe: Option<(Why, u8, u32)> = None;
         let mut gone_since: Option<embassy_time::Instant> = None;
         // r323: when a low load came, until its VBUS log line.
         let mut low_since: Option<embassy_time::Instant> = None;
-        // r324: a low load already there at the attach.
-        let mut low_attach: Option<embassy_time::Instant> = None;
+        // r324: a low load already there at the attach. r327: seen with Rd on.
+        let mut low_attach = (fusb302_pd::pd_sniff::rp(before)
+            == Some(fusb302_pd::pd_sniff::Rp::Default))
+        .then_some(attach_at);
         let mut next_check = attach_at + embassy_time::Duration::from_secs(1);
         let mut next_poll = attach_at;
         loop {
@@ -2051,11 +2047,15 @@ async fn listen() {
                 match release_rd(&mut sniffer, why, before, since).await {
                     Release::Released { contract } => {
                         flip.set(false);
-                        probe_due = auto_pass(sniffer, &mut state, contract).await;
+                        if auto_pass(sniffer, &mut state, contract).await {
+                            level = None;
+                        }
                         continue 'attach;
                     }
                     Release::Restored { low } => {
-                        low_attach = low.then(embassy_time::Instant::now);
+                        if low {
+                            low_attach = Some(embassy_time::Instant::now());
+                        }
                     }
                     Release::Detach => {
                         Timer::after_millis(WAKE_RELEASE_MS).await;
@@ -2101,11 +2101,13 @@ async fn listen() {
             let Some(bus) = guard.0.as_mut() else {
                 continue;
             };
-            // r324: a second later a charger has VBUS on for a device under a
-            // default Rp, which reads as low. None: a flipped plug. Looked at
-            // once a second: a VBUS the device fed takes a while to fall.
+            // r324: by then a charger has VBUS on for a device under a default
+            // Rp, which reads as low (also after a Hard Reset, 1.3 s). None: a
+            // flipped plug. Looked at again: a VBUS the device fed takes a while
+            // to fall.
             if low_attach.is_some_and(|since| {
-                now.saturating_duration_since(since).as_millis() >= 1_000
+                now.saturating_duration_since(since).as_millis()
+                    >= fusb302_pd::pd_sniff::NO_POWER_MS
             }) && let Some(mv) = vbus_mv(bus).await
             {
                 low_attach = Some(now);
@@ -2162,7 +2164,7 @@ async fn listen() {
             match result {
                 Ok(Some((outcome, status0))) => {
                     if !LEGACY_ACTIVE.load(Ordering::Relaxed)
-                        && let Some(drop) = level.sample(status0, now.as_millis())
+                        && let Some(drop) = watch.sample(status0, now.as_millis(), usb_host())
                     {
                         use fusb302_pd::pd_sniff::Drop;
                         match drop {

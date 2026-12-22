@@ -207,9 +207,11 @@ impl LevelDrop {
         }
     }
     /// One STATUS0 sample with Rd on; `Some` once for this drop. A
-    /// [`Drop::Low`] costs no probe. A drop inside [`PROBE_GAP_MS`] waits for its end (if it lasts), one past
+    /// [`Drop::Low`] costs no probe. r327: without `pc_power` there is never a
+    /// [`Drop::Probe`]: the drop may be the charger changing its own Rp, and an
+    /// open CC then costs the meter its supply. It waits as well. A drop inside [`PROBE_GAP_MS`] waits for its end (if it lasts), one past
     /// [`PROBES_MAX`] is ignored.
-    pub fn sample(&mut self, status0: u8, now_ms: u64) -> Option<Drop> {
+    pub fn sample(&mut self, status0: u8, now_ms: u64, pc_power: bool) -> Option<Drop> {
         if status0 & (ACTIVITY | COMP) != 0 {
             return None;
         }
@@ -235,9 +237,10 @@ impl LevelDrop {
         }
         let probe = level < self.level && self.probes < PROBES_MAX;
         if probe
-            && self
-                .last_probe
-                .is_some_and(|at| now_ms.saturating_sub(at) < PROBE_GAP_MS)
+            && (!pc_power
+                || self
+                    .last_probe
+                    .is_some_and(|at| now_ms.saturating_sub(at) < PROBE_GAP_MS))
         {
             return None;
         }
@@ -652,7 +655,7 @@ mod tests {
     /// Feeds `status0` every 10 ms over `ms`; the times a probe was asked for.
     fn feed(drop: &mut LevelDrop, status0: u8, ms: core::ops::Range<u64>) -> usize {
         ms.step_by(10)
-            .filter(|now| matches!(drop.sample(status0, *now), Some(Drop::Probe(_))))
+            .filter(|now| matches!(drop.sample(status0, *now, true), Some(Drop::Probe(_))))
             .count()
     }
 
@@ -673,8 +676,8 @@ mod tests {
         assert_eq!(feed(&mut drop, 0, 12_000..13_000), 1);
         // The level before the drop comes with it.
         let mut drop = LevelDrop::new(0x13);
-        assert_eq!(drop.sample(0x12, 0), None);
-        assert_eq!(drop.sample(0x12, DROP_MS), Some(Drop::Probe(3)));
+        assert_eq!(drop.sample(0x12, 0, true), None);
+        assert_eq!(drop.sample(0x12, DROP_MS, true), Some(Drop::Probe(3)));
     }
 
     #[test]
@@ -682,11 +685,11 @@ mod tests {
         let mut drop = LevelDrop::new(0x13);
         for round in 0..u64::from(PROBES_MAX) + 3 {
             let at = round * 1_000;
-            assert_eq!(drop.sample(0x11, at), None);
-            assert_eq!(drop.sample(0x11, at + DROP_MS), Some(Drop::Low));
+            assert_eq!(drop.sample(0x11, at, true), None);
+            assert_eq!(drop.sample(0x11, at + DROP_MS, true), Some(Drop::Low));
             // Once, however long it stays.
             for ms in (at + DROP_MS + 10..at + 900).step_by(10) {
-                assert_eq!(drop.sample(0x11, ms), None);
+                assert_eq!(drop.sample(0x11, ms, true), None);
             }
             assert_eq!(feed(&mut drop, 0x13, at + 900..at + 990), 0);
         }
@@ -697,6 +700,38 @@ mod tests {
         {
             assert_eq!(second_rd(alone, level), second);
         }
+    }
+
+    /// r327: v0.9.2 restarted for ever on one charger, most likely cut off when
+    /// the CC opened. On its power alone no change of the level may open it.
+    #[test]
+    fn on_charger_power_alone_no_level_asks_for_a_release() {
+        for start in 0..=3u8 {
+            let mut drop = LevelDrop::new(start);
+            let (mut now, mut random) = (0, 0x2F6E_2B1Du32 ^ u32::from(start));
+            for _ in 0..20_000 {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let status0 = (random >> 24) as u8;
+                // Quiet most of the time, for 0-630 ms.
+                let status0 = if random >> 22 & 3 == 0 { status0 } else { status0 & BC_LVL };
+                for _ in 0..random >> 16 & 63 {
+                    now += 10;
+                    let asked = drop.sample(status0, now, false);
+                    assert!(!matches!(asked, Some(Drop::Probe(_))));
+                }
+            }
+        }
+        // The flipped plug is still told, it needs no release.
+        let mut drop = LevelDrop::new(3);
+        assert_eq!(drop.sample(1, 0, false), None);
+        assert_eq!(drop.sample(1, DROP_MS, false), Some(Drop::Low));
+        // A load still there when the PC comes is looked at then.
+        let mut drop = LevelDrop::new(3);
+        for now in 0..5_000 {
+            assert_eq!(drop.sample(2, now, false), None);
+        }
+        assert_eq!(drop.sample(2, 5_000, true), Some(Drop::Probe(3)));
+        assert_eq!(feed(&mut drop, 2, 5_001..9_000), 0);
     }
 
     #[test]
