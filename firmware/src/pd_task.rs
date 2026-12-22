@@ -827,6 +827,36 @@ pub fn external_pd() -> bool {
     EXTERNAL_PD.load(Ordering::Relaxed)
 }
 
+/// r326: the contract that device holds, as heard ([`publish_device`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DevicePd {
+    pub revision: u8,
+    /// mV and mA; `None`: its Request was not heard.
+    pub supply: Option<(u16, u16)>,
+}
+/// Revision, 0 = no contract; the supply as mV << 16 | mA, 0 = unknown.
+static DEVICE_REV: AtomicU8 = AtomicU8::new(0);
+static DEVICE_SUPPLY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn device_pd() -> Option<DevicePd> {
+    let revision = DEVICE_REV.load(Ordering::Relaxed);
+    let supply = DEVICE_SUPPLY.load(Ordering::Relaxed);
+    (revision != 0).then_some(DevicePd {
+        revision,
+        supply: (supply != 0).then_some(((supply >> 16) as u16, supply as u16)),
+    })
+}
+fn publish_device(contract: Option<fusb302_pd::pd_sniff::Contract>) {
+    use pd_protocol::pd_sniff::Supply;
+    let supply = match contract.map(|contract| contract.supply) {
+        Some(Supply::Fixed { mv, ma } | Supply::Pps { mv, ma } | Supply::Avs { mv, ma }) => {
+            mv.min(0xffff) << 16 | ma.min(0xffff)
+        }
+        Some(Supply::Raw) | None => 0,
+    };
+    DEVICE_SUPPLY.store(supply, Ordering::Relaxed);
+    DEVICE_REV.store(contract.map_or(0, |contract| contract.revision), Ordering::Relaxed);
+}
+
 fn reboot_now() -> ! {
     crate::pd_log(b"[pd] reboot to listen (legacy trigger)\r\n");
     cortex_m::asm::delay(192_000 * 50); // ~50 ms: the log line drains
@@ -1121,6 +1151,8 @@ struct SniffState {
     rp: Option<pd_protocol::pd_sniff::Rp>,
     /// r321: messages heard, for the auto passthrough's log lines.
     heard: u32,
+    /// r326: the device's contract.
+    contract: fusb302_pd::pd_sniff::ContractTracker,
 }
 
 impl SniffState {
@@ -1132,6 +1164,7 @@ impl SniffState {
             uncaptured: None,
             rp: None,
             heard: 0,
+            contract: fusb302_pd::pd_sniff::ContractTracker::new(),
         }
     }
 
@@ -1182,6 +1215,9 @@ impl SniffState {
             // then dropped).
             entry.supply = Some(supply);
         }
+        if frame.sop() == fusb302_pd::pd_rx::Sop::Partner {
+            self.contract.message(&entry);
+        }
         self.log.push(entry);
     }
 }
@@ -1221,6 +1257,7 @@ async fn sniff_loop(
 ) -> SniffEnd {
     const SNIFF_FULL_POLL: embassy_time::Duration = embassy_time::Duration::from_millis(10);
     let cc = Some(sniffer.selected());
+    publish_device(state.contract.current());
     publish_sniff(&state.log, cc, state.rp).await;
     let mut departure = fusb302_pd::pd_sniff::Departure::new();
     let mut next_check =
@@ -1281,6 +1318,7 @@ async fn sniff_loop(
                         EXTERNAL_PD.store(true, Ordering::Relaxed);
                     }
                     state.record(&frame);
+                    publish_device(state.contract.current());
                     if auto {
                         state.log_heard(frame.header());
                     }
@@ -1288,6 +1326,8 @@ async fn sniff_loop(
                 }
                 if let Some(load) = departure.sample(status0, now.as_millis()) {
                     EXTERNAL_PD.store(false, Ordering::Relaxed);
+                    state.contract.clear();
+                    publish_device(None);
                     if auto {
                         return if load == fusb302_pd::pd_sniff::Load::Open {
                             SniffEnd::DeviceGone
@@ -1299,6 +1339,13 @@ async fn sniff_loop(
             }
             Ok(None) => {}
             Err(error) => {
+                if matches!(
+                    error,
+                    fusb302_pd::sniffer::Error::Rx(fusb302_pd::service::Error::HardReset)
+                ) {
+                    state.contract.clear();
+                    publish_device(None);
+                }
                 if auto {
                     log_rx_stop(&error);
                 }
@@ -1393,6 +1440,8 @@ async fn sniff() {
     SNIFFING.store(true, Ordering::Relaxed);
     let mut state = SniffState::new();
     let _ = sniff_loop(&mut sniffer, &mut state, false).await;
+    // r326: deaf from here on, so nothing is known about the device.
+    publish_device(None);
     crate::pd_log(b"[pd] sniff stop\r\n");
     // Parked for good: any error ends the boot-chosen sniffer without
     // cleanup writes (kws-x1's semantics).
@@ -1705,6 +1754,8 @@ async fn auto_pass(
     SNIFFING.store(false, Ordering::Relaxed);
     AUTO_PASS.store(false, Ordering::Relaxed);
     EXTERNAL_PD.store(false, Ordering::Relaxed);
+    state.contract.clear();
+    publish_device(None);
     let mut d = [0u8; 64];
     let mut n = 0;
     n = push_bytes(&mut d, n, b"[pd] auto: end, Rd back on, heard=");

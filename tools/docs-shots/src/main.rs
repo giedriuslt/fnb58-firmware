@@ -330,4 +330,23 @@ fn main() {
     // 12. CAL: the calibration landing page.
     meter(5_103, 0);
     shoot(&out, "12-cal", &mut ui, Screen::Cal, |ui, lcd| block_on(ui.draw_cal(lcd)));
+
+    // 13. A device's own contract: OVERVIEW shows it, TRIGGER is closed.
+    reset();
+    pd::VIEW.phase.store(8, Relaxed);
+    pd::VIEW.contract.store(false, Relaxed);
+    pd::SNIFFING.store(true, Relaxed);
+    pd::AUTO_PASS.store(true, Relaxed);
+    pd::EXTERNAL_PD.store(true, Relaxed);
+    let device = |supply| {
+        pd::DEVICE.lock(|d| *d.borrow_mut() = Some(pd::DevicePd { revision: 3, supply }))
+    };
+    device(Some((20_000, 1_500)));
+    meter(19_902, 1_244);
+    peaks(20_051, 1_480, 29_410);
+    shoot(&out, "13-device-overview", &mut ui, Screen::Power, power);
+    let lock = |ui: &mut Ui, lcd: &mut Lcd| block_on(ui.draw_lock(lcd, 0));
+    shoot(&out, "14-device-trigger", &mut ui, Screen::Trigger, lock);
+    device(None);
+    shoot(&out, "15-device-unknown", &mut ui, Screen::Power, power);
 }

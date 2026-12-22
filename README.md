@@ -42,7 +42,8 @@ scriptable USB console.
 
 - **PD passthrough sniffer**: sits between a charger and a device without
   transmitting and shows their negotiation live. Switches on by itself when a
-  device is connected (SET > PD PASS forces it at boot).
+  device is connected (SET > PD PASS forces it at boot). OVERVIEW then shows
+  the device's contract, and TRIGGER is disabled until it is unplugged.
 - **Cable e-marker read** (identity, speed, current rating, alt modes).
   The read needs the cable plugged in so it talks on the tester's CC1. If
   it doesn't, the CABLE screen shows TURN CABLE OVER: flip the plug at the

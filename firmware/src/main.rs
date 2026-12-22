@@ -89,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r325",
+    None => b"r326",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -994,6 +994,11 @@ async fn main(spawner: Spawner) {
             INT_COUNT.fetch_add(1, Ordering::Relaxed);
         }
 
+        // r326: a device's own PD contract closes the trigger pages; decided
+        // before any of them draws.
+        if !pd_task::BUSY.load(Ordering::Relaxed) {
+            ui.draw_lock(&mut lcd, now_ms).await;
+        }
         // r113: the PD screen renders the engine view; the session runs
         // in its own task on the shared bus. r172: gated on BUSY, not
         // SESSION_ACTIVE — a persistent contract keeps SESSION_ACTIVE true
@@ -1224,6 +1229,7 @@ async fn main(spawner: Spawner) {
                 lcd.capture_n = 0;
                 lcd.fill(0x0000).await; // BLACK (ui.rs's palette const)
                 ui.draw_chrome(&mut lcd, ui.screen).await;
+                ui.draw_lock(&mut lcd, now_ms).await;
                 match ui.screen {
                     Screen::Power => {
                         // The meter block's exact conversion (r221), from

@@ -387,6 +387,16 @@ pub static DP_MV: AtomicU16 = AtomicU16::new(0);
 pub static DM_MV: AtomicU16 = AtomicU16::new(0);
 /// 0 Off, 1 Releasing, 2 Entering, 3 Active (fixed), 4 Failed,
 /// 5 Stepping (continuous), 6 Exiting (leaving continuous).
+pub static UFCS_SET_MV: AtomicU16 = AtomicU16::new(0);
+pub static UFCS_MIN_MV: AtomicU16 = AtomicU16::new(0);
+pub static UFCS_MAX_MV: AtomicU16 = AtomicU16::new(0);
+pub static UFCS_MAX_MA: AtomicU16 = AtomicU16::new(0);
+pub static UFCS_MODES: AtomicU8 = AtomicU8::new(0);
+pub static UFCS_TARGET: AtomicU16 = AtomicU16::new(9000);
+pub static UFCS_SET_MA: AtomicU16 = AtomicU16::new(0);
+pub const STATE_UFCS: u8 = 11;
+pub const MODE_UFCS: u8 = 5;
+pub static UFCS_NOTE: AtomicU8 = AtomicU8::new(0);
 pub static STATE: AtomicU8 = AtomicU8::new(0);
 /// 0 none, 1 Waiting, 2 Followed, 3 Ignored.
 pub static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -587,6 +597,27 @@ pub mod pd_task {
     pub static SNIFF_WAITING: AtomicU8 = AtomicU8::new(0);
     pub const WAIT_NO_SOURCE: u8 = 1;
     pub const WAIT_NO_VBUS: u8 = 2;
+    pub static REQUEST_DECLINED: AtomicBool = AtomicBool::new(false);
+    pub static LISTENING: AtomicBool = AtomicBool::new(false);
+    pub static FLIP_PLUG: AtomicBool = AtomicBool::new(false);
+    pub static AUTO_PASS: AtomicBool = AtomicBool::new(false);
+    pub fn auto_passthrough() -> bool {
+        AUTO_PASS.load(Ordering::Relaxed)
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct DevicePd {
+        pub revision: u8,
+        pub supply: Option<(u16, u16)>,
+    }
+    pub static DEVICE: BMutex<CriticalSectionRawMutex, RefCell<Option<DevicePd>>> =
+        BMutex::new(RefCell::new(None));
+    pub static EXTERNAL_PD: AtomicBool = AtomicBool::new(false);
+    pub fn external_pd() -> bool {
+        EXTERNAL_PD.load(Ordering::Relaxed)
+    }
+    pub fn device_pd() -> Option<DevicePd> {
+        DEVICE.lock(|device| *device.borrow())
+    }
     pub fn sink_off() -> bool {
         SNIFFING.load(Ordering::Relaxed) || SNIFF_WAITING.load(Ordering::Relaxed) != 0
     }

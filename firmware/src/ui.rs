@@ -507,6 +507,12 @@ pub struct Ui {
     sniff_drawn: u16,
     /// r325: the flipped-plug tag is in the title bar.
     flip_drawn: bool,
+    /// r326: a device holds its own PD contract: the trigger pages show
+    /// that instead ([`Ui::draw_lock`]). Since when its PD talk is heard,
+    /// and the contract line on the panel.
+    locked: bool,
+    lock_since: Option<u32>,
+    lock_drawn: Option<[u8; 24]>,
     /// r238: the cable page — the browse mode (OK-gated sections, the
     /// r222 directive), the section on view, and the two draw gates (the
     /// static passthrough notice; the live state tuple).
@@ -803,23 +809,25 @@ fn protocol_badge() -> ([u8; 24], u16) {
     let view = &crate::pd_task::VIEW;
     let phase = view.phase.load(Ordering::Relaxed);
     let mut b = [0u8; 24];
-    let mut n = 0;
+    // r326: a device's own contract, heard in passthrough, reads like one of
+    // the meter's. Its Request not heard: no numbers.
+    if let Some(device) = crate::pd_task::device_pd() {
+        return match device.supply {
+            Some((mv, ma)) => (pd_text(device.revision, mv, ma), GREEN),
+            None => {
+                set(&mut b, b"PD DEVICE");
+                (b, RULE)
+            }
+        };
+    }
     match phase {
         11 => {
-            // Contracted: "PD <rev>.0 <mv>V <ma>A".
-            n = push_bytes(&mut b, n, b"PD ");
-            let rev = view.peer_rev.load(Ordering::Relaxed);
-            if (1..=3).contains(&rev) {
-                n = push_byte(&mut b, n, b'0' + rev);
-                n = push_bytes(&mut b, n, b".0 ");
-            } else {
-                n = push_bytes(&mut b, n, b"   ");
-            }
-            n = fixed(&mut b, n, u32::from(view.selected_mv.load(Ordering::Relaxed)), 3);
-            n = push_bytes(&mut b, n, b"V ");
-            n = fixed(&mut b, n, u32::from(view.selected_ma.load(Ordering::Relaxed)), 3);
-            n = push_bytes(&mut b, n, b"A");
-            b[n] = 0;
+            // Contracted.
+            let b = pd_text(
+                view.peer_rev.load(Ordering::Relaxed),
+                view.selected_mv.load(Ordering::Relaxed),
+                view.selected_ma.load(Ordering::Relaxed),
+            );
             (b, GREEN)
         }
         2 => {
@@ -841,6 +849,24 @@ fn protocol_badge() -> ([u8; 24], u16) {
             (b, RULE)
         }
     }
+}
+
+/// "PD <rev>.0 <mv>V <ma>A".
+fn pd_text(rev: u8, mv: u16, ma: u16) -> [u8; 24] {
+    let mut b = [0u8; 24];
+    let mut n = push_bytes(&mut b, 0, b"PD ");
+    if (1..=3).contains(&rev) {
+        n = push_byte(&mut b, n, b'0' + rev);
+        n = push_bytes(&mut b, n, b".0 ");
+    } else {
+        n = push_bytes(&mut b, n, b"   ");
+    }
+    n = fixed(&mut b, n, u32::from(mv), 3);
+    n = push_bytes(&mut b, n, b"V ");
+    n = fixed(&mut b, n, u32::from(ma), 3);
+    n = push_bytes(&mut b, n, b"A");
+    b[n] = 0;
+    b
 }
 
 /// Copy `s` NUL-terminated into `b` (the caller returns the array by
@@ -895,6 +921,9 @@ impl Ui {
             profiles_drawn: (true, usize::MAX, 0, 0, false),
             sniff_drawn: u16::MAX,
             flip_drawn: false,
+            locked: false,
+            lock_since: None,
+            lock_drawn: None,
             cable_browse: false,
             cable_page: 0,
             cable_notice: false,
@@ -947,6 +976,16 @@ impl Ui {
     /// the voltage, OK selects it (re-request), BACK returns to screen
     /// navigation. Only glyphs from lcd.rs FONT_CHARS (no '<'/'>'!).
     pub fn on_press(&mut self, i: usize) -> Press {
+        // r326: nothing to trigger, only navigation.
+        if self.closed() {
+            self.trig_pick = false;
+            if i == buttons::OK {
+                return Press::None;
+            }
+            if self.screen != Screen::Trigger {
+                return Press::Switch(Screen::Trigger);
+            }
+        }
         // r261: the TRIGGER picker (the settings page's OK-gated row
         // cursor): OK enters the cursor, LEFT/RIGHT move it, OK opens the
         // highlighted protocol's page, BACK leaves the cursor. Unfocused
@@ -1438,6 +1477,7 @@ impl Ui {
     /// enter()'s navigation/selection/wizard side effects: a 'shot'
     /// must never exit a selection mode or abandon the wizard.
     pub fn force_repaint(&mut self) {
+        self.lock_drawn = None;
         self.pd_phase = 0xFF;
         self.pd_mv = 0xFFFF;
         self.pd_ma = 0xFFFF;
@@ -1557,6 +1597,61 @@ impl Ui {
         } else if self.screen == Screen::Settings {
             Self::draw_build(lcd).await;
         }
+    }
+
+    /// r326: the open page is a trigger page and closed ([`Ui::draw_lock`]).
+    fn closed(&self) -> bool {
+        self.locked && (self.screen == Screen::Trigger || protocol_of(self.screen).is_some())
+    }
+
+    /// r326: while a device holds its own PD contract, TRIGGER and the pages
+    /// it opens say so. Their draws and OK are off until the device leaves,
+    /// then the open page comes back unfocused. The body is only repainted
+    /// once the contract is made (or after 1 s of PD without one), not in the
+    /// middle of the negotiation; a new contract redraws its one line.
+    pub async fn draw_lock(&mut self, lcd: &mut Lcd, now_ms: u32) {
+        let device = crate::pd_task::device_pd();
+        // A stopped boot sniffer would never see the device leave.
+        let stopped = crate::pd_task::SNIFF_STOPPED.load(core::sync::atomic::Ordering::Relaxed);
+        let locked = if crate::pd_task::external_pd() && !stopped {
+            let since = *self.lock_since.get_or_insert(now_ms);
+            self.locked || device.is_some() || now_ms.wrapping_sub(since) >= 1_000
+        } else {
+            self.lock_since = None;
+            false
+        };
+        if locked != self.locked {
+            let closed = self.closed();
+            self.locked = locked;
+            self.lock_drawn = None;
+            if closed || self.closed() {
+                self.trig_pick = false;
+                self.profiles_edit = false;
+                self.pps_focus = None;
+                self.avs_focus = false;
+                self.selecting = false;
+                self.force_repaint();
+                lcd.fill_window(0, 30, 319, HINT_Y - 1, BLACK).await;
+                self.draw_hint(lcd).await;
+            }
+        }
+        if !self.closed() {
+            return;
+        }
+        let line = match device.and_then(|device| Some((device.revision, device.supply?))) {
+            Some((revision, (mv, ma))) => pd_text(revision, mv, ma),
+            None => [0; 24],
+        };
+        if self.lock_drawn == Some(line) {
+            return;
+        }
+        if self.lock_drawn.is_none() {
+            text(lcd, 88, 62, b"DISABLED", 3, ORANGE).await;
+            text(lcd, 64, 100, b"DEVICE CONNECTED", 2, WHITE).await;
+            text(lcd, 91, 170, b"UNPLUG THE DEVICE FIRST", 1, GRAY).await;
+        }
+        field(lcd, 34, 134, &line, 21, false, 2, GREEN).await;
+        self.lock_drawn = Some(line);
     }
 
     /// Switch screens: full clear, title and static chrome. Any switch
@@ -1680,6 +1775,8 @@ impl Ui {
         let hint: &[u8] = match self.screen {
             // r289: the PD-ACTIVE child window's choice.
             _ if self.pd_modal => b"OK:REBOOT BK:NO",
+            _ if self.closed() && self.screen == Screen::Trigger => b"< > SCRN",
+            _ if self.closed() => b"BK:MENU",
             // r224: the overview's gestures (LR navigates, OK resets the
             // session peaks — kws-x1's hold-OK reset without long-press).
             Screen::Power => b"< > SCRN OK:RST",
@@ -1814,6 +1911,9 @@ impl Ui {
     /// failure/follow verdict on a status row. The DP/DM/VBUS numbers
     /// moved to the lines and ripple screens (r225/r228).
     pub async fn draw_qc(&mut self, lcd: &mut Lcd) {
+        if self.locked {
+            return;
+        }
         use core::sync::atomic::Ordering;
         let state = crate::qc_task::STATE.load(Ordering::Relaxed);
         let outcome = crate::qc_task::OUTCOME.load(Ordering::Relaxed);
@@ -1932,6 +2032,9 @@ impl Ui {
     /// right-aligned with a scale-1 formula but drawn at scale 2, so
     /// ACTIVE ran to x=348 on a 320-px screen.
     pub async fn draw_qc3(&mut self, lcd: &mut Lcd) {
+        if self.locked {
+            return;
+        }
         use core::sync::atomic::Ordering;
         let state = crate::qc_task::STATE.load(Ordering::Relaxed);
         let failure = crate::qc_task::FAILURE.load(Ordering::Relaxed);
@@ -2060,6 +2163,9 @@ impl Ui {
     /// own target (qc_task::AFC_SET_MV), not on the frame: LEFT/RIGHT may
     /// move the pending request while a session holds another.
     pub async fn draw_afc(&mut self, lcd: &mut Lcd) {
+        if self.locked {
+            return;
+        }
         use core::sync::atomic::Ordering;
         let state = crate::qc_task::STATE.load(Ordering::Relaxed);
         let outcome = crate::qc_task::OUTCOME.load(Ordering::Relaxed);
@@ -2277,6 +2383,9 @@ impl Ui {
     /// cleared only when it opens, a change redraws its own field in
     /// place - adjusting used to clear and repaint the whole page.
     pub async fn draw_fcp(&mut self, lcd: &mut Lcd) {
+        if self.locked {
+            return;
+        }
         use core::sync::atomic::Ordering;
         use crate::qc_task as q;
         let state = q::STATE.load(Ordering::Relaxed);
@@ -2403,6 +2512,9 @@ impl Ui {
     /// to FCP is named on the status row and the HELD card.
     /// r314: per-field redraw, as draw_fcp.
     pub async fn draw_scp(&mut self, lcd: &mut Lcd) {
+        if self.locked {
+            return;
+        }
         use core::sync::atomic::Ordering;
         use crate::qc_task as q;
         let state = q::STATE.load(Ordering::Relaxed);
@@ -2509,6 +2621,9 @@ impl Ui {
     /// confirmed with Power_Ready; the status row names the phase, a
     /// failure, a refusal and the VBUS verdict.
     pub async fn draw_ufcs(&mut self, lcd: &mut Lcd) {
+        if self.locked {
+            return;
+        }
         use core::sync::atomic::Ordering;
         use crate::qc_task as q;
         let state = q::STATE.load(Ordering::Relaxed);
@@ -3741,6 +3856,9 @@ impl Ui {
     /// the previewed row framed while editing. Before any caps the page
     /// only shows the notice. Redraws on the state identity.
     pub async fn draw_profiles(&mut self, lcd: &mut Lcd) {
+        if self.locked {
+            return;
+        }
         use core::sync::atomic::Ordering;
         let n = crate::pd_task::CAPS_N.load(Ordering::Relaxed);
         // r286: the stored-target boot opened this page in edit mode; the
@@ -4265,6 +4383,9 @@ impl Ui {
     /// framed in yellow while the cursor is open, the remembered row
     /// marked in gray otherwise.
     pub async fn draw_trigger(&mut self, lcd: &mut Lcd) {
+        if self.locked {
+            return;
+        }
         let facts = trigger_facts();
         let mut statuses = [0u8; Protocol::ALL.len()];
         for (slot, protocol) in statuses.iter_mut().zip(Protocol::ALL) {
@@ -4325,6 +4446,9 @@ impl Ui {
     /// r315: bench-verified on an AVS charger (VBUS follows 9-20 V in
     /// 100 mV steps), so the page no longer carries the UNTESTED note.
     pub async fn draw_avs(&mut self, lcd: &mut Lcd, view: &View) {
+        if self.locked {
+            return;
+        }
         use core::sync::atomic::Ordering;
         let (ranges, n) = avs_ranges();
         let ranges = &ranges[..n];
@@ -4447,6 +4571,9 @@ impl Ui {
     }
 
     pub async fn draw_pd(&mut self, lcd: &mut Lcd, view: &View) {
+        if self.locked {
+            return;
+        }
         use core::sync::atomic::Ordering;
         let n = crate::pd_task::PPS_N.load(Ordering::Relaxed);
         let sel_mv = view.selected_mv.load(Ordering::Relaxed);

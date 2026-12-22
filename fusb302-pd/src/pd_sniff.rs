@@ -327,9 +327,156 @@ pub fn orientation(status0: [u8; 2]) -> Option<u8> {
     }
 }
 
+/// fnb58 r326: the contract a device made with the charger, from the messages
+/// heard: its Request, then the source's Accept and PS_RDY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contract {
+    /// `Raw`: a contract whose Request was not heard or not decoded.
+    pub supply: Supply,
+    /// The source's PD revision, 1..=3.
+    pub revision: u8,
+}
+
+#[derive(Debug, Default)]
+pub struct ContractTracker {
+    requested: Option<Supply>,
+    accepted: bool,
+    current: Option<Contract>,
+}
+
+impl ContractTracker {
+    pub const fn new() -> Self {
+        Self { requested: None, accepted: false, current: None }
+    }
+    pub fn current(&self) -> Option<Contract> {
+        self.current
+    }
+    /// A Hard Reset, or the device or the source left.
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+    /// One SOP message, decoded.
+    pub fn message(&mut self, entry: &Entry) {
+        use crate::header::control;
+        let header = entry.header;
+        if let Some(supply) = entry.supply {
+            self.requested = Some(supply);
+            self.accepted = false;
+            return;
+        }
+        if header & (header::EXTENDED | header::OBJECT_COUNT) != 0
+            || header & header::POWER_ROLE == 0
+        {
+            return;
+        }
+        match header & header::MESSAGE_TYPE {
+            control::ACCEPT => self.accepted = true,
+            control::REJECT | control::WAIT | control::SOFT_RESET => {
+                self.requested = None;
+                self.accepted = false;
+            }
+            control::PS_RDY if core::mem::take(&mut self.accepted) => {
+                // Without a Request: one that was missed, unless a contract
+                // is known (then e.g. a VCONN swap).
+                let supply = match (self.requested.take(), self.current) {
+                    (Some(supply), _) => supply,
+                    (None, None) => Supply::Raw,
+                    (None, Some(_)) => return,
+                };
+                let revision = (header >> 6 & 3) as u8 + 1;
+                self.current = Some(Contract { supply, revision: revision.min(3) });
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bench charger's offer: 5/9/15/20 V and PPS 5-11 V 3 A.
+    const OFFER: [u32; 5] = [
+        100 << 10 | 300,
+        180 << 10 | 300,
+        300 << 10 | 200,
+        400 << 10 | 150,
+        0xc8dc_323c,
+    ];
+    /// Headers as in the r322/r325 bench logs.
+    fn request(tracker: &mut ContractTracker, rdo: u32, caps: &[u32]) {
+        tracker.message(&Entry::classify(0x1082, &rdo.to_le_bytes(), caps));
+    }
+    fn control(tracker: &mut ContractTracker, header: u16) {
+        tracker.message(&Entry::classify(header, &[], &OFFER));
+    }
+    const ACCEPT: u16 = 0x07a3;
+    const PS_RDY: u16 = 0x09a6;
+    const FIXED_20V: u32 = 4 << 28 | 150 << 10 | 150;
+    fn pps(mv: u32) -> u32 {
+        5 << 28 | (mv / 20) << 9 | 60
+    }
+
+    #[test]
+    fn a_contract_needs_request_accept_and_ps_rdy() {
+        let mut tracker = ContractTracker::new();
+        request(&mut tracker, FIXED_20V, &OFFER);
+        assert_eq!(tracker.current(), None);
+        control(&mut tracker, 0x0041); // GoodCRC in between
+        control(&mut tracker, ACCEPT);
+        assert_eq!(tracker.current(), None);
+        control(&mut tracker, PS_RDY);
+        let fixed = Some(Contract { supply: Supply::Fixed { mv: 20_000, ma: 1_500 }, revision: 3 });
+        assert_eq!(tracker.current(), fixed);
+        // Rejected, told to wait, or not answered yet: the old one holds.
+        for answer in [0x07a4, 0x07ac] {
+            request(&mut tracker, pps(11_000), &OFFER);
+            assert_eq!(tracker.current(), fixed);
+            control(&mut tracker, answer);
+            control(&mut tracker, PS_RDY);
+            assert_eq!(tracker.current(), fixed);
+        }
+        // The iron's PPS, then the phone's steps.
+        for mv in [11_000, 8_460, 8_480] {
+            request(&mut tracker, pps(mv), &OFFER);
+            control(&mut tracker, ACCEPT);
+            control(&mut tracker, PS_RDY);
+            assert_eq!(tracker.current().unwrap().supply, Supply::Pps { mv, ma: 3_000 });
+        }
+        tracker.clear();
+        assert_eq!(tracker.current(), None);
+        control(&mut tracker, PS_RDY);
+        assert_eq!(tracker.current(), None);
+    }
+
+    #[test]
+    fn a_contract_without_its_request_has_no_numbers() {
+        // The Request was missed (r322 log, 20:16:46), or the offer was.
+        let raw = Some(Contract { supply: Supply::Raw, revision: 3 });
+        let mut tracker = ContractTracker::new();
+        control(&mut tracker, ACCEPT);
+        control(&mut tracker, PS_RDY);
+        assert_eq!(tracker.current(), raw);
+        let mut tracker = ContractTracker::new();
+        request(&mut tracker, FIXED_20V, &[]);
+        control(&mut tracker, ACCEPT);
+        control(&mut tracker, PS_RDY);
+        assert_eq!(tracker.current(), raw);
+        // An Accept and PS_RDY for something else keep a known contract.
+        request(&mut tracker, FIXED_20V, &OFFER);
+        control(&mut tracker, ACCEPT);
+        control(&mut tracker, PS_RDY);
+        let known = tracker.current();
+        assert_ne!(known, raw);
+        control(&mut tracker, ACCEPT);
+        control(&mut tracker, PS_RDY);
+        assert_eq!(tracker.current(), known);
+        // The device's own Accept / PS_RDY are not the source's.
+        let mut tracker = ContractTracker::new();
+        control(&mut tracker, ACCEPT & !0x100);
+        control(&mut tracker, PS_RDY & !0x100);
+        assert_eq!(tracker.current(), None);
+    }
 
     #[test]
     fn only_sop_frames_of_a_power_sink_prove_a_device() {

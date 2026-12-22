@@ -50,6 +50,8 @@ pub mod control {
     pub const GOOD_CRC: u16 = 0x01;
     pub const ACCEPT: u16 = 0x03;
     pub const REJECT: u16 = 0x04;
+    pub const PS_RDY: u16 = 0x06;
+    pub const WAIT: u16 = 0x0c;
     pub const SOFT_RESET: u16 = 0x0d;
     pub const NOT_SUPPORTED: u16 = 0x10;
     pub const GET_STATUS: u16 = 0x12;

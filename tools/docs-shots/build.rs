@@ -1,6 +1,6 @@
 fn main() {
     let src = std::fs::read_to_string("../../firmware/src/main.rs").unwrap();
-    let head = "const BUILD: &[u8] = b\"";
+    let head = "None => b\"";
     let a = src.find(head).expect("BUILD") + head.len();
     let b = a + src[a..].find('"').unwrap();
     let out = std::env::var("OUT_DIR").unwrap();

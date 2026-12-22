@@ -325,7 +325,7 @@ A read of a real e-marker is not bench-verified yet.
 
 ### PD passthrough sniffer
 
-**Automatic (r319-r325; r325 is not bench-verified yet).** The normal
+**Automatic (r319-r326; r326 is not bench-verified yet).** The normal
 boot listens with Rd on and never transmits. Three things make the meter take
 its Rd off and look for a device's Rd on the CC:
 
@@ -363,6 +363,13 @@ charger leaves, even if the device never talks PD:
 - **FLIP PLUG** (r325) is in the title bar of every screen (not in PC-link mode)
   and stays until the CC has read otherwise for 250 ms or the meter lets a
   device's PD through. The phone's own messages on the other CC do not end it.
+- **The device's contract** (r326): its Request, the source's Accept and PS_RDY.
+  OVERVIEW's PROTOCOL strip shows it like the meter's own (`PD 3.0 9.000V
+  3.000A`), a PPS device's every step included; `PD DEVICE` when the Request was
+  not heard. A Hard Reset, the device or the charger leaving clears it; a Reject
+  or Wait keeps the old one. Meanwhile TRIGGER and every page it opens show
+  **DISABLED / DEVICE CONNECTED** and the contract, OK does nothing there. A
+  device that never talks PD leaves the pages as they were.
 - After a probe the load must look like one Rd: the level the meter's Rd alone
   gave, or level 2/3 and higher than before. Otherwise Rd goes back on
   (`cc=low`). A device's message still releases Rd. A device under a
