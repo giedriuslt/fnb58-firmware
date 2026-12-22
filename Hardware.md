@@ -325,7 +325,7 @@ A read of a real e-marker is not bench-verified yet.
 
 ### PD passthrough sniffer
 
-**Automatic (r319-r326; r326 is not bench-verified yet).** The normal
+**Automatic (r319-r326, bench-verified with an iron and a phone).** The normal
 boot listens with Rd on and never transmits. Three things make the meter take
 its Rd off and look for a device's Rd on the CC:
 
