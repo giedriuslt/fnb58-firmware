@@ -1945,15 +1945,7 @@ async fn listen() {
                         probe_due = auto_pass(sniffer, &mut state, contract).await;
                         continue 'attach;
                     }
-                    Release::Restored => {
-                        // r321: the receiver is deaf after this (no offer, no
-                        // Hard Reset): start it again, Rd stays on. What was
-                        // heard so far and the wake below are kept.
-                        match listen_attempt(true).await {
-                            Listen::Started(restarted) => sniffer = restarted,
-                            Listen::NoSource(_) | Listen::Fail => continue 'attach,
-                        }
-                    }
+                    Release::Restored => {}
                     Release::Detach => {
                         Timer::after_millis(WAKE_RELEASE_MS).await;
                         continue 'attach;

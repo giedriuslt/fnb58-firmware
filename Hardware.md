@@ -325,7 +325,7 @@ A read of a real e-marker is not bench-verified yet.
 
 ### PD passthrough sniffer
 
-**Automatic (r319-r321; the r321 fix is not bench-verified yet).** The normal
+**Automatic (r319-r322; the r322 fix is not bench-verified yet).** The normal
 boot listens with Rd on and never transmits. Three things make the meter take
 its Rd off and look for a device's Rd on the CC:
 
@@ -345,16 +345,18 @@ charger leaves, even if the device never talks PD:
 - Without giving up the CPU it checks the released CC: two equal quiet STATUS0
   samples, so Rd is off for ~3 ms (calculated for 100 kHz I2C; ~7 ms at worst,
   with traffic on the line; the r320 bench log shows 4.7-5.5 ms). No device
-  Rd: Rd goes back on and the receiver is started again (r321), because the
-  FUSB302 hears nothing more after its CC went open and Rd came back: with r320
-  every attach probe left it deaf, a PD iron reached 20 V and PD SNIFF showed
-  no message. The cause inside the PHY is unknown. Only after a device's message, an open CC with VBUS above 5.5 V
+  Rd: Rd goes back on and the listener continues. Only after a device's message, an open CC with VBUS above 5.5 V
   keeps Rd off for 400 ms, so the charger ends the old contract.
 - **PD SNIFF** shows the messages, the offer heard before the switch included.
   PROFILES and CABLE show **PASSTHROUGH: SINK OFF**. PD requests (pages and
   console) are refused, never queued. Once the device talks PD (or VBUS was
   already raised) the D+/D- triggers answer **PD BUSY**, and one already running
   lets go of the lines.
+- **A received Hard Reset leaves the FUSB302 deaf until RESET.PD_RESET** (r322,
+  every receiver start writes it). Seen with r320 and a PD iron: its first Hard
+  Reset was noticed, after it no message at all, while the CC levels and the
+  configuration read fine; power switching, RX_FLUSH, an MCU reset and an app
+  update did not help. A sink session (which writes PD_RESET) did.
 - A Hard Reset, an overrun or another receive error restarts the receiver with
   Rd off; after five in a row the meter goes back to listening.
 - CC open for 30 ms (device gone): Rd stays off for 400 ms, so the charger
