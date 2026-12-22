@@ -89,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r318",
+    None => b"r319",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -507,6 +507,14 @@ async fn main(spawner: Spawner) {
                 sink_booting = true;
             } else {
                 spawner.spawn(pd_task::run().expect("one pd task"));
+                // r319: the listener's receiver up first (~25 ms), as the
+                // passthrough sniffer above.
+                let wait_from = embassy_time::Instant::now();
+                while !pd_task::LISTEN_FIRST.load(Ordering::Acquire)
+                    && wait_from.elapsed().as_millis() < 100
+                {
+                    Timer::after_millis(1).await;
+                }
             }
         }
     }
@@ -1416,6 +1424,9 @@ async fn main(spawner: Spawner) {
                             | Screen::Scp
                             | Screen::Ufcs
                     ) && pd_task::blocks_legacy()
+                        // r319: a device's own PD contract is not ours to
+                        // end by a reboot: the QC task refuses (PD BUSY).
+                        && !pd_task::external_pd()
                     {
                         ui.pd_modal = true;
                         ui.pd_modal_drawn = false;

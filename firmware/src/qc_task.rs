@@ -559,6 +559,17 @@ pub async fn run() {
         }
         let vbus_mv = u32::from(VBUS_MV.load(Ordering::Relaxed));
 
+        // r319: a device negotiates PD through the meter (passthrough): a
+        // running legacy trigger lets go of D+/D- at once.
+        if !matches!(state, State::Off) && crate::pd_task::external_pd() {
+            if crate::ufcs_phy::claimed() {
+                crate::ufcs_phy::release();
+            }
+            release_lines_logged();
+            FAILURE.store(6, Ordering::Relaxed); // PD BUSY
+            STATE.store(STATE_FAILED, Ordering::Relaxed);
+            state = State::Off;
+        }
         state = update(state, now, request, commit, dp_mv, dm_mv, vbus_mv);
         UFCS_EXCHANGE.store(
             matches!(&state, State::Ufcs(u) if u.exchanging()),

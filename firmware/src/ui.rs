@@ -728,6 +728,15 @@ fn fixed(buf: &mut [u8], mut n: usize, v: u32, dec: usize) -> usize {
     n
 }
 
+/// r319: how to get the sink back, under "PASSTHROUGH: SINK OFF".
+fn passthrough_note() -> &'static [u8] {
+    if crate::pd_task::auto_passthrough() {
+        b"UNPLUG THE DEVICE FIRST"
+    } else {
+        b"SET: PD PASS OFF"
+    }
+}
+
 /// r224: the protocol strip's badge and accent (kws-x1's
 /// protocol_badge): the QC/AFC trigger supersedes the PD baseline while
 /// its session is live (STATE Active/Stepping); a PD contract shows the
@@ -3744,7 +3753,7 @@ impl Ui {
             // kws-x1 HIDES the sink pages in passthrough (the meter never
             // negotiates); fnb58's flat screen list shows the notice.
             text(lcd, 76, 100, b"PASSTHROUGH: SINK OFF", 2, GRAY).await;
-            text(lcd, 100, 130, b"SET: PD PASS OFF", 1, GRAY).await;
+            text(lcd, 100, 130, passthrough_note(), 1, GRAY).await;
             self.draw_hint(lcd).await;
             return;
         }
@@ -3964,7 +3973,7 @@ impl Ui {
                 self.cable_ident = None;
                 lcd.fill_window(0, 32, 319, 210, BLACK).await;
                 text(lcd, 76, 100, b"PASSTHROUGH: SINK OFF", 2, GRAY).await;
-                text(lcd, 100, 130, b"SET: PD PASS OFF", 1, GRAY).await;
+                text(lcd, 100, 130, passthrough_note(), 1, GRAY).await;
                 self.draw_hint(lcd).await;
             }
             return;
@@ -4037,7 +4046,11 @@ impl Ui {
             let stored = crate::settings::passthrough();
             // r267: waiting for a source/device with Rd off (0xFFFB/C).
             let waiting = crate::pd_task::SNIFF_WAITING.load(Ordering::Relaxed);
+            // r319: the boot listener switches over by itself (0xFFFA).
+            let auto = waiting == 0
+                && crate::pd_task::LISTENING.load(Ordering::Relaxed);
             let tag = match waiting {
+                0 if auto => 0xFFFA,
                 0 if stored => 0xFFFD,
                 0 => 0xFFFE,
                 crate::pd_task::WAIT_NO_SOURCE => 0xFFFC,
@@ -4052,6 +4065,9 @@ impl Ui {
                 } else if waiting != 0 {
                     text(lcd, 60, 92, b"SNIFF WAIT DEVICE", 2, YELLOW).await;
                     text(lcd, 76, 122, b"RD OFF - PLUG DEVICE", 1, GRAY).await;
+                } else if auto {
+                    text(lcd, 52, 92, b"WAITING FOR DEVICE", 2, GRAY).await;
+                    text(lcd, 76, 122, b"AUTO: CHARGER + DEVICE", 1, GRAY).await;
                 } else if stored {
                     text(lcd, 84, 92, b"SNIFFER IDLE", 2, GRAY).await;
                     text(lcd, 76, 122, b"REBOOT: CHARGER+DEVICE", 1, GRAY).await;

@@ -3,6 +3,9 @@
 //! fnb58 r282: or from the power-on set with Rd on (SWITCHES0=PDWN1|PDWN2),
 //! the boot offer listener; the pull-downs then stay on in every write.
 //!
+//! fnb58 r319: that listener can drop its Rd and put it back while receiving
+//! (`release_pulldowns`/`restore_pulldowns`): one SWITCHES0 write each, no flush.
+//!
 //! Write allowlist: POWER 07/09, SWITCHES0 04/08 (measure CC1/CC2; no Rd, Rp or
 //! VCONN), one CONTROL1 RX_FLUSH. SWITCHES1 (AUTO_CRC, TXCC), CONTROL0
 //! (TX_START), CONTROL2 (TOGGLE), CONTROL3 (Hard Reset), RESET, MEASURE, the masks
@@ -258,6 +261,12 @@ impl Sniffer {
     }
 }
 
+/// fnb58 r319: [`ActiveSniffer::cc_load`] takes at most this many STATUS0
+/// samples, [`LOAD_SAMPLE_US`] apart, and wants two equal quiet ones in a row.
+/// At 100 kHz I2C (~0.4 ms per read) that is ~5.5 ms at worst, ~2 ms usually.
+pub const LOAD_SAMPLES: usize = 6;
+pub const LOAD_SAMPLE_US: u32 = 500;
+
 /// A started sniffer, listening on `selected`. Any error or cancellation of
 /// `poll`/`check` stops it for good.
 pub struct ActiveSniffer {
@@ -327,5 +336,226 @@ impl ActiveSniffer {
         }
         self.stopped = false;
         Ok(())
+    }
+    /// fnb58 r319: remove this port's Rd while the receiver keeps running (no
+    /// new orientation, no flush). [`Self::check`] expects the new set from
+    /// here on.
+    pub async fn release_pulldowns<B: I2c>(&mut self, bus: &mut B) -> Result<(), Error<B::Error>> {
+        self.pulldowns(bus, 0).await
+    }
+    /// fnb58 r319: put Rd back on both CCs, again without touching the receiver.
+    pub async fn restore_pulldowns<B: I2c>(&mut self, bus: &mut B) -> Result<(), Error<B::Error>> {
+        self.pulldowns(bus, switches0::PDWN1 | switches0::PDWN2)
+            .await
+    }
+    async fn pulldowns<B: I2c>(&mut self, bus: &mut B, rd: u8) -> Result<(), Error<B::Error>> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        self.stopped = true;
+        let mut baseline = self.baseline;
+        baseline[1] = baseline[1] & !(switches0::PDWN1 | switches0::PDWN2) | rd;
+        let switches = listening(baseline, self.selected)[1];
+        pd_cc::write_checked(bus, ConfigRegister::Switches0, switches)
+            .await
+            .map_err(Error::Config)?;
+        self.baseline = baseline;
+        self.stopped = false;
+        Ok(())
+    }
+    /// fnb58 r319: what loads the listened CC, meaningful with this port's Rd
+    /// released. `None`: no two equal quiet samples in a row.
+    pub async fn cc_load<B: I2c, D: DelayNs>(
+        &mut self,
+        bus: &mut B,
+        delay: &mut D,
+    ) -> Result<Option<pd_sniff::Load>, Error<B::Error>> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        self.stopped = true;
+        let mut last = None;
+        for _ in 0..LOAD_SAMPLES {
+            delay.delay_us(LOAD_SAMPLE_US).await;
+            let load = pd_sniff::load(read(bus, STATUS0).await?);
+            if load.is_some() && load == last {
+                self.stopped = false;
+                return Ok(load);
+            }
+            last = load;
+        }
+        self.stopped = false;
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::convert::Infallible;
+    use embedded_hal_async::i2c::{ErrorType, Operation};
+    extern crate std;
+    use std::{collections::VecDeque, vec::Vec};
+
+    /// A register file, scripted STATUS0 samples and RX FIFO bytes; every
+    /// write is recorded.
+    struct Phy {
+        registers: [u8; 256],
+        status0: VecDeque<u8>,
+        fifo: VecDeque<u8>,
+        writes: Vec<(u8, u8)>,
+    }
+    impl Phy {
+        /// The power-on set with a source on CC1, both Rd on.
+        fn new() -> Self {
+            let mut registers = [0; 256];
+            for (register, value) in pd::REGISTERS.into_iter().zip(BASELINE) {
+                registers[register as usize] = value;
+            }
+            registers[register::MEASURE as usize] = 0x31;
+            Self {
+                registers,
+                status0: VecDeque::new(),
+                fifo: VecDeque::new(),
+                writes: Vec::new(),
+            }
+        }
+        fn receive(&mut self, header: u16) {
+            let header = header.to_le_bytes();
+            self.fifo.push_back(0xe0);
+            self.fifo.extend(header);
+            self.fifo.extend(crate::pd_rx::crc32(&header).to_le_bytes());
+            self.registers[register::INTERRUPT as usize] = interrupt::I_CRC_CHK;
+        }
+    }
+    impl ErrorType for Phy {
+        type Error = Infallible;
+    }
+    impl I2c for Phy {
+        async fn transaction(
+            &mut self,
+            _: u8,
+            operations: &mut [Operation<'_>],
+        ) -> Result<(), Infallible> {
+            match operations {
+                &mut [Operation::Write(&[register, value])] => {
+                    self.writes.push((register, value));
+                    // RX_FLUSH self-clears.
+                    let flush = register == register::CONTROL1 && value == control1::RX_FLUSH;
+                    if flush {
+                        self.fifo.clear();
+                    }
+                    self.registers[register as usize] = if flush { 0 } else { value };
+                }
+                &mut [Operation::Write(&[register]), Operation::Read(ref mut bytes)] => match register {
+                    register::FIFOS => {
+                        bytes.fill_with(|| self.fifo.pop_front().unwrap());
+                    }
+                    register::STATUS0 => bytes[0] = self.status0.pop_front().unwrap_or(0x02),
+                    register::STATUS1 => {
+                        bytes[0] = if self.fifo.is_empty() {
+                            status1::IDLE
+                        } else {
+                            status1::TX_EMPTY
+                        };
+                    }
+                    _ => {
+                        bytes[0] = self.registers[register as usize];
+                        if register::INTERRUPTS.contains(&register) {
+                            self.registers[register as usize] = 0;
+                        }
+                    }
+                },
+                _ => panic!("unexpected transaction"),
+            }
+            Ok(())
+        }
+    }
+    struct NoDelay;
+    impl DelayNs for NoDelay {
+        async fn delay_ns(&mut self, _: u32) {}
+    }
+    /// Nothing in these tests ever waits.
+    fn run<F: core::future::Future>(future: F) -> F::Output {
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match core::pin::pin!(future).poll(&mut cx) {
+            core::task::Poll::Ready(output) => output,
+            core::task::Poll::Pending => panic!("pending"),
+        }
+    }
+
+    const BASELINE: [u8; 11] = [0x91, 0x03, 0x20, 0x24, 0, 0x02, 0x06, 0x01, 0, 0, 0];
+    const LOADED: u8 = 0x02;
+    const OPEN: u8 = 0x23;
+    const BUSY: u8 = 0x42;
+
+    fn listener() -> (Phy, ActiveSniffer) {
+        let mut phy = Phy::new();
+        phy.status0.extend([LOADED, 0]); // CC1 active, CC2 idle
+        let released = run(pd::snapshot(&mut phy)).unwrap();
+        // The snapshot consumed the scripted samples: put them back.
+        phy.status0.clear();
+        phy.status0.extend([LOADED, 0]);
+        let sniffer = run(Sniffer::once(BASELINE, 0x31).start(&mut phy, &mut NoDelay, released))
+            .ok()
+            .unwrap();
+        assert_eq!(sniffer.selected(), 1);
+        phy.writes.clear();
+        (phy, sniffer)
+    }
+
+    #[test]
+    fn a_device_goodcrc_is_surfaced_not_filtered() {
+        let (mut phy, mut sniffer) = listener();
+        phy.receive(0x0041);
+        let (outcome, _) = run(sniffer.poll(&mut phy)).unwrap();
+        let pd_service::Outcome::Packet(packet) = outcome else {
+            panic!("no packet");
+        };
+        let frame = packet.frame();
+        assert!(pd_sniff::is_goodcrc(frame.header()));
+        assert!(pd_sniff::from_sink(frame.sop(), frame.header()));
+        assert!(phy.writes.is_empty());
+    }
+
+    #[test]
+    fn release_and_restore_touch_only_rd_and_keep_the_fifo() {
+        let (mut phy, mut sniffer) = listener();
+        phy.receive(0x1042 & 0x0fff);
+        run(sniffer.release_pulldowns(&mut phy)).unwrap();
+        assert_eq!(phy.writes, [(register::SWITCHES0, switches0::MEAS_CC1)]);
+        run(sniffer.check(&mut phy)).unwrap(); // the released set is expected now
+        // The message that arrived meanwhile is still there.
+        let (outcome, _) = run(sniffer.poll(&mut phy)).unwrap();
+        assert!(matches!(outcome, pd_service::Outcome::Packet(_)));
+        run(sniffer.restore_pulldowns(&mut phy)).unwrap();
+        assert_eq!(phy.writes[1..], [(register::SWITCHES0, 0x07)]);
+        run(sniffer.check(&mut phy)).unwrap();
+        // An Rd that changed behind its back is still a drift.
+        phy.registers[register::SWITCHES0 as usize] = switches0::MEAS_CC1;
+        assert!(matches!(
+            run(sniffer.check(&mut phy)),
+            Err(Error::Drift { register: register::SWITCHES0, .. })
+        ));
+    }
+
+    #[test]
+    fn load_needs_two_equal_quiet_samples_and_is_bounded() {
+        use pd_sniff::Load;
+        for (samples, expected) in [
+            (&[LOADED, LOADED][..], Some(Load::Rd)),
+            (&[OPEN, OPEN], Some(Load::Open)),
+            (&[0, 0], Some(Load::NoSource)),
+            (&[LOADED, BUSY, LOADED, OPEN, OPEN], Some(Load::Open)),
+            (&[BUSY, OPEN, LOADED, LOADED], Some(Load::Rd)),
+            (&[BUSY; 6], None),
+            (&[LOADED, OPEN, LOADED, OPEN, LOADED, OPEN], None),
+        ] {
+            let (mut phy, mut sniffer) = listener();
+            phy.status0.extend(samples);
+            assert_eq!(run(sniffer.cc_load(&mut phy, &mut NoDelay)), Ok(expected));
+            assert!(phy.status0.is_empty());
+            assert!(phy.writes.is_empty());
+        }
     }
 }

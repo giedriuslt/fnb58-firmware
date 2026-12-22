@@ -760,8 +760,34 @@ impl pd_spr::Timer for PdClock {
 static RESTART: AtomicBool = AtomicBool::new(false);
 
 pub fn request_restart() {
+    if refused_by_passthrough() {
+        return;
+    }
     RESTART.store(true, Ordering::Relaxed);
     START.signal(());
+}
+
+/// r319: with the meter's Rd off (PD passthrough) another device owns the
+/// port: a PD page's OK or console request must not start a sink session,
+/// whose first act is a Hard Reset. Its latched target is dropped too, so
+/// nothing fires later when the device leaves.
+fn refused_by_passthrough() -> bool {
+    if !sink_off() {
+        return false;
+    }
+    drop_requests();
+    REQUEST_DECLINED.store(true, Ordering::Relaxed);
+    crate::pd_log(b"[pd] refused: passthrough, sink off\r\n");
+    true
+}
+
+/// r319: forget every latched sink request.
+fn drop_requests() {
+    RESTART.store(false, Ordering::Relaxed);
+    REBOOT.store(false, Ordering::Relaxed);
+    COMMIT.store(false, Ordering::Relaxed);
+    CABLE_ASK.store(false, Ordering::Relaxed);
+    START.reset();
 }
 
 fn restart_requested() -> bool {
@@ -778,6 +804,9 @@ fn restart_requested() -> bool {
 static REBOOT: AtomicBool = AtomicBool::new(false);
 
 pub fn request_reboot() {
+    if refused_by_passthrough() {
+        return;
+    }
     REBOOT.store(true, Ordering::Relaxed);
     request_restart();
 }
@@ -785,8 +814,17 @@ pub fn request_reboot() {
 /// r289: a PD session holds the port (a contract, or a negotiation in
 /// flight) — the legacy triggers' entry refusal (qc_task's pd_idle) in
 /// one place, so the UI can offer the reboot instead of a FAIL.
+/// r319: or another device talks PD to the charger ([`external_pd`]).
 pub fn blocks_legacy() -> bool {
-    SESSION_ACTIVE.load(Ordering::Relaxed) || BUSY.load(Ordering::Relaxed)
+    SESSION_ACTIVE.load(Ordering::Relaxed) || BUSY.load(Ordering::Relaxed) || external_pd()
+}
+
+/// r319: a passthrough sniffer heard a device talk PD to the charger, and the
+/// device is still there. No reboot of the meter ends that contract, so the
+/// legacy triggers are plainly refused (PD BUSY).
+static EXTERNAL_PD: AtomicBool = AtomicBool::new(false);
+pub fn external_pd() -> bool {
+    EXTERNAL_PD.load(Ordering::Relaxed)
 }
 
 fn reboot_now() -> ! {
@@ -973,7 +1011,6 @@ enum Attempt {
 /// `waiting` is the previous attempt's wait reason: a repeat of the same
 /// wait is not logged again.
 async fn sniff_attempt(waiting: u8) -> Attempt {
-    use embedded_hal_async::i2c::I2c as _;
     let mut guard = BUS.lock().await;
     let Some(bus) = guard.0.as_mut() else {
         crate::pd_log(b"[pd] no bus\r\n");
@@ -1009,13 +1046,7 @@ async fn sniff_attempt(waiting: u8) -> Attempt {
             if cc1 & BC_LVL == 0 && cc2 & BC_LVL == 0 {
                 WAIT_NO_SOURCE
             } else {
-                let mut raw = [0u8; 2];
-                let vbus = bus
-                    .write_read(0x40, &[0x02], &mut raw)
-                    .await
-                    .ok()
-                    .map(|()| u32::from(u16::from_be_bytes(raw)) * 5 / 4);
-                match vbus {
+                match vbus_mv(bus).await {
                     Some(mv) if mv < VBUS_PRESENT_MV => WAIT_NO_VBUS,
                     _ => 0,
                 }
@@ -1079,24 +1110,165 @@ fn log_start_failure<E>(failure: &fusb302_pd::sniffer::StartFailure<E>) {
     crate::pd_log(&d[..n]);
 }
 
+/// r319: what the sniffer heard, for the SNIFF screen (split out of sniff()
+/// so the boot listener records into it before it hands over).
+struct SniffState {
+    log: pd_protocol::pd_sniff::Log,
+    /// The newest offer: Requests decode against it.
+    caps: [u32; 7],
+    caps_n: usize,
+    uncaptured: Option<usize>,
+    rp: Option<pd_protocol::pd_sniff::Rp>,
+}
+
+impl SniffState {
+    const fn new() -> Self {
+        Self {
+            log: pd_protocol::pd_sniff::Log::new(),
+            caps: [0; 7],
+            caps_n: 0,
+            uncaptured: None,
+            rp: None,
+        }
+    }
+
+    fn record(&mut self, frame: &fusb302_pd::pd_rx::Frame<'_>) {
+        // Source_Capabilities replace the stored PDOs first, so a later
+        // Request decodes against the newest offer (kws-x1's record()).
+        if frame.header() & fusb302_pd::header::EXTENDED == 0
+            && let Ok(objects) = frame.source_capabilities()
+        {
+            self.caps_n = objects.len().min(7);
+            for (slot, raw) in self.caps.iter_mut().zip(objects) {
+                *slot = raw;
+            }
+        }
+        let mut entry = pd_protocol::pd_sniff::Entry::classify(
+            frame.header(),
+            frame.data(),
+            &self.caps[..self.caps_n],
+        );
+        if let Some(supply) = entry.supply {
+            let supply = match supply {
+                pd_protocol::pd_sniff::Supply::Raw if self.caps_n == 0 => {
+                    uncaptured_request(&mut self.uncaptured, entry.word)
+                }
+                supply => supply,
+            };
+            // r264: keep the PPS heuristic's answer (it was computed and
+            // then dropped).
+            entry.supply = Some(supply);
+        }
+        self.log.push(entry);
+    }
+}
+
+/// Why [`sniff_loop`] returned.
+enum SniffEnd {
+    /// The sniffer stopped: a Hard Reset, a receive fault or a bus error.
+    Error,
+    /// Auto passthrough only: CC open, or no Rp left (debounced).
+    DeviceGone,
+    SourceGone,
+}
+
+/// The passthrough listen loop, shared by the boot-chosen sniffer and (r319)
+/// the automatic one: every heard frame lands in `state` for the SNIFF screen.
+/// The boot-chosen one (`auto` false) returns only on an error.
+async fn sniff_loop(
+    sniffer: &mut fusb302_pd::sniffer::ActiveSniffer,
+    state: &mut SniffState,
+    auto: bool,
+) -> SniffEnd {
+    const SNIFF_FULL_POLL: embassy_time::Duration = embassy_time::Duration::from_millis(10);
+    let cc = Some(sniffer.selected());
+    publish_sniff(&state.log, cc, state.rp).await;
+    let mut departure = fusb302_pd::pd_sniff::Departure::new();
+    let mut next_check =
+        embassy_time::Instant::now() + embassy_time::Duration::from_secs(1);
+    let mut next_poll = embassy_time::Instant::now();
+    loop {
+        Timer::after_millis(1).await;
+        let mut guard = BUS.lock().await;
+        let Some(bus) = guard.0.as_mut() else {
+            continue;
+        };
+        let now = embassy_time::Instant::now();
+        // kws-x1's poll cadence: the full FIFO poll every 10 ms,
+        // a STATUS1 pending check between, the config check 1/s.
+        let result = if now >= next_check {
+            next_check += embassy_time::Duration::from_secs(1);
+            sniffer.check(bus).await.map(|()| None)
+        } else {
+            let due = if now >= next_poll {
+                Ok(true)
+            } else {
+                sniffer.pending(bus).await
+            };
+            match due {
+                Ok(true) => {
+                    next_poll = now + SNIFF_FULL_POLL;
+                    sniffer.poll(bus).await.map(Some)
+                }
+                Ok(false) => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        // Released before anything else waits: holding it froze the main
+        // loop on its next meter/accel read (r264).
+        drop(guard);
+        let mut changed = false;
+        match result {
+            Ok(Some((outcome, status0))) => {
+                // BC_LVL is only meaningful between BMC transmissions.
+                if fusb302_pd::pd_sniff::quiet(status0)
+                    && let Some(new_rp) = fusb302_pd::pd_sniff::rp(status0)
+                    && Some(new_rp) != state.rp
+                {
+                    state.rp = Some(new_rp);
+                    changed = true;
+                }
+                if let fusb302_pd::service::Outcome::Packet(packet) = outcome {
+                    let frame = packet.frame();
+                    if fusb302_pd::pd_sniff::from_sink(frame.sop(), frame.header()) {
+                        EXTERNAL_PD.store(true, Ordering::Relaxed);
+                    }
+                    state.record(&frame);
+                    changed = true;
+                }
+                if let Some(load) = departure.sample(status0, now.as_millis()) {
+                    EXTERNAL_PD.store(false, Ordering::Relaxed);
+                    if auto {
+                        return if load == fusb302_pd::pd_sniff::Load::Open {
+                            SniffEnd::DeviceGone
+                        } else {
+                            SniffEnd::SourceGone
+                        };
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return SniffEnd::Error,
+        }
+        if changed {
+            publish_sniff(&state.log, cc, state.rp).await;
+        }
+    }
+}
+
 /// r233: the passthrough sniff loop (kws-x1's sniff()): the CC pull-downs
 /// come off in the sniffer's listening configuration within milliseconds
 /// of boot (before the charger's PD negotiation), the RX stays on and
 /// auto-CRC stays off — the meter never sends, never acknowledges, never
-/// resets. Every heard frame lands in the Log for the SNIFF screen. Any
-/// error stops it for good (parked; the screen keeps the last state).
+/// resets. Every heard frame lands in the Log for the SNIFF screen
+/// ([`sniff_loop`]). Any error stops it for good (parked; the screen keeps
+/// the last state).
 ///
 /// r264: returns only when the sniffer never started — the baseline is
 /// restored (Rd back on both CCs) and the caller falls back to the sink
 /// session. It never returns once the sniffer is listening.
 async fn sniff() {
-    const SNIFF_FULL_POLL: embassy_time::Duration = embassy_time::Duration::from_millis(10);
     crate::pd_log(b"[pd] passthrough: listen only\r\n");
-    let mut log = pd_protocol::pd_sniff::Log::new();
-    let mut caps = [0u32; 7];
-    let mut caps_n = 0usize;
-    let mut uncaptured: Option<usize> = None;
-    let mut rp: Option<pd_protocol::pd_sniff::Rp> = None;
     // r308: this body used to sit in a `loop` that never looped (every
     // path returns or parks in the listen loop below); unwrapped as is.
     STAGE.store(2, Ordering::Relaxed);
@@ -1160,101 +1332,211 @@ async fn sniff() {
         crate::pd_log(b"[pd] sniff not started: listen fallback\r\n");
         return;
     };
-    let cc = Some(sniffer.selected());
     SNIFFING.store(true, Ordering::Relaxed);
-    publish_sniff(&log, cc, rp).await;
-    let mut next_check =
-        embassy_time::Instant::now() + embassy_time::Duration::from_secs(1);
-    let mut next_poll = embassy_time::Instant::now();
+    let mut state = SniffState::new();
+    let _ = sniff_loop(&mut sniffer, &mut state, false).await;
+    crate::pd_log(b"[pd] sniff stop\r\n");
+    // Parked for good: any error ends the boot-chosen sniffer without
+    // cleanup writes (kws-x1's semantics).
+    SNIFF_STOPPED.store(true, Ordering::Relaxed);
     loop {
-        Timer::after_millis(1).await;
-        let mut guard = BUS.lock().await;
-        let Some(bus) = guard.0.as_mut() else {
-            continue;
-        };
-        let now = embassy_time::Instant::now();
-        // kws-x1's poll cadence: the full FIFO poll every 10 ms,
-        // a STATUS1 pending check between, the config check 1/s.
-        let result = if now >= next_check {
-            next_check += embassy_time::Duration::from_secs(1);
-            sniffer.check(bus).await.map(|()| None)
-        } else {
-            let due = if now >= next_poll {
-                Ok(true)
-            } else {
-                sniffer.pending(bus).await
-            };
-            match due {
-                Ok(true) => {
-                    next_poll = now + SNIFF_FULL_POLL;
-                    sniffer.poll(bus).await.map(Some)
-                }
-                Ok(false) => Ok(None),
-                Err(error) => Err(error),
-            }
-        };
-        let mut changed = false;
-        match result {
-            Ok(Some((outcome, status0))) => {
-                // BC_LVL is only meaningful between BMC transmissions.
-                if fusb302_pd::pd_sniff::quiet(status0)
-                    && let Some(new_rp) = fusb302_pd::pd_sniff::rp(status0)
-                    && Some(new_rp) != rp
-                {
-                    rp = Some(new_rp);
-                    changed = true;
-                }
-                if let fusb302_pd::service::Outcome::Packet(packet) = outcome {
-                    let frame = packet.frame();
-                    // Source_Capabilities replace the stored PDOs
-                    // first, so a later Request decodes against the
-                    // newest offer (kws-x1's record()).
-                    if frame.header() & fusb302_pd::header::EXTENDED == 0
-                        && let Ok(objects) = frame.source_capabilities()
-                    {
-                        caps_n = objects.len().min(7);
-                        for (slot, raw) in caps[..caps_n].iter_mut().zip(objects) {
-                            *slot = raw;
-                        }
-                    }
-                    let mut entry = pd_protocol::pd_sniff::Entry::classify(
-                        frame.header(),
-                        frame.data(),
-                        &caps[..caps_n],
-                    );
-                    if let Some(supply) = entry.supply {
-                        let supply = match supply {
-                            pd_protocol::pd_sniff::Supply::Raw if caps_n == 0 => {
-                                uncaptured_request(&mut uncaptured, entry.word)
-                            }
-                            supply => supply,
-                        };
-                        // r264: keep the PPS heuristic's answer (it
-                        // was computed and then dropped).
-                        entry.supply = Some(supply);
-                    }
-                    log.push(entry);
-                    changed = true;
-                }
-            }
-            Ok(None) => {}
-            Err(_) => {
-                crate::pd_log(b"[pd] sniff stop\r\n");
-                // Parked for good: any error ends the sniffer without
-                // cleanup writes (kws-x1's semantics). r264: release
-                // the I2C lease first — parking while holding it froze
-                // the main loop on its next meter/accel read.
-                drop(guard);
-                SNIFF_STOPPED.store(true, Ordering::Relaxed);
-                loop {
-                    Timer::after_secs(3600).await;
-                }
-            }
-        }
-        if changed {
-            publish_sniff(&log, cc, rp).await;
-        }
+        Timer::after_secs(3600).await;
     }
+}
+
+// --- r319: the automatic passthrough --------------------------------------
+// The boot listener never transmits, so a message from a power sink on its CC
+// means another device talks PD to the charger. The meter then takes its own
+// Rd off the line, live, and goes on receiving as the passthrough sniffer
+// does. When the device leaves, Rd comes back and the listener starts over.
+
+/// r319: the running passthrough is the automatic one.
+static AUTO_PASS: AtomicBool = AtomicBool::new(false);
+pub fn auto_passthrough() -> bool {
+    AUTO_PASS.load(Ordering::Relaxed)
+}
+
+/// Above this VBUS carries somebody's raised contract. Rd must not come back
+/// while the charger still holds it: the meter's Rd would keep e.g. 20 V on an
+/// output with no device. The CC stays open instead, so the charger sees the
+/// detach and goes back to 5 V.
+const VBUS_DEFAULT_MAX_MV: u32 = 5_500;
+/// Sniffer errors in a row (each within [`AUTO_ERROR_WINDOW_MS`] of the one
+/// before) after which the automatic passthrough gives up and listens again.
+const AUTO_ERRORS_MAX: u8 = 5;
+const AUTO_ERROR_WINDOW_MS: u64 = 5_000;
+
+/// A blocking delay: the Rd release must not give the executor a turn (a
+/// screen draw blocks it for up to ~230 ms, and a charger drops VBUS after
+/// ~10 ms of open CC).
+struct BusyDelay;
+impl embedded_hal_async::delay::DelayNs for BusyDelay {
+    async fn delay_ns(&mut self, ns: u32) {
+        cortex_m::asm::delay((ns / 1_000 + 1) * CYCLES_PER_US);
+    }
+}
+const CYCLES_PER_US: u32 = 192;
+
+/// VBUS from the TPA626 bus register (1.25 mV LSB), `None` on a bus error.
+async fn vbus_mv(bus: &mut embassy_at32::i2c::I2c) -> Option<u32> {
+    use embedded_hal_async::i2c::I2c as _;
+    let mut raw = [0u8; 2];
+    bus.write_read(0x40, &[0x02], &mut raw)
+        .await
+        .ok()
+        .map(|()| u32::from(u16::from_be_bytes(raw)) * 5 / 4)
+}
+
+enum Release {
+    /// Rd is off and a device's Rd loads the line.
+    Released,
+    /// No device Rd seen: Rd is back on, the listener goes on.
+    Restored,
+    /// The line is open under a raised VBUS: Rd stays off for the detach.
+    Detach,
+    /// A bus error: the power-on set was written back, the sniffer is dead.
+    Failed,
+}
+
+/// Take the meter's Rd off the line and prove a device's Rd is still there,
+/// in one go: one bus lease and no executor turn (worst case ~7 ms with Rd
+/// off, ~2 ms usually). `header` is the device's message, `heard` the cycle
+/// count at its detection; both are logged afterwards, not before.
+async fn release_rd(
+    sniffer: &mut fusb302_pd::sniffer::ActiveSniffer,
+    header: u16,
+    heard: u32,
+) -> Release {
+    use cortex_m::peripheral::DWT;
+    use fusb302_pd::pd_sniff::Load;
+    let mut guard = BUS.lock().await;
+    let Some(bus) = guard.0.as_mut() else {
+        return Release::Failed;
+    };
+    let mut released = heard;
+    let mut load = None;
+    let mut mv = None;
+    let result = pd_phy::spin(async {
+        // Read first: nothing extra happens while Rd is off.
+        mv = vbus_mv(bus).await;
+        sniffer.release_pulldowns(bus).await?;
+        released = DWT::cycle_count();
+        load = sniffer.cc_load(bus, &mut BusyDelay).await?;
+        Ok(match load {
+            Some(Load::Rd) => Release::Released,
+            Some(Load::Open) if mv.is_none_or(|mv| mv > VBUS_DEFAULT_MAX_MV) => Release::Detach,
+            _ => {
+                sniffer.restore_pulldowns(bus).await?;
+                Release::Restored
+            }
+        })
+    });
+    let result = result.unwrap_or_else(|_: fusb302_pd::sniffer::Error<_>| {
+        // Rd first, at once; the listener's restart rewrites the set anyway.
+        if pd_phy::spin(restore_baseline(bus)).is_err() {
+            crate::pd_log(b"[pd] auto: Rd restore FAIL\r\n");
+        }
+        Release::Failed
+    });
+    let done = DWT::cycle_count();
+    drop(guard);
+    log_device(header);
+    let mut d = [0u8; 96];
+    let mut n = 0;
+    n = push_bytes(&mut d, n, match result {
+        Release::Released => b"[pd] auto: Rd released",
+        Release::Restored => b"[pd] auto: Rd restored",
+        Release::Detach => b"[pd] auto: CC open, detach",
+        Release::Failed => b"[pd] auto: release FAIL",
+    });
+    n = push_bytes(&mut d, n, b" cc=");
+    n = push_bytes(&mut d, n, match load {
+        Some(Load::Rd) => b"rd",
+        Some(Load::Open) => b"open",
+        Some(Load::NoSource) => b"none",
+        None => b"?",
+    });
+    n = push_bytes(&mut d, n, b" vbus=");
+    n = crate::push_dec(&mut d, n, mv.unwrap_or(0));
+    n = push_bytes(&mut d, n, b"mV release=");
+    n = crate::push_dec(&mut d, n, released.wrapping_sub(heard) / CYCLES_PER_US);
+    n = push_bytes(&mut d, n, b"us verified=");
+    n = crate::push_dec(&mut d, n, done.wrapping_sub(heard) / CYCLES_PER_US);
+    n = push_bytes(&mut d, n, b"us\r\n");
+    crate::pd_log(&d[..n]);
+    result
+}
+
+/// The automatic passthrough, from a verified release until the device or the
+/// source leaves. Returns with Rd still off; the caller's next listener start
+/// puts it back (`listen_attempt` writes the power-on set first).
+async fn auto_pass(mut sniffer: fusb302_pd::sniffer::ActiveSniffer, state: &mut SniffState) {
+    // A request that came in with the device: refused like a later one.
+    if restart_requested() {
+        crate::pd_log(b"[pd] auto: pending sink request dropped\r\n");
+    }
+    drop_requests();
+    EXTERNAL_PD.store(true, Ordering::Relaxed);
+    AUTO_PASS.store(true, Ordering::Relaxed);
+    SNIFFING.store(true, Ordering::Relaxed);
+    let mut errors = 0u8;
+    let mut last_error = embassy_time::Instant::now();
+    let detach = loop {
+        match sniff_loop(&mut sniffer, state, true).await {
+            SniffEnd::DeviceGone => {
+                crate::pd_log(b"[pd] auto: device gone\r\n");
+                break true;
+            }
+            SniffEnd::SourceGone => {
+                crate::pd_log(b"[pd] auto: source gone\r\n");
+                break false;
+            }
+            SniffEnd::Error => {}
+        }
+        // A Hard Reset, an overrun or a line fault: start receiving again
+        // with Rd still off. The device's Rd holds the line meanwhile; if it
+        // does not, the start's orientation check fails.
+        crate::pd_log(b"[pd] auto: rx stop, restart\r\n");
+        let now = embassy_time::Instant::now();
+        if now.saturating_duration_since(last_error).as_millis() > AUTO_ERROR_WINDOW_MS {
+            errors = 0;
+        }
+        last_error = now;
+        let restarted = loop {
+            errors += 1;
+            if errors > AUTO_ERRORS_MAX {
+                break None;
+            }
+            match sniff_attempt(0).await {
+                Attempt::Started(sniffer) => break Some(sniffer),
+                // Traffic during the CC samples also lands here.
+                Attempt::Wait(_) | Attempt::Fail => Timer::after_millis(5).await,
+            }
+        };
+        match restarted {
+            Some(restarted) => sniffer = restarted,
+            None => {
+                crate::pd_log(b"[pd] auto: gave up\r\n");
+                // Unknown what is left on the line: only a default VBUS
+                // allows Rd back at once.
+                let mut guard = BUS.lock().await;
+                break match guard.0.as_mut() {
+                    Some(bus) => vbus_mv(bus).await.is_none_or(|mv| mv > VBUS_DEFAULT_MAX_MV),
+                    None => false,
+                };
+            }
+        }
+    };
+    if detach {
+        // Rd stays off long enough for the charger to end the old contract.
+        // On charger-only power that turns the meter off; its unpowered Rd
+        // then attaches afresh and it boots back into the listener.
+        Timer::after_millis(WAKE_RELEASE_MS).await;
+    }
+    SNIFFING.store(false, Ordering::Relaxed);
+    AUTO_PASS.store(false, Ordering::Relaxed);
+    EXTERNAL_PD.store(false, Ordering::Relaxed);
+    crate::pd_log(b"[pd] auto: end, Rd back on\r\n");
 }
 
 // --- r282: the boot offer listener (kws-x1's "remember the offer") -------
@@ -1280,6 +1562,11 @@ async fn sniff() {
 
 /// r282: the boot listener is running (Rd on, RX on, never transmits).
 pub static LISTENING: AtomicBool = AtomicBool::new(false);
+/// r319: the listener's first start attempt is done. main waits for it before
+/// the flash recovery and the LCD init (r287's reason): a device's negotiation
+/// is over within a few hundred ms of the plug-in, and the receiver has to
+/// run by then to notice it.
+pub static LISTEN_FIRST: AtomicBool = AtomicBool::new(false);
 /// r282: the listener has a source attached (Rp seen on a CC).
 pub static LISTEN_ATTACHED: AtomicBool = AtomicBool::new(false);
 /// r282: Source_Capabilities heard since the current attach.
@@ -1393,6 +1680,19 @@ fn log_offer(caps: &pd_protocol::pd_rx::Advertisements) {
     crate::pd_log(&d[..n]);
 }
 
+/// r319: "[pd] auto: device heard GOODCRC hdr=0041".
+fn log_device(header: u16) {
+    let mut d = [0u8; 64];
+    let mut n = 0;
+    n = push_bytes(&mut d, n, b"[pd] auto: device heard ");
+    n = push_bytes(&mut d, n, pd_protocol::pd_sniff::name(header).unwrap_or(b"?"));
+    n = push_bytes(&mut d, n, b" hdr=");
+    n = crate::push_hex8(&mut d, n, u32::from(header >> 8));
+    n = crate::push_hex8(&mut d, n, u32::from(header & 0xFF));
+    n = push_crlf(&mut d, n);
+    crate::pd_log(&d[..n]);
+}
+
 fn usb_host() -> bool {
     unsafe { crate::console::fnb58_usb_configured() == 1 }
 }
@@ -1419,7 +1719,9 @@ async fn listen() {
             if restart_requested() {
                 break 'attach;
             }
-            match listen_attempt(!failing).await {
+            let attempt = listen_attempt(!failing).await;
+            LISTEN_FIRST.store(true, Ordering::Release);
+            match attempt {
                 Listen::Started(sniffer) => {
                     failing = false;
                     break sniffer;
@@ -1469,6 +1771,8 @@ async fn listen() {
         let mut last_caps = [0u32; 7];
         let mut last_count = 0u8;
         let mut heard = false;
+        // r319: what was heard so far, for a passthrough that takes over.
+        let mut state = SniffState::new();
         let mut gone_since: Option<embassy_time::Instant> = None;
         let mut next_check = attach_at + embassy_time::Duration::from_secs(1);
         let mut next_poll = attach_at;
@@ -1526,6 +1830,8 @@ async fn listen() {
                 }
             };
             drop(guard);
+            let polled = cortex_m::peripheral::DWT::cycle_count();
+            let mut device = None;
             match result {
                 Ok(Some((outcome, status0))) => {
                     if fusb302_pd::pd_sniff::quiet(status0) {
@@ -1537,6 +1843,16 @@ async fn listen() {
                     }
                     if let fusb302_pd::service::Outcome::Packet(packet) = outcome {
                         let frame = packet.frame();
+                        if fusb302_pd::pd_sniff::from_sink(frame.sop(), frame.header()) {
+                            device = Some(frame.header());
+                        }
+                        if frame.header() & fusb302_pd::header::EXTENDED == 0
+                            && frame.source_capabilities().is_ok()
+                        {
+                            // Unacknowledged offers repeat: keep the last.
+                            state.log = pd_protocol::pd_sniff::Log::new();
+                        }
+                        state.record(&frame);
                         if frame.header() & fusb302_pd::header::EXTENDED == 0
                             && let Ok(caps) = frame.advertisements()
                         {
@@ -1567,6 +1883,24 @@ async fn listen() {
                     crate::pd_log(b"[pd] listen: rx stop, restart\r\n");
                     Timer::after_millis(100).await;
                     continue 'attach;
+                }
+            }
+            // r319: a device answers the charger: get out of its way.
+            if let Some(header) = device {
+                match release_rd(&mut sniffer, header, polled).await {
+                    Release::Released => {
+                        auto_pass(sniffer, &mut state).await;
+                        continue 'attach;
+                    }
+                    Release::Restored => {}
+                    Release::Detach => {
+                        Timer::after_millis(WAKE_RELEASE_MS).await;
+                        continue 'attach;
+                    }
+                    Release::Failed => {
+                        Timer::after_millis(100).await;
+                        continue 'attach;
+                    }
                 }
             }
             if gone_since.is_some_and(|since| {
