@@ -338,8 +338,8 @@ its Rd off and look for a device's Rd on the CC:
 Rd** (r327): only a device's message counts, a level drop may be the charger
 changing its own Rp. v0.9.2 (r320-r326) also probed once at every attach, Rd off
 for 3-7 ms, on charger-only power too. One charger there makes the meter restart
-over and over (r326; most likely it cuts VBUS as soon as the CC opens, no log
-yet). A device already plugged in is now found by its PD messages.
+over and over; with **BACK** held, which skipped the probe, it starts (v0.9.2
+bench). A device already plugged in is now found by its PD messages.
 
 The probe never runs during a sink session, a stored-target boot, a cable read
 or a D+/D- trigger. If another Rd loads the line, the meter's own stays off
