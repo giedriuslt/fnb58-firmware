@@ -23,16 +23,17 @@ inference that has not been confirmed on the bench.
 | KXTJ3-1057 @ I²C 0x0E | Accelerometer (automatic 180° screen flip) |
 | W25Q128 (16 MiB SPI NOR, JEDEC EF 40 18) | Settings, energy journal, offline recorder |
 | ST7789V 320×240 panel on SPI2 | Display (write-only: no MISO from the panel) |
-| RS2228 analog switch, SELECT on PB2 | DUT data-line routing (passthrough by default) |
+| RS2228 analog switch, SELECT on PB2 | Can join the main connectors' D+/D- to the tester's own USB (PC over the main plug); **not implemented**, see pin note 3 |
 | D+/D− front end: DAC drive (100 Ω) + ADC taps (1 kΩ) | QC / AFC / FCP / SCP triggering and line readout |
 | Diode clamp + 100 kΩ pull-up node on PA6/PA7 | Ripple pickup |
 | 4 × 20 Ω load bank behind a 3400 MOSFET on PB5 | Built-in ~1 A @ 5 V load (not used by the firmware) |
 | Buzzer on PA8, backlight on PB3 | Click feedback, PWM dimming |
 | Four buttons: LEFT PA15, OK PB4, RIGHT PB8, BACK PB9 | To GND, internal pull-ups |
-| Micro-B connector on PA11/PA12 | The tester's own USB (console / PC link / bootloader); never routed through the RS2228 |
+| Micro-B connector on PA11/PA12 | The tester's own USB (console / PC link / bootloader); wired directly. The RS2228 can put the main connectors' D+/D- on the same lines |
 
 The FNB58 is **VBUS-powered**: it runs from the charger or the PC it is
-plugged into. This shapes several PD decisions below (releasing the CC
+plugged into. On the main input alone it starts at 4.5 V; at 4.0 V the screen
+only flashes (bench, test build SWT7). This shapes several PD decisions below (releasing the CC
 pull-downs on charger-only power can cut the meter's own supply).
 
 There is a physical **PD switch** on the FNB58 that disconnects the CC lines
@@ -43,7 +44,7 @@ related works; check it first when PD shows nothing.
 
 `Side` = where the pin sits on the board (probing reference). Functions marked
 ✓ are verified on hardware; "unclaimed" pins have no known connection. Notes
-¹–⁶ follow the table.
+¹–⁸ follow the table.
 
 | Pin | Name | Side | Function |
 |-----|------|------|----------|
@@ -56,18 +57,18 @@ related works; check it first when PD shows nothing.
 | 7 | NRST | Left | reset input |
 | 8 | VSSA / VREF− | Left | analog ground |
 | 9 | VDDA / VREF+ | Left | analog supply |
-| 10 | PA0 / WKUP | Left | unclaimed |
-| 11 | PA1 | Left | unclaimed |
+| 10 | PA0 / WKUP | Left | ✓ board thermistor (NTC), ADC123_IN0: falls as the board warms; **not used** by the firmware, see ⁷ |
+| 11 | PA1 | Left | steady ≈2.48 V, does not follow VBUS or the 3.3 V rail; purpose **unknown**, see ⁸ |
 | 12 | PA2 | Left | ✓ D− read tap — **ADC3**_IN2 (ADC123_IN2), 1 kΩ from D− |
 | 13 | PA3 | Bottom | ✓ D+ read tap — **ADC3**_IN3 (ADC123_IN3), 1 kΩ from D+ |
 | 14 | PA4 | Bottom | ✓ D− drive — DAC1_OUT via 100 Ω (QC levels, AFC/FCP/SCP single wire) |
 | 15 | PA5 | Bottom | ✓ D+ drive — DAC2_OUT via 100 Ω (QC levels, 0.6 V during AFC/FCP/SCP) |
 | 16 | PA6 | Bottom | ✓ ripple pickup — ADC1_IN6, diode/~1.8 V clamp + 100 k pull-up node (idles ≈1.79 V) |
 | 17 | PA7 | Bottom | ✓ shorted to PA6 (same clamp node; ADC12_IN7 reads the same level); purpose **unverified** — likely a second ADC input for interleaved sampling, see ² |
-| 18 | PB0 | Bottom | unclaimed |
-| 19 | PB1 | Bottom | unclaimed |
-| 20 | PB2 / BOOT1 | Bottom | ✓ RS2228 USB-mux SELECT — DUT data lines: undriven = passthrough; also the BOOT1 strap (DS); the other position's purpose is **unknown**, see ³ |
-| 21 | PB10 | Bottom | user probe: tied to VCC; purpose **unknown** (strap or pull-up?) — never drive low, see ⁶ |
+| 18 | PB0 | Bottom | user probe: via 100 Ω to pin 7 of the USB-A output, for reading a Dash (OnePlus) cable; **not used** by the firmware, see ⁸ |
+| 19 | PB1 | Bottom | user probe: via 100 Ω to the micro-USB (PC) connector, probably its ID contact (inferred); **not used** by the firmware, see ⁸ |
+| 20 | PB2 / BOOT1 | Bottom | ✓ RS2228 USB-mux SELECT: undriven/low = normal; high = the main connectors' D+/D- joined to PA11/PA12 (PC over the main plug), **not implemented**; also the BOOT1 strap (DS), see ³ |
+| 21 | PB10 | Bottom | ✓ LCD reset (active low), see ⁶ |
 | 22 | PB11 | Bottom | ✓ LCD DC |
 | 23 | VSS_1 | Bottom | ground |
 | 24 | VDD_1 | Bottom | digital supply |
@@ -96,8 +97,8 @@ related works; check it first when PD shows nothing.
 | 47 | VSS_3 | Top | ground |
 | 48 | VDD_3 | Top | digital supply |
 
-Still unclaimed: PA0, PA1, PB0, PB1 (pins 10, 11, 18, 19) and PA14 once SWJ is
-off. **PB5 (pin 41) is the load-bank FET gate, active-high**: driving PB5 high
+Still unclaimed: PA1 (pin 11) and PA14 once SWJ is off.
+**PB5 (pin 41) is the load-bank FET gate, active-high**: driving PB5 high
 (or enabling a pull-up) turns the whole 4×20 Ω bank on (~1 A at 5 V, ~5 W) and
 heats the board. The firmware never touches it. **Never drive unclaimed pins
 blindly.**
@@ -158,15 +159,28 @@ stay **unverified**.
      can charge the sample capacitor at these speeds; measure waveform fidelity
      before trusting such captures.
    - **Verdict**: feasible (≈3.4 MSPS at the current clocks), not implemented.
-3. **PB2 (pin 20), RS2228 USB-mux SELECT** — DS: PB2 is also **BOOT1**, sampled
-   at reset with BOOT0, and DS footnote 9 suggests pulling it down when booting
-   from flash. BOOT0 DFU works on this unit, consistent with it reading low at
-   reset. The firmware never drives PB2 (floating input), and the observed
-   default is passthrough (the stock behaviour), so **low/undriven =
-   passthrough** is the likely polarity (inferred, not measured). The other
-   position routes the DUT data lines to a measurement path into the MCU, not a
-   USB device connection; its landing pins and purpose are **unknown**
-   (cable/e-marker simulation is a guess). Never drive PB2 blindly.
+3. **PB2 (pin 20), RS2228 USB-mux SELECT** — **purpose: a PC on the tester's
+   main plug.** Low (undriven) is the normal position. High joins the main
+   connectors' D+/D- to the tester's own USB lines (PA11/PA12, in parallel with
+   the micro-B connector), so one cable can carry power and the console.
+   **Not implemented:** the firmware and the bootloader never drive PB2
+   (floating input), so the PC link and updates need the micro-USB.
+   - **Bench-verified** (test builds SWT5/SWT6, 2026-12-23): with PB2 high, D+
+     shows the USB device's pull-up (up to 3.06 V), and pulling D+ down through
+     PA5 drops the PC on the micro-USB, 10 of 10 rounds; with PB2 low neither.
+     With only the main plug on a PC, it enumerated 0.8 s after the flip and
+     the console ran for 80 s (45 KB) without a gap. No other MCU pin that was
+     watched reacts in either position.
+   - **Driving it:** the board holds PB2 low more strongly than the internal
+     pull-up can lift, but it is not tied to ground: push-pull at the moderate
+     drive strength works. PB2 is also **BOOT1**, sampled at reset with BOOT0
+     (DS), so leave it floating before a reset.
+   - **RS2228** (datasheet C.1.1): S low = HSD1, high = HSD2, OE high = both
+     off. Where OE goes on this board is unknown.
+   - **For an implementation:** never flip with a PC on the micro-USB (both
+     cables would share the lines); go back before any D+/D- trigger, which uses
+     the same lines; a device on the output may share them too (not tested);
+     updates over the main plug would need a bootloader change.
 4. **PA9/PA10 (pins 30/31)** — DS: USART1_TX/RX by default, and the **mask-ROM
    bootloader's USART1 interface** (the ROM can be flashed over these pins as
    well as over USB). That they go to the Bluetooth module on BT-equipped units
@@ -178,14 +192,38 @@ stay **unverified**.
    bootloader cover it). Caveats: from reset until the remap the pin is SWCLK
    with its internal pull-down, and no board connection is known; do a
    continuity check before driving it.
-6. **PB10 (pin 21)** — DS: an ordinary 5 V-tolerant GPIO (USART3_TX / I2C2_SCL
-   by default), not a supply pin. User probe: tied to VCC. Nothing in the
-   firmware uses it. Possible explanations, none confirmed: an unused pin tied
-   high, a hardware-variant strap read by the stock firmware, or the pull-up of
-   an unpopulated I2C2/USART3 line. **To tell apart:** with the tester
-   unpowered, measure pin 21 to pin 24 (VDD_1): ~0 Ω is a hard tie, hundreds of
-   ohms to tens of kΩ a pull-up. **Never configure PB10 as a push-pull output
-   driving low.**
+6. **PB10 (pin 21), LCD reset** — user-traced with the other display pins when
+   the LCD driver was written. The app and the bootloader hold it high and pulse
+   it low at boot (1 ms and 20 ms).
+7. **PA0 (pin 10), board thermistor** — bench-verified (test build SWT7,
+   2026-12-23): heating the tester with a hair dryer took PA0 from 1617 to
+   1106 mV with the 3.3 V rail unchanged, and it recovered slowly as the tester
+   cooled. In normal use it falls with warm-up, together with the MCU's die
+   temperature.
+   - **Assumed circuit:** a 10 kΩ NTC (B ≈ 3950) to ground with a 10 kΩ pull-up
+     to 3.3 V. That gives 26 °C before and 41 °C after the heating, and stays
+     within about 3 °C of the die sensor in normal use. The part's values and
+     its place on the board are not confirmed, so the scale is approximate.
+   - **Not used yet:** the TEMP reading is the MCU's internal sensor.
+8. **PA1, PB0, PB1 (pins 11, 18, 19)** — inputs only so far, never driven:
+   - **PA1** reads 2.45–2.51 V whether the micro-USB, the main plug or both
+     supply the tester, with 4.5 to 12 V on VBUS, and when heated. Half of a
+     supply fed straight from VBUS would be 2.25 V or less at 4.5 V. It does not
+     follow the 3.3 V rail either (3.31 V or 3.34 V depending on the power
+     source, PA1 the same). What it is connected to is **unknown**; no reference
+     chip is known on the board.
+   - **PB0** — user probe: through 100 Ω to pin 7 of the USB-A output
+     connector, where a Dash (OnePlus) cable is read. It reads 0 V and stays low
+     against the internal pull-up in every test so far, so something on that
+     line holds it low (a pull-down or ground, not told apart). No Dash cable
+     has been tried.
+   - **PB1** — user probe: through 100 Ω to the micro-USB (PC) connector,
+     contact not confirmed. It floats with the PC cable in and out, so it is
+     neither the 5 V nor the ground contact. ID (pin 4) fits: open in ordinary
+     cables, grounded in OTG adapters. **Inferred, not tested**; an ordinary PC
+     cable would not show on it.
+   - None of the three follows the CC lines, the PD switch, PC power or the USB
+     mux.
 
 ## Firmware architecture
 
@@ -825,6 +863,9 @@ is also why SWD is not needed and both images disable SWJ.
    (≈3.4 MSPS at the current clocks — pin note 2).
 6. RTC on the 32 kHz crystal; KXTJ3 tap/wake features.
 7. Composite USB (CDC + HID) so the PC link no longer needs BACK at plug-in.
-8. Pin follow-ups: meter VBAT (pin 1); resistance from PB10 (pin 21) to VDD;
-   the RS2228 measure-path landing pins; a continuity check on PA14. The
+8. Pin follow-ups: meter VBAT (pin 1); read a Dash cable on PB0;
+   an OTG adapter on PB1;
+   where the RS2228's OE goes; a continuity check on PA14. The
    USART1 (PA9/PA10) Bluetooth link needs a BT-equipped unit.
+9. USB over the main plug: a MICRO / MAIN / AUTO setting for the RS2228 (pin
+   note 3).
