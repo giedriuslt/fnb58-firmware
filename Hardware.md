@@ -324,9 +324,8 @@ and row the same way, resets, and the next boot opens that page in listen mode
 (nothing fires on its own); BACK closes the window.
 
 Before that reset the session that holds the contract sends the Hard Reset
-(r328). The FUSB302 keeps Rd on through an MCU reset, so without one the
-charger keeps the PD voltage; r289-r327 rebooted without sending it. If VBUS is
-still above 5.5 V 1 s later, or the session could not send, one Hard Reset goes
+(bench-verified with many chargers). The FUSB302 keeps Rd on through an MCU
+reset, so without one the charger keeps the PD voltage. If VBUS is still above 5.5 V 1 s later, or the session could not send, one Hard Reset goes
 out directly on the charger's CC. The next boot looks once more, only after an
 MCU-only reset, and the page stays stored until then: a Hard Reset that powers
 the meter off still ends on the chosen page, and the power-up after it never
@@ -372,7 +371,8 @@ A read of a real e-marker is not bench-verified yet.
 
 ### PD passthrough sniffer
 
-**Automatic (r319-r327, bench-verified with an iron and a phone up to r326).** The
+**Automatic (bench-verified with an iron and a phone; charger attach without a
+probe with many chargers).** The
 normal boot listens with Rd on and never transmits. Two things make the meter take
 its Rd off and look for a device's Rd on the CC:
 
