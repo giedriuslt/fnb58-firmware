@@ -316,7 +316,10 @@ before the reset the target is stored in the settings word (boot bits); the
 next boot clears it first, then runs the sink session for it and opens the page
 that armed it, in edit mode on the stored voltage. A target the charger cannot
 serve falls back to 5 V. Because the target is cleared before use, a failure
-costs at most one extra reboot, never a boot loop.
+costs at most one extra reboot, never a boot loop. That boot never sends a Hard
+Reset of its own (it would switch the tester off, the target already used): if
+no offer is heard it listens again, five passes of about 0.5 s in all. On PC
+power one Hard Reset wakes a charger that stays silent.
 
 A legacy trigger (QC2/QC3/AFC/FCP/SCP) while a PD session owns the lines shows
 a **PD ACTIVE / REBOOT?** window instead of failing: OK stores the trigger page

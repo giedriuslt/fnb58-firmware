@@ -2030,6 +2030,33 @@ fn usb_host() -> bool {
     unsafe { crate::console::fnb58_usb_configured() == 1 }
 }
 
+/// r283: off PC power a Hard Reset will likely power the meter off: main stores
+/// the target first, and the next boot contracts it.
+async fn store_boot_target() {
+    if !usb_host() {
+        let kind = if DESIRED_PPS.load(Ordering::Relaxed) {
+            1
+        } else if DESIRED_AVS.load(Ordering::Relaxed) {
+            2
+        } else {
+            0
+        };
+        BOOT_ARM.store(
+            settings_core::boot_bits(kind, DESIRED_MV.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
+        let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_millis(1500);
+        while BOOT_ARM.load(Ordering::Relaxed) != 0 && embassy_time::Instant::now() < deadline {
+            Timer::after_millis(5).await;
+        }
+        crate::pd_log(if BOOT_ARM.swap(0, Ordering::Relaxed) == 0 {
+            b"[pd] boot target stored\r\n"
+        } else {
+            b"[pd] boot target store TIMEOUT\r\n"
+        });
+    }
+}
+
 /// r282: listen until a PD page asks for a contract (OK -> request_restart).
 /// Returns with the power-on configuration restored (Rd on both CCs) and
 /// RESTART still set, so the session's first pass runs the Hard Reset.
@@ -2358,30 +2385,7 @@ async fn listen() {
     }
     flip.set(false);
     // A PD page's OK: hand the port to the sink session.
-    // r283: off PC power, store the target first — the Hard Reset below
-    // will likely power the meter off.
-    if !usb_host() {
-        let kind = if DESIRED_PPS.load(Ordering::Relaxed) {
-            1
-        } else if DESIRED_AVS.load(Ordering::Relaxed) {
-            2
-        } else {
-            0
-        };
-        BOOT_ARM.store(
-            settings_core::boot_bits(kind, DESIRED_MV.load(Ordering::Relaxed)),
-            Ordering::Relaxed,
-        );
-        let deadline = embassy_time::Instant::now() + embassy_time::Duration::from_millis(1500);
-        while BOOT_ARM.load(Ordering::Relaxed) != 0 && embassy_time::Instant::now() < deadline {
-            Timer::after_millis(5).await;
-        }
-        crate::pd_log(if BOOT_ARM.swap(0, Ordering::Relaxed) == 0 {
-            b"[pd] boot target stored\r\n"
-        } else {
-            b"[pd] boot target store TIMEOUT\r\n"
-        });
-    }
+    store_boot_target().await;
     LISTENING.store(false, Ordering::Relaxed);
     LISTEN_ATTACHED.store(false, Ordering::Relaxed);
     {
@@ -2451,6 +2455,11 @@ async fn session() {
     // bus unwedge, and the retry reruns the session on the healed bus
     // with the wake re-armed for one more attempt.
     let mut boot_wake = true;
+    // r329: passes in a row that heard nothing, on charger-only power.
+    let mut silent = 0u8;
+    // r329: a restart in the first pass comes from the listener, which has
+    // stored its target.
+    let mut stored = true;
     // r239: the boot diagnostic's failure count — a wedged FUSB302
     // (I2C NAKs after an MCU reset hit it mid-transaction) used to
     // retry SILENTLY forever behind BUSY=true, freezing the UI. Three
@@ -3315,6 +3324,8 @@ async fn session() {
             crate::pd_log(&d[..n]);
         }
         let mut engine_code = 0u16;
+        // r329: this pass only sends our own Hard Reset.
+        let mut reset_pass = false;
         // r328: when the reboot's Hard Reset went out.
         let mut reset_at: Option<embassy_time::Instant> = None;
         // r154/r159: fresh refusal + DPM debug markers per attempt.
@@ -3342,6 +3353,10 @@ async fn session() {
             // phy.restart() — restart_unheard REFUSES once anything was
             // received (rx_packets != 0), which made every OK press during
             // the boot contract a silent no-op ("HR NOT sent").
+            if !stored && !REBOOT.load(Ordering::Relaxed) {
+                store_boot_target().await;
+            }
+            reset_pass = true;
             crate::pd_log(b"[pd] restart: HR now\r\n");
             STAGE.store(4, Ordering::Relaxed); // busy in session
             crate::dbg_stage(15);
@@ -3680,17 +3695,48 @@ async fn session() {
         // charger is asleep in the no-ack regime. Fire the r147 restart
         // flow once (clearing `error` so the restart branch below runs —
         // the exact equivalent of the user pressing OK on a dead line).
-        if boot_wake
-            && phy.observation.capabilities.is_none()
-            && phy.observation.rx_packets == 0
-            && (VIEW.cc1.load(Ordering::Relaxed) | VIEW.cc2.load(Ordering::Relaxed)) & 0x03 != 0
-        {
+        // r329: not after our own Hard Reset, and never on charger-only power
+        // (it switches the meter off): there it listens again instead.
+        if restart_requested() && error.is_some() && boot_wake {
+            // The requested restart could not start (e.g. traffic during the CC
+            // measurement): once more.
             boot_wake = false;
-            crate::pd_log(b"[pd] boot dead line: HR wake\r\n");
-            RESTART.store(true, Ordering::Relaxed);
+            crate::pd_log(b"[pd] restart: again\r\n");
             error = None;
             rerun = true;
+        } else if phy.observation.capabilities.is_none()
+            && phy.observation.rx_packets == 0
+            && (VIEW.cc1.load(Ordering::Relaxed) | VIEW.cc2.load(Ordering::Relaxed)) & 0x03 != 0
+            && !restart_requested()
+            && !clean_stop
+        {
+            use fusb302_pd::hard_reset::{Silent, after_silence};
+            // Not sent after all: a silent pass like any other.
+            let reset_pass = reset_pass && phy.hard_reset_sent();
+            match after_silence(reset_pass, usb_host(), !boot_wake, silent) {
+                Silent::Again if reset_pass => silent = 0,
+                Silent::Again => {
+                    silent += 1;
+                    let mut d = [0u8; 48];
+                    let mut n = 0;
+                    n = push_bytes(&mut d, n, b"[pd] no offer heard, again n=");
+                    n = crate::push_dec(&mut d, n, u32::from(silent));
+                    n = push_crlf(&mut d, n);
+                    crate::pd_log(&d[..n]);
+                    error = None;
+                    rerun = true;
+                }
+                Silent::Wake => {
+                    boot_wake = false;
+                    crate::pd_log(b"[pd] boot dead line: HR wake\r\n");
+                    RESTART.store(true, Ordering::Relaxed);
+                    error = None;
+                    rerun = true;
+                }
+                Silent::GiveUp => silent = 0,
+            }
         }
+        stored = false;
 
         // r289: the PD-ACTIVE modal's reboot: boot into the listener now, not a
         // rerun that would contract again. r328: whatever ended the session,

@@ -26,6 +26,36 @@ pub fn check_at_boot(flags: u8) -> bool {
     flags & 0x04 != 0 && flags & 0x02 == 0
 }
 
+/// fnb58 r329: attempts without a Hard Reset before a silent charger is given up
+/// on charger-only power, ~0.5 s each. Under the 3 s the screen waits for them.
+pub const RETRIES: u8 = 4;
+
+/// What to do after a session pass that heard nothing from an attached charger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silent {
+    /// Start a session again and keep listening.
+    Again,
+    /// Wake the charger with a Hard Reset.
+    Wake,
+    GiveUp,
+}
+
+/// `reset_pass`: the pass only sent our own Hard Reset, so the charger is just
+/// starting over: a second one would make it start over again (~1 s). `woken`:
+/// the wake was used. Without `pc_power` the wake is never taken: it switches
+/// the meter off, and the target stored for that boot is used up by then.
+pub fn after_silence(reset_pass: bool, pc_power: bool, woken: bool, retries: u8) -> Silent {
+    if reset_pass {
+        Silent::Again
+    } else if pc_power {
+        if woken { Silent::GiveUp } else { Silent::Wake }
+    } else if retries < RETRIES {
+        Silent::Again
+    } else {
+        Silent::GiveUp
+    }
+}
+
 /// Send Hard Reset Signaling on the CC that carries the charger's Rp, both Rd
 /// staying on. Needs the power-on register set and leaves its own: the caller
 /// restores the baseline. `None`: no single Rp found, nothing sent.
@@ -194,6 +224,24 @@ mod tests {
         assert!(needs_direct(true, Some(9_050)));
         assert!(needs_direct(true, None));
         assert!(needs_direct(false, Some(5_080))); // a 5 V contract ends too
+    }
+    #[test]
+    fn no_second_reset_after_our_own() {
+        for pc_power in [true, false] {
+            assert_eq!(after_silence(true, pc_power, false, 0), Silent::Again);
+        }
+        // Still silent in the pass that listened: one wake, on PC power only.
+        assert_eq!(after_silence(false, true, false, 0), Silent::Wake);
+        assert_eq!(after_silence(false, true, true, 0), Silent::GiveUp);
+    }
+    #[test]
+    fn charger_only_power_retries_without_a_reset_and_ends() {
+        for woken in [true, false] {
+            for retries in 0..RETRIES {
+                assert_eq!(after_silence(false, false, woken, retries), Silent::Again);
+            }
+            assert_eq!(after_silence(false, false, woken, RETRIES), Silent::GiveUp);
+        }
     }
     #[test]
     fn boot_check_only_after_a_software_reset() {
