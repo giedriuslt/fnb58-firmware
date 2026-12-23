@@ -89,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r327",
+    None => b"r328",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -424,7 +424,21 @@ async fn main(spawner: Spawner) {
         // contract is made and the legacy trigger can run; nothing fires
         // until the user's OK.
         if let Some((row, mv)) = settings::boot_trigger() {
-            settings::save_boot(&mut flash, &mut store, 0);
+            // r328: after an MCU-only reset the listener first makes sure the
+            // charger let go of the contract; the page stays stored until then
+            // (see pd_task::BOOT_CHECK).
+            let flags = unsafe { embassy_at32::pac::at32f403a::CRM::steal() }
+                .ctrlsts()
+                .read()
+                .bits()
+                >> 26;
+            if fusb302_pd::hard_reset::check_at_boot(flags as u8)
+                && (skip || !settings::passthrough())
+            {
+                pd_task::BOOT_CHECK.store(pd_task::BOOT_CHECK_DUE, Ordering::Relaxed);
+            } else {
+                settings::save_boot(&mut flash, &mut store, 0);
+            }
             if let Some(&protocol) = trigger_core::menu::Protocol::ALL.get(usize::from(row)) {
                 restore_legacy_target(protocol, mv);
                 boot_screen = Some((crate::ui::protocol_screen(protocol), mv));
@@ -1397,7 +1411,9 @@ async fn main(spawner: Spawner) {
                         }
                         sender.push(b"[ui] pd active: reboot accepted\r\n");
                         pd_task::request_reboot();
-                        pd_reboot_at = Some(now_ms.wrapping_add(6000));
+                        // r328: past the 1 s stop hold and two Hard Resets
+                        // with their VBUS waits.
+                        pd_reboot_at = Some(now_ms.wrapping_add(8000));
                     }
                     buttons::BACK => {
                         ui.selecting = true;
@@ -2065,6 +2081,11 @@ async fn main(spawner: Spawner) {
         // target still stored (PC power: no reboot happened) clears it.
         {
             let arm = pd_task::BOOT_ARM.load(Ordering::Relaxed);
+            // r328: the boot check is over, the stored trigger page is used up.
+            if pd_task::BOOT_CHECK.load(Ordering::Relaxed) == pd_task::BOOT_CHECK_DONE {
+                pd_task::BOOT_CHECK.store(0, Ordering::Relaxed);
+                settings::save_boot(&mut flash, &mut store, 0);
+            }
             if arm != 0 {
                 settings::save_boot(&mut flash, &mut store, arm);
                 pd_task::BOOT_ARM.store(0, Ordering::Relaxed);

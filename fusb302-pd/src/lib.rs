@@ -5,6 +5,7 @@
 #![no_std]
 
 pub mod config;
+pub mod hard_reset;
 pub mod header;
 pub mod observation;
 pub mod pd_rx;

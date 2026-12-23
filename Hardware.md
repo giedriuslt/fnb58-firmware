@@ -323,6 +323,15 @@ a **PD ACTIVE / REBOOT?** window instead of failing: OK stores the trigger page
 and row the same way, resets, and the next boot opens that page in listen mode
 (nothing fires on its own); BACK closes the window.
 
+Before that reset the session that holds the contract sends the Hard Reset
+(r328). The FUSB302 keeps Rd on through an MCU reset, so without one the
+charger keeps the PD voltage; r289-r327 rebooted without sending it. If VBUS is
+still above 5.5 V 1 s later, or the session could not send, one Hard Reset goes
+out directly on the charger's CC. The next boot looks once more, only after an
+MCU-only reset, and the page stays stored until then: a Hard Reset that powers
+the meter off still ends on the chosen page, and the power-up after it never
+sends another. Log: `[pd] reboot: session HR=<0|1> vbus=`, `[pd] direct HR:`.
+
 ### PD pages
 
 - **PD PROFILES**: the fixed PDOs as rows (volts in the overview's level colour,

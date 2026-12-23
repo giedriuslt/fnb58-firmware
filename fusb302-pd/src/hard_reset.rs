@@ -1,0 +1,205 @@
+//! fnb58 r328: end a PD contract without a running session. The session's own
+//! Hard Reset needs a live engine, and a new session starts only at 5 V, so
+//! neither can reach a charger still holding a raised voltage.
+use embedded_hal_async::{delay::DelayNs, i2c::I2c};
+
+use crate::pd_sniff::{self, Load, VBUS_DEFAULT_MAX_MV};
+use crate::register::{self, control3, interrupta, power, reset, switches0, switches1};
+use crate::snapshot::ADDRESS;
+
+/// CC samples per line (1 ms apart) before BMC activity makes it undecided.
+const SAMPLES: u8 = 10;
+/// Section 7.31.10.1: without I_HARDSENT by then it counts as sent.
+const COMPLETE_MS: u8 = 5;
+
+/// Leaving a contract: whether the direct Hard Reset is needed after the
+/// session's own attempt (`sent`). An unreadable VBUS counts as raised.
+pub fn needs_direct(sent: bool, vbus_mv: Option<u32>) -> bool {
+    !sent || vbus_mv.is_none_or(|mv| mv > VBUS_DEFAULT_MAX_MV)
+}
+
+/// The boot into a legacy trigger page: whether the charger may still hold the
+/// old contract. Only after a pure software reset: a power-up means VBUS was
+/// gone, and a Hard Reset that powers the meter off cannot come here twice.
+/// `flags`: CRM CTRLSTS bits 26..=31 (0x02 power-on, 0x04 software).
+pub fn check_at_boot(flags: u8) -> bool {
+    flags & 0x04 != 0 && flags & 0x02 == 0
+}
+
+/// Send Hard Reset Signaling on the CC that carries the charger's Rp, both Rd
+/// staying on. Needs the power-on register set and leaves its own: the caller
+/// restores the baseline. `None`: no single Rp found, nothing sent.
+/// `Some(true)`: the chip confirmed it.
+pub async fn send<B: I2c, D: DelayNs>(bus: &mut B, delay: &mut D) -> Result<Option<bool>, B::Error> {
+    const RD: u8 = switches0::PDWN1 | switches0::PDWN2;
+    let write = async |bus: &mut B, register, value| bus.write(ADDRESS, &[register, value]).await;
+    write(
+        bus,
+        register::POWER,
+        power::BANDGAP_WAKE | power::RECEIVER | power::MEASURE | power::OSCILLATOR,
+    )
+    .await?;
+    let mut rp = [false; 2];
+    for (rp, meas) in rp.iter_mut().zip([switches0::MEAS_CC1, switches0::MEAS_CC2]) {
+        write(bus, register::SWITCHES0, RD | meas).await?;
+        for _ in 0..SAMPLES {
+            delay.delay_ms(1).await;
+            let mut status = [0];
+            bus.write_read(ADDRESS, &[register::STATUS0], &mut status).await?;
+            if let Some(load) = pd_sniff::load(status[0]) {
+                // Above the MDAC level is an Rp too (a 3 A one may be).
+                *rp = matches!(load, Load::Rd | Load::Open);
+                break;
+            }
+        }
+    }
+    let (meas, tx) = match rp {
+        [true, false] => (switches0::MEAS_CC1, switches1::TXCC1),
+        [false, true] => (switches0::MEAS_CC2, switches1::TXCC2),
+        _ => return Ok(None),
+    };
+    write(bus, register::SWITCHES0, RD | meas).await?;
+    write(bus, register::RESET, reset::PD_RESET).await?;
+    write(bus, register::SWITCHES1, switches1::SPECREV_2_0 | tx).await?;
+    let mut flags = [0];
+    bus.write_read(ADDRESS, &[register::INTERRUPTA], &mut flags).await?; // read-clear
+    write(
+        bus,
+        register::CONTROL3,
+        control3::n_retries(3) | control3::SEND_HARD_RESET,
+    )
+    .await?;
+    for _ in 0..COMPLETE_MS {
+        delay.delay_ms(1).await;
+        bus.write_read(ADDRESS, &[register::INTERRUPTA], &mut flags).await?;
+        if flags[0] & interrupta::I_HARDSENT != 0 {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use core::convert::Infallible;
+    use embedded_hal_async::i2c::{ErrorType, Operation};
+    use std::vec::Vec;
+
+    struct Chip {
+        /// STATUS0 of each CC; the first `busy` reads show BMC activity.
+        cc: [u8; 2],
+        busy: u8,
+        confirms: bool,
+        selected: usize,
+        sent: bool,
+        writes: Vec<(u8, u8)>,
+    }
+    impl Chip {
+        fn new(cc: [u8; 2]) -> Self {
+            Self { cc, busy: 0, confirms: true, selected: 0, sent: false, writes: Vec::new() }
+        }
+        fn hard_resets(&self) -> usize {
+            self.writes
+                .iter()
+                .filter(|(r, v)| *r == register::CONTROL3 && v & control3::SEND_HARD_RESET != 0)
+                .count()
+        }
+    }
+    impl ErrorType for Chip {
+        type Error = Infallible;
+    }
+    impl I2c for Chip {
+        async fn transaction(
+            &mut self,
+            address: u8,
+            operations: &mut [Operation<'_>],
+        ) -> Result<(), Infallible> {
+            assert_eq!(address, ADDRESS);
+            match operations {
+                &mut [Operation::Write(&[register, value])] => {
+                    self.writes.push((register, value));
+                    if register == register::SWITCHES0 {
+                        // Never an open CC: that would be a detach.
+                        assert_eq!(value & 0x03, 0x03);
+                        self.selected = usize::from(value & switches0::MEAS_CC2 != 0);
+                    }
+                    if register == register::CONTROL3 {
+                        self.sent = true;
+                    }
+                }
+                &mut [Operation::Write(&[register]), Operation::Read(ref mut bytes)] => {
+                    bytes[0] = match register {
+                        register::STATUS0 if self.busy > 0 => {
+                            self.busy -= 1;
+                            0x42
+                        }
+                        register::STATUS0 => self.cc[self.selected],
+                        register::INTERRUPTA if self.sent && self.confirms => {
+                            interrupta::I_HARDSENT
+                        }
+                        _ => 0,
+                    };
+                }
+                _ => panic!("unexpected transaction"),
+            }
+            Ok(())
+        }
+    }
+    struct NoDelay;
+    impl DelayNs for NoDelay {
+        async fn delay_ns(&mut self, _: u32) {}
+    }
+    fn send_on(chip: &mut Chip) -> Option<bool> {
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match core::pin::pin!(send(chip, &mut NoDelay)).poll(&mut cx) {
+            core::task::Poll::Ready(result) => result.unwrap(),
+            core::task::Poll::Pending => panic!("pending"),
+        }
+    }
+    use core::future::Future;
+
+    #[test]
+    fn one_hard_reset_on_the_chargers_cc() {
+        for (cc, tx) in [([0x13, 0x10], switches1::TXCC1), ([0x10, 0x02], switches1::TXCC2)] {
+            let mut chip = Chip::new(cc);
+            assert_eq!(send_on(&mut chip), Some(true));
+            assert_eq!(chip.hard_resets(), 1);
+            // The PD logic is reset and the driver is on before it goes out.
+            let order: Vec<u8> = chip.writes.iter().rev().take(3).map(|(r, _)| *r).collect();
+            assert_eq!(order, [register::CONTROL3, register::SWITCHES1, register::RESET]);
+            assert_eq!(chip.writes[chip.writes.len() - 2].1, switches1::SPECREV_2_0 | tx);
+        }
+    }
+    #[test]
+    fn no_charger_or_two_sources_sends_nothing() {
+        for cc in [[0x10, 0x10], [0x13, 0x13]] {
+            let mut chip = Chip::new(cc);
+            assert_eq!(send_on(&mut chip), None);
+            assert_eq!(chip.hard_resets(), 0);
+        }
+    }
+    #[test]
+    fn waits_out_traffic_and_survives_a_missing_confirmation() {
+        let mut chip = Chip::new([0x13, 0x10]);
+        chip.busy = 4;
+        chip.confirms = false;
+        assert_eq!(send_on(&mut chip), Some(false));
+        assert_eq!(chip.hard_resets(), 1);
+    }
+    #[test]
+    fn direct_reset_unless_sent_and_back_at_5v() {
+        assert!(!needs_direct(true, Some(5_080)));
+        assert!(needs_direct(true, Some(9_050)));
+        assert!(needs_direct(true, None));
+        assert!(needs_direct(false, Some(5_080))); // a 5 V contract ends too
+    }
+    #[test]
+    fn boot_check_only_after_a_software_reset() {
+        assert!(check_at_boot(0x04) && check_at_boot(0x05));
+        assert!(!check_at_boot(0x02) && !check_at_boot(0x03));
+        assert!(!check_at_boot(0x06)); // power-up: never twice in a row
+        assert!(!check_at_boot(0x08) && !check_at_boot(0));
+    }
+}
