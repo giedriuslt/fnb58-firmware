@@ -449,60 +449,33 @@ pub struct Ui {
     /// r171: the armed target voltage (PPS screen's TGT line).
     pd_tgt: u16,
     /// r235: the PPS page's state — the focus (None = closed), the set
-    /// voltage/current, and the body's identity cache.
+    /// voltage/current.
     pub pps_focus: Option<PpsFocus>,
     pub pps_mv: u16,
     pub pps_ma: u16,
-    pps_drawn: (u16, u16, u16, usize, u16, u16, bool),
     /// r261: the TRIGGER picker - the row cursor's mode (OK-gated, the
-    /// r222 directive), the highlighted protocol, and the body's identity.
+    /// r222 directive) and the highlighted protocol.
     pub trig_pick: bool,
     pub trig_sel: Protocol,
-    trig_drawn: Option<(bool, Protocol, [u8; Protocol::ALL.len()])>,
-    /// r261: the AVS page - the voltage editor's focus, the set voltage,
-    /// and the body's identity.
+    /// r261: the AVS page - the voltage editor's focus and the set voltage.
     pub avs_focus: bool,
     pub avs_mv: u16,
-    avs_drawn: Option<(bool, u16, usize, u16, u16, u16, bool, u8, bool, u16)>,
-    /// r189: QC-view identity at the last static redraw (state changes
-    /// only — the fast numbers update in place, see draw_qc).
-    qc_state: u8,
-    qc_outcome: u8,
-    qc_failure: u8,
-    qc_tgt: u16,
-    /// r310: the edit mode (`selecting`) at the last redraw — the target
-    /// frame is yellow while adjusting.
-    qc_sel: bool,
     /// r195: the dynamic rows' last in-place update (ms, wrapping u32).
     qc_dyn_at: u32,
-    /// r252: the QC3 screen's two draw gates (the r239c class): the
-    /// structural identity (state, failure, badge) redraws the card chrome
-    /// once per change; the live values (selected target, bus, D±) overdraw
-    /// in place. `None` bus = no fresh meter reading.
-    qc3_struct: (u8, u8, u8, bool),
-    qc3_live: (u16, Option<u32>, u16, u16),
-    /// r198/r252: the AFC screen's identity at the last redraw (the QC2
-    /// pattern): state, outcome, failure, the pending request and the
-    /// output a session is holding.
-    afc_state: u8,
-    afc_outcome: u8,
-    afc_failure: u8,
-    afc_tgt: u16,
-    afc_held: u16,
-    /// r257: the last detection's D− receive peak (mV), shown on FAIL.
-    afc_peak: u16,
-    /// r310: the edit mode at the last redraw (yellow target frame).
-    afc_sel: bool,
-    /// r269: the FCP/SCP screens' identity at the last redraw.
-    sw_drawn: Option<[u32; 12]>,
+    /// r331: what the open trigger page (the picker, or a protocol's page)
+    /// has on the panel, one word per field ([`Ui::page_changes`]).
+    /// `None` = nothing yet.
+    page_drawn: Option<PageKeys>,
+    /// r331: the body is black already (a screen switch just filled the
+    /// panel), so the page's first draw need not clear it a second time.
+    body_blank: bool,
     /// r229: the profiles selector's state (kws-x1's editing flag and
-    /// the previewed row) plus the body's identity cache.
+    /// the previewed row).
     pub profiles_edit: bool,
     /// r286: a stored-target boot's voltage, waiting for the offer to put
     /// the PROFILES preview on its row (0 = none).
     pub profiles_boot_mv: u16,
     pub profiles_sel: usize,
-    pub profiles_drawn: (bool, usize, usize, u16, bool),
     /// r233: the sniff body's identity (the message count).
     sniff_drawn: u16,
     /// r325: the flipped-plug tag is in the title bar.
@@ -686,6 +659,71 @@ async fn card(lcd: &mut Lcd, x0: u16, y0: u16, x1: u16, y1: u16, label: &[u8], c
     let lx = x0 + 8;
     lcd.fill_window(lx - 3, y0, lx + lw + 2, y0, BLACK).await;
     text(lcd, lx, y0 - 3, label, 1, color).await;
+}
+
+/// r331: one word per field of a trigger page; word 0 is the page and its
+/// layout (see [`Ui::page_changes`]).
+type PageKeys = [u32; 12];
+
+/// r331: fold `values` into one word (FNV-1a over words): a page's layout
+/// key, when the layout depends on a whole list (the charger's offer).
+fn fold(tag: u32, values: impl Iterator<Item = u16>) -> u32 {
+    values.fold(tag, |h, v| (h ^ u32::from(v)).wrapping_mul(0x0100_0193))
+}
+
+/// r331: what a target row shows around its text (QC2, AFC, FCP, PD
+/// PROFILES): the choice frame, its adjusting colour, the badge.
+const ROW_FRAMED: u32 = 1;
+const ROW_EDITED: u32 = 2;
+const ROW_ACTIVE: u32 = 4;
+const ROW_NONE: u32 = 8;
+
+/// r331 (from r314's FCP page): bring a target row's frame and badge from
+/// `old` to `new` in place; `old` 0 = the cleared page. Only the part that
+/// changed is touched: a frame that moves away is redrawn in black, never
+/// cleared with its row.
+async fn target_row(lcd: &mut Lcd, y: u16, old: u32, new: u32, accent: u16) {
+    const FRAME: u32 = ROW_FRAMED | ROW_EDITED;
+    const BADGE: u32 = ROW_ACTIVE | ROW_NONE;
+    if new & FRAME != old & FRAME {
+        let color = if new & ROW_FRAMED != 0 {
+            // r310: yellow while adjusting.
+            edit_color(new & ROW_EDITED != 0, accent)
+        } else {
+            BLACK
+        };
+        lcd.rounded_outline(4, y - 6, 315, y + 22, 5, color).await;
+    }
+    if new & BADGE != old & BADGE {
+        if old & BADGE != 0 {
+            lcd.fill_window(258, y - 2, 312, y + 16, BLACK).await;
+        }
+        if new & ROW_ACTIVE != 0 {
+            lcd.rounded_outline(258, y - 2, 312, y + 16, 5, GREEN).await;
+            text(lcd, 265, y + 2, b"ACTIVE", 1, GREEN).await;
+        } else if new & ROW_NONE != 0 {
+            text(lcd, 270, y + 2, b"NONE", 1, GRAY).await;
+        }
+    }
+}
+
+/// r331: the PPS and AVS pages' OUTPUT line, "OUTPUT 20.000V 3.000A" (21
+/// characters, more than Line12 holds): the contract in force, green when
+/// it is the set level.
+async fn draw_output(lcd: &mut Lcd, y: u16, mv: u16, ma: u16, applied: bool) {
+    let mut line = [0u8; 24];
+    let mut n = push_bytes(&mut line, 0, b"OUTPUT ");
+    n = fixed(&mut line, n, u32::from(mv), 3);
+    n = push_bytes(&mut line, n, b"V ");
+    n = fixed(&mut line, n, u32::from(ma), 3);
+    n = push_byte(&mut line, n, b'A');
+    let color = if applied { GREEN } else { GRAY };
+    field(lcd, 8, y, &line[..n], 22, false, 1, color).await;
+}
+
+/// r331: the bits of row `i` in a packed row word (4 bits per row).
+fn row_bits(rows: u32, i: usize) -> u32 {
+    (rows >> (i * 4)) & 0xF
 }
 
 /// r273: the CAL landing's card tops: VOLTAGE above, CURRENT below.
@@ -892,33 +930,16 @@ impl Ui {
             pps_focus: None,
             pps_mv: 5000,
             pps_ma: 1000,
-            pps_drawn: (u16::MAX, 0, 0, 0, 0, 0, true),
             trig_pick: false,
             trig_sel: Protocol::PdFixed,
-            trig_drawn: None,
             avs_focus: false,
             avs_mv: 9000,
-            avs_drawn: None,
-            qc_state: 0xFF,
-            qc_outcome: 0xFF,
-            qc_failure: 0xFF,
-            qc_tgt: 0xFFFF,
-            qc_sel: false,
             qc_dyn_at: 0,
-            qc3_struct: (0xFF, 0xFF, 0xFF, false),
-            qc3_live: (u16::MAX, None, u16::MAX, u16::MAX),
-            afc_state: 0xFF,
-            afc_outcome: 0xFF,
-            afc_failure: 0xFF,
-            afc_tgt: 0xFFFF,
-            afc_held: 0xFFFF,
-            afc_peak: 0xFFFF,
-            afc_sel: false,
-            sw_drawn: None,
+            page_drawn: None,
+            body_blank: false,
             profiles_edit: false,
             profiles_boot_mv: 0,
             profiles_sel: 0,
-            profiles_drawn: (true, usize::MAX, 0, 0, false),
             sniff_drawn: u16::MAX,
             flip_drawn: false,
             locked: false,
@@ -1483,20 +1504,10 @@ impl Ui {
         self.pd_ma = 0xFFFF;
         self.pd_err = 0xFFFF;
         self.pd_tgt = 0xFFFF;
-        self.qc_state = 0xFF;
-        self.qc_outcome = 0xFF;
-        self.qc_failure = 0xFF;
-        self.qc_tgt = 0xFFFF;
         self.qc_dyn_at = 0;
-        self.qc3_struct = (0xFF, 0xFF, 0xFF, false);
-        self.qc3_live = (u16::MAX, None, u16::MAX, u16::MAX);
-        self.afc_state = 0xFF;
-        self.afc_outcome = 0xFF;
-        self.afc_failure = 0xFF;
-        self.afc_tgt = 0xFFFF;
-        self.afc_held = 0xFFFF;
-        self.afc_peak = 0xFFFF;
-        self.sw_drawn = None;
+        // r331: the trigger pages (picker, PROFILES, PPS, AVS, D+/D-).
+        self.page_drawn = None;
+        self.body_blank = false;
         self.ripple_at = 0;
         self.ripple_tag = 0xFFFF;
         self.set_drawn = -1;
@@ -1504,14 +1515,8 @@ impl Ui {
         self.cal_live = (0, 0, false);
         // r227: the graph redraws its whole plot after a forced repaint.
         self.graph_drawn = (None, self.graph_trace, self.graph_window, self.graph_focus);
-        // r235: the PPS page too.
-        self.pps_drawn = (u16::MAX, 0, 0, 0, 0, 0, true);
-        // r261: the picker and the AVS page too.
-        self.trig_drawn = None;
-        self.avs_drawn = None;
-        // r229/r233: the profiles and sniff bodies too (the notice and
-        // the message list re-arm on a forced repaint).
-        self.profiles_drawn = (true, usize::MAX, 0, 0, false);
+        // r233: the sniff body too (the message list re-arms on a forced
+        // repaint).
         self.sniff_drawn = u16::MAX;
         // r238: the cable page's two gates too.
         self.cable_notice = false;
@@ -1632,6 +1637,7 @@ impl Ui {
                 self.selecting = false;
                 self.force_repaint();
                 lcd.fill_window(0, 30, 319, HINT_Y - 1, BLACK).await;
+                self.body_blank = true;
                 self.draw_hint(lcd).await;
             }
         }
@@ -1759,6 +1765,7 @@ impl Ui {
             core::sync::atomic::Ordering::Relaxed,
         );
         lcd.fill(BLACK).await;
+        self.body_blank = true;
         self.draw_chrome(lcd, screen).await;
     }
 
@@ -1898,6 +1905,27 @@ impl Ui {
         self.draw_hint(lcd).await;
     }
 
+    /// r331: how every trigger page redraws. `keys` holds one word per
+    /// field, word 0 the page and its layout. `None` = the panel is up to
+    /// date. `Some(None)` = the layout is new and the body is cleared now:
+    /// draw everything. `Some(Some(old))` = the same layout: redraw only the
+    /// fields whose word differs, in place, opaque and padded.
+    ///
+    /// The pages used to clear the whole body and repaint it on any change,
+    /// so each LEFT/RIGHT flashed the screen black (user: "flickers a lot").
+    async fn page_changes(&mut self, lcd: &mut Lcd, keys: PageKeys) -> Option<Option<PageKeys>> {
+        let prev = self.page_drawn.replace(keys);
+        if prev == Some(keys) {
+            return None;
+        }
+        let old = prev.filter(|old| old[0] == keys[0]);
+        if old.is_none() && !core::mem::take(&mut self.body_blank) {
+            // From y 30: a top card's label starts at y 31.
+            lcd.fill_window(0, 30, 319, 210, BLACK).await;
+        }
+        Some(old)
+    }
+
     /// r189: the QC screen — state, target, the measured line taps and
     /// the published output. r195 flicker fix: the static rows (fill +
     /// TGT + state + detail) redraw only when the state changes; the
@@ -1919,48 +1947,38 @@ impl Ui {
         let outcome = crate::qc_task::OUTCOME.load(Ordering::Relaxed);
         let failure = crate::qc_task::FAILURE.load(Ordering::Relaxed);
         let tgt_idx = crate::qc_task::TARGET.load(Ordering::Relaxed) as usize;
-        let tgt = crate::qc_task::TARGETS_MV
-            .get(tgt_idx)
-            .copied()
-            .unwrap_or(5000);
-        // r230b: the identity compares the target VALUE, not the index —
-        // index-vs-value was never equal, so the whole body (a full
-        // black fill + every row) redrew at the 100 Hz tick rate and the
-        // screen flickered (the r189 code compared value-vs-value).
-        let statics_changed = state != self.qc_state
-            || outcome != self.qc_outcome
-            || failure != self.qc_failure
-            || tgt != self.qc_tgt
-            || self.selecting != self.qc_sel;
-        if !statics_changed {
-            return;
+        let mut rows = 0u32;
+        for i in 0..crate::qc_task::TARGETS_MV.len() {
+            let mut bits = 0;
+            if tgt_idx == i {
+                // The pending request framed in the accent (kws-x1's
+                // choice frame), and held by the charger in state 3.
+                bits |= ROW_FRAMED;
+                bits |= if self.selecting { ROW_EDITED } else { 0 };
+                bits |= if state == 3 { ROW_ACTIVE } else { 0 };
+            }
+            rows |= bits << (i * 4);
         }
-        self.qc_state = state;
-        self.qc_outcome = outcome;
-        self.qc_failure = failure;
-        self.qc_tgt = tgt;
-        self.qc_sel = self.selecting;
-        lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        let status = u32::from(state) | u32::from(outcome) << 8 | u32::from(failure) << 16;
+        let keys = [0x5143_0002, rows, status, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let Some(old) = self.page_changes(lcd, keys).await else {
+            return;
+        };
+        let old_rows = old.map_or(0, |old| old[1]);
         for (i, &mv) in crate::qc_task::TARGETS_MV.iter().enumerate() {
             let y = 40 + i as u16 * 34;
-            let selected = tgt_idx == i;
-            if selected {
-                // The pending request framed in the accent (kws-x1's
-                // choice frame); r310: yellow while adjusting.
-                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, edit_color(self.selecting, ORANGE))
-                    .await;
+            if old.is_none() {
+                let mut l = Line12::new();
+                // kws-x1's row label: whole volts ("5V", "20V").
+                l.num_u32(u32::from(mv) / 1000, 0);
+                l.push(b"V");
+                l.pad();
+                lcd.draw_text(12, y, l.bytes(), 2, level_color(mv), BLACK).await;
             }
-            let mut l = Line12::new();
-            // kws-x1's row label: whole volts ("5V", "20V").
-            l.num_u32(u32::from(mv) / 1000, 0);
-            l.push(b"V");
-            l.pad();
-            lcd.draw_text(12, y, l.bytes(), 2, level_color(mv), BLACK).await;
-            if state == 3 && selected {
-                // ACTIVE: the charger is holding this target.
-                lcd.rounded_outline(258, y - 2, 312, y + 16, 5, GREEN).await;
-                text(lcd, 265, y + 2, b"ACTIVE", 1, GREEN).await;
-            }
+            target_row(lcd, y, row_bits(old_rows, i), row_bits(rows, i), ORANGE).await;
+        }
+        if old.is_some_and(|old| old[2] == keys[2]) {
+            return;
         }
         // The status row: the failure reason, or the follow verdict
         // (kws-x1's per-row status, kept as one row here).
@@ -1986,7 +2004,7 @@ impl Ui {
         // + the outcome 2 = "QC ACTIVE OUTPUT FOLLOWED" = 25 > 24 — the
         // device froze mid-draw). 25 chars x 12 px (scale 2) = 300 px
         // from x=8: fits the 320-px screen.
-        // r252: drawn with draw_text, NOT text() — the helper copies into
+        // r252: NOT drawn with text() — the helper copies into
         // a 24-byte buffer, so the line above still lost its tail and
         // read "QC ACTIVE OUTPUT FOLLO".
         let mut line = [0u8; 32];
@@ -1999,16 +2017,9 @@ impl Ui {
             line[n..n + detail.len()].copy_from_slice(detail);
             n += detail.len();
         }
-        line[n] = 0;
-        lcd.draw_text(
-            8,
-            184,
-            &line,
-            2,
-            if state == 4 { ORANGE } else { CYAN },
-            BLACK,
-        )
-        .await;
+        // r331: padded to the full row, so a shorter status erases a longer.
+        let color = if state == 4 { ORANGE } else { CYAN };
+        field(lcd, 8, 184, &line[..n], 26, false, 2, color).await;
     }
 
     /// r196: the QC3 screen. r230: kws-x1's card layout — the STEPS card
@@ -2057,17 +2068,27 @@ impl Ui {
                 crate::settings::applied()
                     .millivolts(crate::qc_task::METER_BUS_RAW.load(Ordering::Relaxed))
             });
-        // r310: the edit mode is structural (the SET card's colour).
-        let struct_ident = (state, failure, pill, self.selecting);
-        let live = (target, bus, dp, dm);
-        if struct_ident == self.qc3_struct && live == self.qc3_live {
+        // r331: one word per card value and one for the pill; the edit mode
+        // (the SET card's colour) rides with the target.
+        let keys = [
+            0x5143_0003,
+            u32::from(target) | u32::from(self.selecting) << 16,
+            bus.unwrap_or(u32::MAX),
+            u32::from(dp) | u32::from(dm) << 16,
+            u32::from(pill),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let Some(old) = self.page_changes(lcd, keys).await else {
             return;
-        }
-        if struct_ident != self.qc3_struct {
-            self.qc3_struct = struct_ident;
-            // The fill erased the values too: force the live pass.
-            self.qc3_live = (u16::MAX, None, u16::MAX, u16::MAX);
-            lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        };
+        let changed = |i: usize| old.is_none_or(|old| old[i] != keys[i]);
+        if old.is_none() {
             // The STEPS card: the continuous range (qc3's own constants).
             card(lcd, 4, 34, 315, 66, b"STEPS", ORANGE).await;
             let mut steps = [0u8; 24];
@@ -2082,17 +2103,41 @@ impl Ui {
             steps[n] = 0;
             text(lcd, 12, 42, &steps, 2, WHITE).await;
 
-            // The SET VOLTAGE card (the selected target, the highlight)
-            // and the VBUS card side by side.
+            card(lcd, 164, 72, 315, 146, b"VBUS", WHITE).await;
+            // The LINES card: the D± taps left, the state pill right.
+            card(lcd, 4, 152, 315, 190, b"LINES", GREEN).await;
+        }
+        // Values in place, fixed-width pads as the erasers. 7 cells = 126 px
+        // at scale 3: each band ends inside its own card.
+        if changed(1) {
             // r310: the SET card goes yellow while adjusting (the CAL
             // rule), so VBUS moved from yellow to white — two yellow
             // cards would not show which one is being edited.
-            card(lcd, 4, 72, 156, 146, b"SET VOLTAGE", edit_color(self.selecting, CYAN)).await;
-            card(lcd, 164, 72, 315, 146, b"VBUS", WHITE).await;
-
-            // The LINES card: the D± taps left, the state pill right (the
-            // QC2 rows' pill: outlined, the label at scale 1 inside).
-            card(lcd, 4, 152, 315, 190, b"LINES", GREEN).await;
+            let color = edit_color(self.selecting, CYAN);
+            if old.is_none_or(|old| old[1] >> 16 != keys[1] >> 16) {
+                card(lcd, 4, 72, 156, 146, b"SET VOLTAGE", color).await;
+            }
+            value_text(lcd, 12, 86, u32::from(target), 3, b"V", color, 7).await;
+        }
+        if changed(2) {
+            match bus {
+                Some(mv) => value_text(lcd, 172, 86, mv, 3, b"V", WHITE, 7).await,
+                None => field(lcd, 172, 86, b"--.---V", 7, false, 3, WHITE).await,
+            }
+        }
+        if changed(3) {
+            // 10 cells each: D+ ends at x=131, D- starts at x=132 and
+            // ends before the pill at 258.
+            for (x, name, mv) in [(12, b"D+ ", dp), (132, b"D- ", dm)] {
+                let mut l = Line12::new();
+                l.push(name);
+                l.num_u32(u32::from(mv), 3);
+                l.push(b"V");
+                field(lcd, x, 162, l.bytes(), 10, false, 2, WHITE).await;
+            }
+        }
+        if changed(4) {
+            // The QC2 rows' pill: outlined, the label at scale 1 inside.
             // Index by `pill`: none, NO DCP, NO QC, ACTIVE, STEPPING.
             const PILLS: [(&[u8], u16); 5] = [
                 (b"", GRAY),
@@ -2102,55 +2147,15 @@ impl Ui {
                 (b"STEPPING", ORANGE),
             ];
             let (label, color) = PILLS[pill as usize];
+            if old.is_some() {
+                lcd.fill_window(258, 160, 312, 178, BLACK).await;
+            }
             if !label.is_empty() {
                 lcd.rounded_outline(258, 160, 312, 178, 5, color).await;
                 // Centred in the pill (55 px wide, 6 px per glyph).
-                text(
-                    lcd,
-                    258 + (55 - label.len() as u16 * 6) / 2,
-                    164,
-                    label,
-                    1,
-                    color,
-                )
-                .await;
+                let x = 258 + (55 - label.len() as u16 * 6) / 2;
+                text(lcd, x, 164, label, 1, color).await;
             }
-        }
-        if live != self.qc3_live {
-            self.qc3_live = live;
-            // In place, fixed-width pads as the erasers. 7 cells = 126 px
-            // at scale 3: each band ends inside its own card.
-            let set_color = edit_color(self.selecting, CYAN);
-            value_text(lcd, 12, 86, u32::from(target), 3, b"V", set_color, 7).await;
-            match bus {
-                Some(mv) => value_text(lcd, 172, 86, mv, 3, b"V", WHITE, 7).await,
-                None => {
-                    let mut v = Line12::new();
-                    v.push(b"--.---V");
-                    while v.len < 7 {
-                        v.push(b" ");
-                    }
-                    lcd.draw_text(172, 86, v.bytes(), 3, WHITE, BLACK).await;
-                }
-            }
-            // 10 cells each: D+ ends at x=131, D- starts at x=132 and
-            // ends before the pill at 258.
-            let mut ldp = Line12::new();
-            ldp.push(b"D+ ");
-            ldp.num_u32(u32::from(dp), 3);
-            ldp.push(b"V");
-            while ldp.len < 10 {
-                ldp.push(b" ");
-            }
-            lcd.draw_text(12, 162, ldp.bytes(), 2, WHITE, BLACK).await;
-            let mut ldm = Line12::new();
-            ldm.push(b"D- ");
-            ldm.num_u32(u32::from(dm), 3);
-            ldm.push(b"V");
-            while ldm.len < 10 {
-                ldm.push(b" ");
-            }
-            lcd.draw_text(132, 162, ldm.bytes(), 2, WHITE, BLACK).await;
         }
     }
 
@@ -2173,45 +2178,41 @@ impl Ui {
         let tgt = crate::qc_task::AFC_TARGET.load(Ordering::Relaxed);
         let held = crate::qc_task::AFC_SET_MV.load(Ordering::Relaxed);
         let peak = crate::qc_task::AFC_RX_PEAK_MV.load(Ordering::Relaxed);
-        if state == self.afc_state
-            && outcome == self.afc_outcome
-            && failure == self.afc_failure
-            && tgt == self.afc_tgt
-            && held == self.afc_held
-            && peak == self.afc_peak
-            && self.selecting == self.afc_sel
-        {
-            return;
-        }
-        self.afc_state = state;
-        self.afc_outcome = outcome;
-        self.afc_failure = failure;
-        self.afc_tgt = tgt;
-        self.afc_held = held;
-        self.afc_peak = peak;
-        self.afc_sel = self.selecting;
-        lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        let mut rows = 0u32;
         for (i, &mv) in crate::qc_task::AFC_TARGETS_MV.iter().enumerate() {
-            let y = 40 + i as u16 * 34;
+            let mut bits = 0;
             if mv == tgt {
-                // The pending request framed in the screen's accent (the
-                // QC2 choice frame); r310: yellow while adjusting.
-                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, edit_color(self.selecting, CYAN))
-                    .await;
+                // The pending request framed in the screen's accent.
+                bits |= ROW_FRAMED;
+                bits |= if self.selecting { ROW_EDITED } else { 0 };
             }
-            let mut l = Line12::new();
-            // kws-x1's row label: whole volts ("5V", "12V").
-            l.num_u32(u32::from(mv) / 1000, 0);
-            l.push(b"V");
-            l.pad();
-            lcd.draw_text(12, y, l.bytes(), 2, level_color(mv), BLACK).await;
             // 7 = qc_task's STATE_AFC: an AFC session is live and holds
             // this request.
             if state == 7 && mv == held {
-                // ACTIVE: the charger is holding this request.
-                lcd.rounded_outline(258, y - 2, 312, y + 16, 5, GREEN).await;
-                text(lcd, 265, y + 2, b"ACTIVE", 1, GREEN).await;
+                bits |= ROW_ACTIVE;
             }
+            rows |= bits << (i * 4);
+        }
+        let status = u32::from(state) | u32::from(outcome) << 8 | u32::from(failure) << 16;
+        let keys = [0x4146_0001, rows, status, u32::from(peak), 0, 0, 0, 0, 0, 0, 0, 0];
+        let Some(old) = self.page_changes(lcd, keys).await else {
+            return;
+        };
+        let old_rows = old.map_or(0, |old| old[1]);
+        for (i, &mv) in crate::qc_task::AFC_TARGETS_MV.iter().enumerate() {
+            let y = 40 + i as u16 * 34;
+            if old.is_none() {
+                let mut l = Line12::new();
+                // kws-x1's row label: whole volts ("5V", "12V").
+                l.num_u32(u32::from(mv) / 1000, 0);
+                l.push(b"V");
+                l.pad();
+                lcd.draw_text(12, y, l.bytes(), 2, level_color(mv), BLACK).await;
+            }
+            target_row(lcd, y, row_bits(old_rows, i), row_bits(rows, i), CYAN).await;
+        }
+        if old.is_some_and(|old| old[2..4] == keys[2..4]) {
+            return;
         }
         // The status row (the QC2 one's shape): the state and the failure
         // reason or the follow verdict. Another trigger's session (the
@@ -2258,7 +2259,7 @@ impl Ui {
         // 32 bytes: the worst case ("AFC ACTIVE OUTPUT FOLLOWED") is 26
         // bytes (the r247 class — QC2's 24-byte buffer panicked on its 25).
         // 26 chars x 12 px (scale 2) = 312 px from x=8: the 320-px screen
-        // exactly. Drawn with draw_text, NOT text(): the helper copies
+        // exactly. NOT drawn with text(): the helper copies
         // into a 24-byte buffer and cut this line at 23 characters.
         let mut line = [0u8; 32];
         let mut n = 0;
@@ -2278,16 +2279,9 @@ impl Ui {
             n = crate::push_dec(&mut line, n, u32::from(peak));
             n = push_bytes(&mut line, n, b"mV");
         }
-        line[n] = 0;
-        lcd.draw_text(
-            8,
-            184,
-            &line,
-            2,
-            if state == 4 { ORANGE } else { CYAN },
-            BLACK,
-        )
-        .await;
+        // r331: padded to the full row, so a shorter status erases a longer.
+        let color = if state == 4 { ORANGE } else { CYAN };
+        field(lcd, 8, 184, &line[..n], 26, false, 2, color).await;
     }
 
     /// r269: the FCP/SCP status row (draw_afc's shape): the protocol in
@@ -2399,18 +2393,18 @@ impl Ui {
         }
         let count = levels.iter().take_while(|&&mv| mv != 0).count();
         let listed = &levels[..count];
-        // Per row: bit0 framed, bit1 adjusting colour, bit2 ACTIVE, bit3 NONE.
         let mut rows = 0u32;
         for (i, &mv) in q::FCP_TARGETS_MV.iter().enumerate() {
             let level = trigger_core::single_wire::fcp_level(listed, mv);
             let framed = mv == tgt;
             let active = state == 9 && mode == q::MODE_FCP && level.is_some_and(|l| l == held);
             let none = !active && !listed.is_empty() && level.is_none();
-            let bits = u32::from(framed)
-                | u32::from(framed && self.selecting) << 1
-                | u32::from(active) << 2
-                | u32::from(none) << 3;
-            rows |= bits << (i * 8);
+            let mut bits = 0;
+            bits |= if framed { ROW_FRAMED } else { 0 };
+            bits |= if framed && self.selecting { ROW_EDITED } else { 0 };
+            bits |= if active { ROW_ACTIVE } else { 0 };
+            bits |= if none { ROW_NONE } else { 0 };
+            rows |= bits << (i * 4);
         }
         let status = Self::sw_status_key();
         let keys = [
@@ -2427,55 +2421,21 @@ impl Ui {
             0,
             0,
         ];
-        let prev = self.sw_drawn;
-        if prev == Some(keys) {
+        let Some(old) = self.page_changes(lcd, keys).await else {
             return;
-        }
-        self.sw_drawn = Some(keys);
-        let full = prev.is_none_or(|p| p[0] != keys[0]);
-        let changed = |i: usize| full || prev.is_none_or(|p| p[i] != keys[i]);
-        if full {
-            lcd.fill_window(0, 32, 319, 210, BLACK).await;
-        }
-
-        let old_rows = if full { 0 } else { prev.map_or(0, |p| p[1]) };
+        };
+        let changed = |i: usize| old.is_none_or(|old| old[i] != keys[i]);
+        let old_rows = old.map_or(0, |old| old[1]);
         for (i, &mv) in q::FCP_TARGETS_MV.iter().enumerate() {
             let y = 40 + i as u16 * 34;
-            let bits = (rows >> (i * 8)) & 0xFF;
-            let old = (old_rows >> (i * 8)) & 0xFF;
-            if full {
+            if old.is_none() {
                 let mut l = Line12::new();
                 l.num_u32(u32::from(mv) / 1000, 0);
                 l.push(b"V");
                 l.pad();
                 lcd.draw_text(12, y, l.bytes(), 2, level_color(mv), BLACK).await;
             }
-            // The frame: drawn in its colour, or erased in black.
-            if full || (bits & 0b11) != (old & 0b11) {
-                let frame = if bits & 1 != 0 {
-                    // r310: yellow while adjusting.
-                    edit_color(bits & 2 != 0, RED_BADGE)
-                } else {
-                    BLACK
-                };
-                if full && frame == BLACK {
-                    // Nothing to draw on a cleared page.
-                } else {
-                    lcd.rounded_outline(4, y - 6, 315, y + 22, 5, frame).await;
-                }
-            }
-            // The ACTIVE / NONE badge.
-            if full || (bits & 0b1100) != (old & 0b1100) {
-                if !full {
-                    lcd.fill_window(258, y - 2, 312, y + 16, BLACK).await;
-                }
-                if bits & 4 != 0 {
-                    lcd.rounded_outline(258, y - 2, 312, y + 16, 5, GREEN).await;
-                    text(lcd, 265, y + 2, b"ACTIVE", 1, GREEN).await;
-                } else if bits & 8 != 0 {
-                    text(lcd, 270, y + 2, b"NONE", 1, GRAY).await;
-                }
-            }
+            target_row(lcd, y, row_bits(old_rows, i), row_bits(rows, i), RED_BADGE).await;
         }
 
         if changed(2) || changed(3) || changed(4) {
@@ -2542,16 +2502,12 @@ impl Ui {
             0,
             0,
         ];
-        let prev = self.sw_drawn;
-        if prev == Some(keys) {
+        let Some(old) = self.page_changes(lcd, keys).await else {
             return;
-        }
-        self.sw_drawn = Some(keys);
-        let full = prev.is_none_or(|p| p[0] != keys[0]);
-        let changed = |i: usize| full || prev.is_none_or(|p| p[i] != keys[i]);
+        };
+        let changed = |i: usize| old.is_none_or(|old| old[i] != keys[i]);
 
-        if full {
-            lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        if old.is_none() {
             card(lcd, 4, 38, 315, 70, b"RANGE", RED_BADGE).await;
             card(lcd, 164, 80, 315, 150, b"HELD", GREEN).await;
             text(lcd, 8, 162, b"5.000V STOPS SCP", 1, GRAY).await;
@@ -2580,15 +2536,17 @@ impl Ui {
         if changed(3) {
             // r310: the SET card and its value yellow while adjusting.
             let set_color = edit_color(self.selecting, CYAN);
-            card(lcd, 4, 80, 156, 150, b"SET VOLTAGE", set_color).await;
+            // The outline only with the edit mode, not on every step.
+            if old.is_none_or(|old| old[3] >> 16 != keys[3] >> 16) {
+                card(lcd, 4, 80, 156, 150, b"SET VOLTAGE", set_color).await;
+            }
             value_text(lcd, 12, 100, u32::from(tgt), 3, b"V", set_color, 7).await;
         }
 
         if changed(4) || changed(5) {
-            let was_held = !full && prev.is_some_and(|p| p[4] != 0);
-            if !full && was_held != held {
+            if old.is_some_and(|old| (old[4] != 0) != held) {
                 // "--" and the value sit on different rows.
-                lcd.fill_window(166, 84, 313, 148, BLACK).await;
+                lcd.fill_window(170, 90, 309, 144, BLACK).await;
             }
             if held {
                 value_text(lcd, 172, 94, u32::from(held_mv), 3, b"V", GREEN, 7).await;
@@ -2660,16 +2618,12 @@ impl Ui {
             0,
             0,
         ];
-        let prev = self.sw_drawn;
-        if prev == Some(keys) {
+        let Some(old) = self.page_changes(lcd, keys).await else {
             return;
-        }
-        self.sw_drawn = Some(keys);
-        let full = prev.is_none_or(|p| p[0] != keys[0]);
-        let changed = |i: usize| full || prev.is_none_or(|p| p[i] != keys[i]);
+        };
+        let changed = |i: usize| old.is_none_or(|old| old[i] != keys[i]);
 
-        if full {
-            lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        if old.is_none() {
             card(lcd, 4, 38, 315, 70, b"MODES", UFCS_ACCENT).await;
             card(lcd, 164, 80, 315, 150, b"HELD", GREEN).await;
             // The LCD font has no '=' or '(' and draws 'X' as a cross.
@@ -2700,7 +2654,10 @@ impl Ui {
 
         if changed(3) {
             let set_color = edit_color(self.selecting, CYAN);
-            card(lcd, 4, 80, 156, 150, b"SET VOLTAGE", set_color).await;
+            // The outline only with the edit mode, not on every step.
+            if old.is_none_or(|old| old[3] >> 16 != keys[3] >> 16) {
+                card(lcd, 4, 80, 156, 150, b"SET VOLTAGE", set_color).await;
+            }
             if tgt == 0 {
                 field(lcd, 12, 100, b"STOP", 7, false, 3, set_color).await;
             } else {
@@ -2709,11 +2666,10 @@ impl Ui {
         }
 
         if changed(4) {
-            let was_held = prev.is_some_and(|p| p[4] != 0) && !full;
-            if was_held != held && !full {
+            if old.is_some_and(|old| (old[4] != 0) != held) {
                 // "--" and the value sit on different rows: clear the
                 // card's inside once when one replaces the other.
-                lcd.fill_window(166, 84, 313, 148, BLACK).await;
+                lcd.fill_window(170, 90, 309, 144, BLACK).await;
             }
             if held {
                 value_text(lcd, 172, 94, u32::from(held_mv), 3, b"V", GREEN, 7).await;
@@ -3876,25 +3832,40 @@ impl Ui {
         // drawn before the sniffer started switches to its notice.
         // r267: or waiting with Rd off (pd_task::sink_off).
         let sniffing = crate::pd_task::sink_off();
-        let ident = (
-            self.profiles_edit,
-            self.profiles_sel,
-            n,
-            if contracted { contract_mv } else { 0 },
-            sniffing,
-        );
-        if ident == self.profiles_drawn {
-            return;
+        let caps = (0..n).flat_map(|i| {
+            [
+                crate::pd_task::CAPS_MV[i].load(Ordering::Relaxed),
+                crate::pd_task::CAPS_MA[i].load(Ordering::Relaxed),
+            ]
+        });
+        let layout = if sniffing { 0x5044_0001 } else { fold(0x5044_0002, caps) };
+        let mut rows = 0u32;
+        for i in 0..n {
+            let mv = crate::pd_task::CAPS_MV[i].load(Ordering::Relaxed);
+            let mut bits = 0;
+            if self.profiles_edit && self.profiles_sel == i {
+                // The previewed row framed (kws-x1's editing frame); r310:
+                // yellow (it only shows in edit mode), apart from the
+                // green ACTIVE badge.
+                bits |= ROW_FRAMED | ROW_EDITED;
+            }
+            if contracted && mv == contract_mv {
+                bits |= ROW_ACTIVE;
+            }
+            rows |= bits << (i * 4);
         }
-        self.profiles_drawn = ident;
-        lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        // The edit flag has its own word: the hint row follows it.
+        let keys = [layout, rows, u32::from(self.profiles_edit), 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let Some(old) = self.page_changes(lcd, keys).await else {
+            return;
+        };
         if sniffing {
             // r264: gated on the RUNNING sniffer, not the stored flag (a
             // saved PD PASS only applies at the next boot, and a sniffer
             // that could not start falls back to the sink).
             // kws-x1 HIDES the sink pages in passthrough (the meter never
             // negotiates); fnb58's flat screen list shows the notice.
-            text(lcd, 76, 100, b"PASSTHROUGH: SINK OFF", 2, GRAY).await;
+            text(lcd, 35, 100, b"PASSTHROUGH: SINK OFF", 2, GRAY).await;
             text(lcd, 100, 130, passthrough_note(), 1, GRAY).await;
             self.draw_hint(lcd).await;
             return;
@@ -3910,11 +3881,11 @@ impl Ui {
             let mv = crate::pd_task::CAPS_MV[i].load(Ordering::Relaxed);
             let ma = crate::pd_task::CAPS_MA[i].load(Ordering::Relaxed);
             let y = 40 + i as u16 * 30;
-            if self.profiles_edit && self.profiles_sel == i {
-                // The previewed row framed (kws-x1's editing frame);
-                // r310: yellow (it only shows in edit mode), apart from
-                // the green ACTIVE badge.
-                lcd.rounded_outline(4, y - 6, 315, y + 22, 5, YELLOW).await;
+            let old_row = old.map_or(0, |old| row_bits(old[1], i));
+            target_row(lcd, y, old_row, row_bits(rows, i), YELLOW).await;
+            if old.is_some() {
+                // The offer is part of the layout: the numbers stand.
+                continue;
             }
             // The voltage in the overview's level colour (kws-x1's
             // level_color), the amps and watts in gray.
@@ -3938,11 +3909,6 @@ impl Ui {
             w.num_u32((u32::from(mv) * u32::from(ma) + 500_000) / 1_000_000, 0);
             w.push(b"W");
             field(lcd, 210, y, w.bytes(), 4, false, 2, GRAY).await;
-            if contracted && mv == contract_mv {
-                // The ACTIVE badge (kws-x1's green rounded outline).
-                lcd.rounded_outline(258, y - 2, 312, y + 16, 5, GREEN).await;
-                text(lcd, 265, y + 2, b"ACTIVE", 1, GREEN).await;
-            }
         }
         self.draw_hint(lcd).await;
     }
@@ -4114,7 +4080,7 @@ impl Ui {
                 self.cable_notice = true;
                 self.cable_ident = None;
                 lcd.fill_window(0, 32, 319, 210, BLACK).await;
-                text(lcd, 76, 100, b"PASSTHROUGH: SINK OFF", 2, GRAY).await;
+                text(lcd, 35, 100, b"PASSTHROUGH: SINK OFF", 2, GRAY).await;
                 text(lcd, 100, 130, passthrough_note(), 1, GRAY).await;
                 self.draw_hint(lcd).await;
             }
@@ -4387,17 +4353,22 @@ impl Ui {
             return;
         }
         let facts = trigger_facts();
-        let mut statuses = [0u8; Protocol::ALL.len()];
-        for (slot, protocol) in statuses.iter_mut().zip(Protocol::ALL) {
-            *slot = trigger_core::menu::status(protocol, &facts) as u8;
-        }
-        let ident = Some((self.trig_pick, self.trig_sel, statuses));
-        if ident == self.trig_drawn {
-            return;
-        }
-        self.trig_drawn = ident;
-        lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        // One word per row: its status, the cursor on it, the picker open.
+        let mut keys: PageKeys = [0; 12];
+        keys[0] = 0x5452_0001;
         for (row, protocol) in Protocol::ALL.into_iter().enumerate() {
+            let selected = protocol == self.trig_sel;
+            keys[1 + row] = trigger_core::menu::status(protocol, &facts) as u32
+                | u32::from(selected) << 8
+                | u32::from(selected && self.trig_pick) << 9;
+        }
+        let Some(old) = self.page_changes(lcd, keys).await else {
+            return;
+        };
+        for (row, protocol) in Protocol::ALL.into_iter().enumerate() {
+            if old.is_some_and(|old| old[1 + row] == keys[1 + row]) {
+                continue;
+            }
             // r269: eight rows (FCP, SCP joined) in the 34..210 band.
             // r314: nine with UFCS - 19 px pitch, 18 px outlines around
             // the 16 px scale-2 text.
@@ -4426,15 +4397,13 @@ impl Ui {
             }
             n = push_bytes(&mut name, n, protocol.label());
             text(lcd, 10, y0 + 2, &name[..n], 2, name_color).await;
-            let label = status.label();
-            if !label.is_empty() {
-                let color = match status {
-                    Status::Active => GREEN,
-                    Status::Offered => CYAN,
-                    _ => GRAY,
-                };
-                text(lcd, 307 - label.len() as u16 * 12, y0 + 2, label, 2, color).await;
-            }
+            let color = match status {
+                Status::Active => GREEN,
+                Status::Offered => CYAN,
+                _ => GRAY,
+            };
+            // 7 cells: the longest status, "OFFERED".
+            field(lcd, 307 - 7 * 12, y0 + 2, status.label(), 7, true, 2, color).await;
         }
         self.draw_hint(lcd).await;
     }
@@ -4469,104 +4438,102 @@ impl Ui {
             false
         };
         let shown_vbus = if off_by { (vbus.saturating_add(50) / 100).max(1) } else { 0 };
-        let ident = Some((
-            self.avs_focus,
-            self.avs_mv,
-            n,
-            ranges.first().map_or(0, |r| r.max_mv ^ r.ma_15v ^ r.ma_20v),
-            sel_mv,
-            sel_ma,
-            contracted,
-            kind,
-            declined,
-            shown_vbus,
-        ));
-        if ident == self.avs_drawn {
+        // The OUTPUT row: the established contract, ACTIVE when it is an
+        // AVS contract at the set voltage.
+        let applied = contracted && kind == 2 && sel_mv == self.avs_mv;
+        let layout = fold(
+            0x5044_0003,
+            ranges.iter().flat_map(|r| [r.min_mv, r.max_mv, r.ma_15v, r.ma_20v]),
+        );
+        let keys = [
+            layout,
+            u32::from(self.avs_mv) | u32::from(self.avs_focus) << 16,
+            u32::from(sel_mv) | u32::from(sel_ma) << 16,
+            u32::from(applied)
+                | u32::from(contracted) << 1
+                | u32::from(declined) << 2
+                | u32::from(shown_vbus) << 8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let Some(old) = self.page_changes(lcd, keys).await else {
             return;
-        }
-        self.avs_drawn = ident;
-        lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        };
+        let changed = |i: usize| old.is_none_or(|old| old[i] != keys[i]);
         if n == 0 {
             text(lcd, 124, 100, b"NO AVS", 2, CYAN).await;
             text(lcd, 56, 130, b"CHARGER OFFERS NO AVS", 1, GRAY).await;
             self.draw_hint(lcd).await;
             return;
         }
-        // The ranges card, one row per SPR AVS APDO:
-        // "9.0-20.0V 3.00A/2.25A" (the 9-15 V and 15-20 V currents).
-        card(lcd, 4, 34, 315, 34 + 20 + n as u16 * 14, b"AVS RANGE", CYAN).await;
-        for (k, range) in ranges.iter().enumerate() {
-            let mut b = [0u8; 24];
-            let mut m = fixed(&mut b, 0, u32::from(range.min_mv) / 100, 1);
-            m = push_byte(&mut b, m, b'-');
-            m = fixed(&mut b, m, u32::from(range.max_mv) / 100, 1);
-            m = push_bytes(&mut b, m, b"V ");
-            m = fixed(&mut b, m, u32::from(range.ma_15v) / 10, 2);
-            m = push_byte(&mut b, m, b'A');
-            if range.ma_20v != 0 {
-                m = push_byte(&mut b, m, b'/');
-                m = fixed(&mut b, m, u32::from(range.ma_20v) / 10, 2);
+        if old.is_none() {
+            // The ranges card, one row per SPR AVS APDO:
+            // "9.0-20.0V 3.00A/2.25A" (the 9-15 V and 15-20 V currents).
+            card(lcd, 4, 34, 315, 34 + 20 + n as u16 * 14, b"AVS RANGE", CYAN).await;
+            for (k, range) in ranges.iter().enumerate() {
+                let mut b = [0u8; 24];
+                let mut m = fixed(&mut b, 0, u32::from(range.min_mv) / 100, 1);
+                m = push_byte(&mut b, m, b'-');
+                m = fixed(&mut b, m, u32::from(range.max_mv) / 100, 1);
+                m = push_bytes(&mut b, m, b"V ");
+                m = fixed(&mut b, m, u32::from(range.ma_15v) / 10, 2);
                 m = push_byte(&mut b, m, b'A');
+                if range.ma_20v != 0 {
+                    m = push_byte(&mut b, m, b'/');
+                    m = fixed(&mut b, m, u32::from(range.ma_20v) / 10, 2);
+                    m = push_byte(&mut b, m, b'A');
+                }
+                text(lcd, 305 - m as u16 * 6, 44 + k as u16 * 14, &b[..m], 1, CYAN).await;
             }
-            text(lcd, 305 - m as u16 * 6, 44 + k as u16 * 14, &b[..m], 1, CYAN).await;
         }
         let top = 74 + n as u16 * 14;
-        // The SET VOLTAGE editor (yellow while focused) with the current
-        // an AVS Request at that voltage asks for.
-        let color = if self.avs_focus { YELLOW } else { CYAN };
-        card(lcd, 4, top, 315, top + 66, b"SET VOLTAGE", color).await;
-        let mut v = Line12::new();
-        v.num_u32(u32::from(self.avs_mv), 3);
-        v.push(b"V");
-        lcd.draw_text(12, top + 14, v.bytes(), 2, color, BLACK).await;
-        if let Some(range) = trigger_core::avs::range_for(self.avs_mv, ranges) {
+        if changed(1) {
+            // The SET VOLTAGE editor (yellow while focused) with the
+            // current an AVS Request at that voltage asks for.
+            let color = edit_color(self.avs_focus, CYAN);
+            if old.is_none_or(|old| old[1] >> 16 != keys[1] >> 16) {
+                card(lcd, 4, top, 315, top + 66, b"SET VOLTAGE", color).await;
+            }
+            value_text(lcd, 12, top + 14, u32::from(self.avs_mv), 2, b"V", color, 7).await;
             let mut b = [0u8; 24];
             let mut m = 0;
-            m = push_bytes(&mut b, m, b"REQ ");
-            m = fixed(&mut b, m, u32::from(range.request_ma(self.avs_mv)), 3);
-            m = push_byte(&mut b, m, b'A');
-            text(lcd, 12, top + 44, &b[..m], 1, GRAY).await;
+            if let Some(range) = trigger_core::avs::range_for(self.avs_mv, ranges) {
+                m = push_bytes(&mut b, m, b"REQ ");
+                m = fixed(&mut b, m, u32::from(range.request_ma(self.avs_mv)), 3);
+                m = push_byte(&mut b, m, b'A');
+            }
+            field(lcd, 12, top + 44, &b[..m], 11, false, 1, GRAY).await;
         }
-        // The OUTPUT row: the established contract, ACTIVE when it is an
-        // AVS contract at the set voltage.
-        let applied = contracted && kind == 2 && sel_mv == self.avs_mv;
-        // (A 24-byte line: Line12's 12 cells cut the unit off.)
-        let mut o = [0u8; 24];
-        let mut m = 0;
-        m = push_bytes(&mut o, m, b"OUTPUT ");
-        m = fixed(&mut o, m, u32::from(sel_mv), 3);
-        m = push_bytes(&mut o, m, b"V ");
-        m = fixed(&mut o, m, u32::from(sel_ma), 3);
-        m = push_byte(&mut o, m, b'A');
-        text(lcd, 8, top + 78, &o[..m], 1, if applied { GREEN } else { GRAY }).await;
-        let mut sb = [0u8; 16];
-        let state: &[u8] = if declined && !applied {
-            // r313: the Source refused the last request (Reject/Wait); the
-            // contract in force is unchanged (the OUTPUT row).
-            b"REFUSED"
-        } else if applied && shown_vbus != 0 {
-            // r313: Accepted, but VBUS is not the requested AVS voltage.
-            let mut m = push_bytes(&mut sb, 0, b"VBUS ");
-            m = fixed(&mut sb, m, u32::from(shown_vbus), 1);
-            m = push_byte(&mut sb, m, b'V');
-            &sb[..m]
-        } else if applied {
-            b"ACTIVE"
-        } else if contracted {
-            b"NOT APPLIED"
-        } else {
-            b"NO CONTRACT"
-        };
-        let good = applied && shown_vbus == 0 && !declined;
-        text(
-            lcd,
-            313 - state.len() as u16 * 6,
-            top + 78,
-            state,
-            1,
-            if good { GREEN } else { ORANGE },
-        )
-        .await;
+        if changed(2) || changed(3) {
+            draw_output(lcd, top + 78, sel_mv, sel_ma, applied).await;
+            let mut sb = [0u8; 16];
+            let state: &[u8] = if declined && !applied {
+                // r313: the Source refused the last request (Reject/Wait);
+                // the contract in force is unchanged (the OUTPUT row).
+                b"REFUSED"
+            } else if applied && shown_vbus != 0 {
+                // r313: Accepted, but VBUS is not the requested AVS voltage.
+                let mut m = push_bytes(&mut sb, 0, b"VBUS ");
+                m = fixed(&mut sb, m, u32::from(shown_vbus), 1);
+                m = push_byte(&mut sb, m, b'V');
+                &sb[..m]
+            } else if applied {
+                b"ACTIVE"
+            } else if contracted {
+                b"NOT APPLIED"
+            } else {
+                b"NO CONTRACT"
+            };
+            let good = applied && shown_vbus == 0 && !declined;
+            let color = if good { GREEN } else { ORANGE };
+            field(lcd, 313 - 11 * 6, top + 78, state, 11, true, 1, color).await;
+        }
         self.draw_hint(lcd).await;
     }
 
@@ -4583,138 +4550,92 @@ impl Ui {
         // lags (the OUTPUT row read NO CONTRACT at ph=11).
         let contracted =
             view.phase.load(Ordering::Relaxed) == 11 || view.contract.load(Ordering::Relaxed);
-        let focus_code = match self.pps_focus {
-            None => 0u16,
-            Some(PpsFocus::Volts) => 1,
-            Some(PpsFocus::Amps) => 2,
-        };
-        let ident = (
-            focus_code,
-            self.pps_mv,
-            self.pps_ma,
-            n,
-            sel_mv,
-            sel_ma,
-            contracted,
-        );
-        if ident == self.pps_drawn {
+        let volts_focused = self.pps_focus == Some(PpsFocus::Volts);
+        let amps_focused = self.pps_focus == Some(PpsFocus::Amps);
+        // The OUTPUT row (kws-x1's supply_status): the established
+        // contract, ACTIVE when it is the set level.
+        let applied = contracted && sel_mv == self.pps_mv && sel_ma == self.pps_ma;
+        let ranges = (0..n).flat_map(|k| {
+            [
+                crate::pd_task::PPS_MIN_MV[k].load(Ordering::Relaxed),
+                crate::pd_task::PPS_MAX_MV[k].load(Ordering::Relaxed),
+                crate::pd_task::PPS_MAX_MA[k].load(Ordering::Relaxed),
+            ]
+        });
+        let keys = [
+            fold(0x5044_0004, ranges),
+            u32::from(self.pps_mv) | u32::from(volts_focused) << 16,
+            u32::from(self.pps_ma) | u32::from(amps_focused) << 16,
+            u32::from(sel_mv) | u32::from(sel_ma) << 16,
+            u32::from(applied) | u32::from(contracted) << 1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let Some(old) = self.page_changes(lcd, keys).await else {
             return;
-        }
-        self.pps_drawn = ident;
-        lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        };
+        let changed = |i: usize| old.is_none_or(|old| old[i] != keys[i]);
         if n == 0 {
             text(lcd, 116, 100, b"NO PPS", 2, CYAN).await;
             text(lcd, 56, 130, b"CHARGER OFFERS NO PPS", 1, GRAY).await;
             self.draw_hint(lcd).await;
             return;
         }
-        // The ranges card, one row per APDO.
-        let rows = 34 + (n as u16 - 1) * 14 + 12;
-        card(lcd, 4, 34, 315, 34 + 20 + n as u16 * 14, b"PPS RANGE", CYAN).await;
-        for k in 0..n {
-            let min_mv = crate::pd_task::PPS_MIN_MV[k].load(Ordering::Relaxed);
-            let max_mv = crate::pd_task::PPS_MAX_MV[k].load(Ordering::Relaxed);
-            let max_ma = crate::pd_task::PPS_MAX_MA[k].load(Ordering::Relaxed);
-            // r277: a 24-byte line (the AVS rows' way): Line12's 12
-            // cells cut "3.300-21.000V 5.000A" (20) to "3.300-21.000".
-            // The body is cleared before this draw, so no pad is needed.
-            let mut l = [0u8; 24];
-            let mut m = fixed(&mut l, 0, u32::from(min_mv), 3);
-            l[m] = b'-';
-            m = fixed(&mut l, m + 1, u32::from(max_mv), 3);
-            l[m..m + 2].copy_from_slice(b"V ");
-            m = fixed(&mut l, m + 2, u32::from(max_ma), 3);
-            m = push_byte(&mut l, m, b'A');
-            text(lcd, 305 - m as u16 * 6, 44 + k as u16 * 14, &l[..m], 1, CYAN).await;
+        if old.is_none() {
+            // The ranges card, one row per APDO.
+            card(lcd, 4, 34, 315, 34 + 20 + n as u16 * 14, b"PPS RANGE", CYAN).await;
+            for k in 0..n {
+                let min_mv = crate::pd_task::PPS_MIN_MV[k].load(Ordering::Relaxed);
+                let max_mv = crate::pd_task::PPS_MAX_MV[k].load(Ordering::Relaxed);
+                let max_ma = crate::pd_task::PPS_MAX_MA[k].load(Ordering::Relaxed);
+                // r277: a 24-byte line (the AVS rows' way): Line12's 12
+                // cells cut "3.300-21.000V 5.000A" (20) to "3.300-21.000".
+                let mut l = [0u8; 24];
+                let mut m = fixed(&mut l, 0, u32::from(min_mv), 3);
+                l[m] = b'-';
+                m = fixed(&mut l, m + 1, u32::from(max_mv), 3);
+                l[m..m + 2].copy_from_slice(b"V ");
+                m = fixed(&mut l, m + 2, u32::from(max_ma), 3);
+                m = push_byte(&mut l, m, b'A');
+                text(lcd, 305 - m as u16 * 6, 44 + k as u16 * 14, &l[..m], 1, CYAN).await;
+            }
         }
-        let _ = rows;
         // The SET VOLTAGE and CURRENT LIMIT boxes side by side, framed
         // (yellow) while adjusted.
-        let volts_focused = self.pps_focus == Some(PpsFocus::Volts);
-        let amps_focused = self.pps_focus == Some(PpsFocus::Amps);
-        card(
-            lcd,
-            4,
-            74 + n as u16 * 14,
-            156,
-            150 + n as u16 * 14,
-            b"SET VOLTAGE",
-            if volts_focused { YELLOW } else { CYAN },
-        )
-        .await;
-        let mut v = Line12::new();
-        v.num_u32(u32::from(self.pps_mv), 3);
-        v.push(b"V");
-        while v.len < 9 {
-            v.push(b" ");
+        let top = 74 + n as u16 * 14;
+        let boxes: [(usize, u16, &[u8], u16, &[u8], bool); 2] = [
+            (1, 4, b"SET VOLTAGE", self.pps_mv, b"V", volts_focused),
+            (2, 164, b"CURRENT LIMIT", self.pps_ma, b"A", amps_focused),
+        ];
+        for (key, x, label, value, unit, focused) in boxes {
+            if !changed(key) {
+                continue;
+            }
+            let color = edit_color(focused, CYAN);
+            // The outline only with the focus, not on every step.
+            if old.is_none_or(|old| old[key] >> 16 != keys[key] >> 16) {
+                // 152 px wide, the right one a pixel less (x 315).
+                card(lcd, x, top, (x + 152).min(315), top + 76, label, color).await;
+            }
+            value_text(lcd, x + 8, top + 14, u32::from(value), 2, unit, color, 9).await;
         }
-        lcd.draw_text(
-            12,
-            88 + n as u16 * 14,
-            v.bytes(),
-            2,
-            if volts_focused { YELLOW } else { CYAN },
-            BLACK,
-        )
-        .await;
-        card(
-            lcd,
-            164,
-            74 + n as u16 * 14,
-            315,
-            150 + n as u16 * 14,
-            b"CURRENT LIMIT",
-            if amps_focused { YELLOW } else { CYAN },
-        )
-        .await;
-        let mut a = Line12::new();
-        a.num_u32(u32::from(self.pps_ma), 3);
-        a.push(b"A");
-        while a.len < 9 {
-            a.push(b" ");
+        if changed(3) || changed(4) {
+            draw_output(lcd, top + 90, sel_mv, sel_ma, applied).await;
+            let state: &[u8] = if applied {
+                b"ACTIVE"
+            } else if contracted {
+                b"NOT APPLIED"
+            } else {
+                b"NO CONTRACT"
+            };
+            let color = if applied { GREEN } else { ORANGE };
+            field(lcd, 313 - 11 * 6, top + 90, state, 11, true, 1, color).await;
         }
-        lcd.draw_text(
-            172,
-            88 + n as u16 * 14,
-            a.bytes(),
-            2,
-            if amps_focused { YELLOW } else { CYAN },
-            BLACK,
-        )
-        .await;
-        // The OUTPUT row (kws-x1's supply_status): the established
-        // contract, ACTIVE when it is the set level.
-        let applied = contracted
-            && sel_mv == self.pps_mv
-            && sel_ma == self.pps_ma;
-        // r277: a 24-byte line (the AVS OUTPUT row's way): Line12 cut
-        // "OUTPUT 20.000V 3.000A" (21) to "OUTPUT 20.00". It ends by
-        // x=134, clear of the state label (x>=247); the body is cleared
-        // before this draw.
-        let mut o = [0u8; 24];
-        o[..7].copy_from_slice(b"OUTPUT ");
-        let mut m = fixed(&mut o, 7, u32::from(sel_mv), 3);
-        o[m..m + 2].copy_from_slice(b"V ");
-        m = fixed(&mut o, m + 2, u32::from(sel_ma), 3);
-        m = push_byte(&mut o, m, b'A');
-        text(lcd, 8, 164 + n as u16 * 14, &o[..m], 1, if applied { GREEN } else { GRAY }).await;
-        let state: &[u8] = if applied {
-            b"ACTIVE"
-        } else if contracted {
-            b"NOT APPLIED"
-        } else {
-            b"NO CONTRACT"
-        };
-        // FONT_CHARS-safe ("NOT APPLIED" has no lowercase issue).
-        text(
-            lcd,
-            313 - state.len() as u16 * 6,
-            164 + n as u16 * 14,
-            state,
-            1,
-            if applied { GREEN } else { ORANGE },
-        )
-        .await;
         self.draw_hint(lcd).await;
     }
 }

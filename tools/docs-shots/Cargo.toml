@@ -26,3 +26,7 @@ single-wire-protocols = { path = "../../vendor/single-wire-protocols" }
 
 [patch."https://github.com/kralonur/usbpd"]
 usbpd-traits = { path = "../../vendor/usbpd-traits" }
+
+# tests/flicker.rs repaints the pages thousands of times.
+[profile.dev]
+opt-level = 2

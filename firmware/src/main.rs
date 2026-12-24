@@ -89,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r330",
+    None => b"r331",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -1742,7 +1742,6 @@ async fn main(spawner: Spawner) {
                     }
                     ui.profiles_sel =
                         ((ui.profiles_sel as i16 + dir).rem_euclid(n as i16)) as usize;
-                    ui.profiles_drawn = (true, usize::MAX, 0, 0, false); // force redraw
                     let mv = pd_task::CAPS_MV[ui.profiles_sel].load(Ordering::Relaxed);
                     let mut d = [0u8; 24];
                     let mut n2 = 0;

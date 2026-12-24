@@ -124,6 +124,10 @@ pub mod lcd {
     pub struct Lcd {
         pub fb: Vec<u16>,
         pub stats: Stats,
+        /// The panel at the last [`Lcd::watch_flashes`], and the pixels that
+        /// showed another colour since.
+        watched: Vec<u16>,
+        strayed: Vec<bool>,
         chars: Vec<u8>,
         glyphs: Vec<[u8; 5]>,
     }
@@ -135,6 +139,8 @@ pub mod lcd {
             Self {
                 fb: vec![0; W as usize * H as usize],
                 stats: Stats::default(),
+                watched: vec![0; W as usize * H as usize],
+                strayed: vec![false; W as usize * H as usize],
                 chars,
                 glyphs,
             }
@@ -152,6 +158,18 @@ pub mod lcd {
             std::mem::take(&mut self.stats)
         }
 
+        /// Start counting flashes from the picture now on the panel.
+        pub fn watch_flashes(&mut self) {
+            self.watched.copy_from_slice(&self.fb);
+            self.strayed.fill(false);
+        }
+
+        /// Pixels that changed and came back since [`Lcd::watch_flashes`]:
+        /// the ones the eye sees blink.
+        pub fn flashes(&self) -> usize {
+            (0..self.fb.len()).filter(|&i| self.strayed[i] && self.fb[i] == self.watched[i]).count()
+        }
+
         pub fn pixel(&self, x: u16, y: u16) -> u16 {
             self.fb[y as usize * W as usize + x as usize]
         }
@@ -164,7 +182,9 @@ pub mod lcd {
                 for x in x0..=x1 {
                     let color = px(x, y);
                     if (0..W as i32).contains(&x) && (0..H as i32).contains(&y) {
-                        self.fb[y as usize * W as usize + x as usize] = color;
+                        let i = y as usize * W as usize + x as usize;
+                        self.fb[i] = color;
+                        self.strayed[i] |= color != self.watched[i];
                     } else {
                         self.stats.oob_pixels += 1;
                         if self.stats.first_oob.is_none() {
