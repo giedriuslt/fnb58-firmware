@@ -42,9 +42,10 @@ mod ufcs;
 /// Selected QC2 target: an index into Voltage::ALL (0 = V5 .. 3 = V20).
 /// Default 9 V — the reason the QC2 screen exists.
 pub static TARGET: AtomicU8 = AtomicU8::new(1);
-/// r336: the voltage a live QC2 session requested (mV), valid in STATE 3.
-/// Apart from TARGET, which LEFT/RIGHT move before OK: the QC2 page's
-/// ACTIVE badge and the overview's badge read this.
+/// r336: the QC2 level the charger holds (mV), valid in STATE 3. Apart from
+/// TARGET, which LEFT/RIGHT move before OK: the QC2 page's ACTIVE badge and
+/// the overview's badge read this. r338: the output's level, so a request
+/// the charger ignores is not shown as held.
 pub static QC2_SET_MV: AtomicU16 = AtomicU16::new(0);
 /// r337: the target a live QC3 session works toward (mV), valid in STATE 5.
 /// Apart from M3_TARGET, which LEFT/RIGHT move before OK.
@@ -432,6 +433,8 @@ const DP_SETTLE_MS: u64 = 80;
 /// r336: longest wait (ms) for a settled output when QC3 starts from a QC2
 /// level; then the last reading counts.
 const COUNT_MAX_MS: u64 = 3_000;
+/// r338: how far the output may read from a QC2 level and still be at it.
+const LEVEL_TOLERANCE_MV: u16 = 1_000;
 
 fn now_ms() -> u64 {
     Instant::now().as_millis()
@@ -984,6 +987,7 @@ fn update(
                     Outcome::Waiting => (Some(f), false),
                     Outcome::Followed => {
                         log(b"[qc] follow: output followed\r\n");
+                        QC2_SET_MV.store(voltage.millivolts(), Ordering::Relaxed);
                         OUTCOME.store(2, Ordering::Relaxed);
                         (None, true)
                     }
@@ -996,6 +1000,18 @@ fn update(
             } else {
                 (follow, decided)
             };
+            // r338: an ignored request leaves the output where the charger
+            // wants it (the old level, or a slow fall to 5 V): track it. A
+            // late arrival at the requested level counts as followed.
+            if decided && OUTCOME.load(Ordering::Relaxed) == 3 {
+                if let Some(level) = output_level(vbus_mv) {
+                    QC2_SET_MV.store(level.millivolts(), Ordering::Relaxed);
+                    if level == voltage {
+                        log(b"[qc] follow: output followed late\r\n");
+                        OUTCOME.store(2, Ordering::Relaxed);
+                    }
+                }
+            }
             STATE.store(STATE_ACTIVE, Ordering::Relaxed);
             State::Active {
                 session,
@@ -2081,7 +2097,13 @@ fn dispatch(
             STATE.store(STATE_OFF, Ordering::Relaxed);
             State::Off
         }
-        Request::Fixed(voltage) => begin(session, voltage, now, vbus_mv),
+        Request::Fixed(voltage) => {
+            if from == Voltage::V5 {
+                // r338: no level from an older session survives.
+                QC2_SET_MV.store(Voltage::V5.millivolts(), Ordering::Relaxed);
+            }
+            begin(session, voltage, now, vbus_mv)
+        }
         Request::Continuous(target) => {
             // The output is wherever the last request left it; continuous
             // mode starts from there (kws-x1 resets to 5 V first — ours
@@ -2143,6 +2165,12 @@ fn exit_continuous(session: Session, request: Request, now: u64) -> State {
     }
 }
 
+/// The QC2 level a measured output is at; None between levels or without a
+/// reading.
+fn output_level(vbus_mv: u32) -> Option<Voltage> {
+    Voltage::nearest(u16::try_from(vbus_mv).unwrap_or(u16::MAX), LEVEL_TOLERANCE_MV)
+}
+
 /// Request `voltage` from `session`, drive the returned levels, and arm
 /// the output follow from the last known VBUS.
 fn begin(session: Session, voltage: Voltage, now: u64, vbus_mv: u32) -> State {
@@ -2170,7 +2198,13 @@ fn begin(session: Session, voltage: Voltage, now: u64, vbus_mv: u32) -> State {
         OUTCOME.store(0, Ordering::Relaxed);
         None
     };
-    QC2_SET_MV.store(voltage.millivolts(), Ordering::Relaxed);
+    // r338: the present level stands until the output follows. Without a
+    // reading the request is all there is to show.
+    if vbus_mv == 0 {
+        QC2_SET_MV.store(voltage.millivolts(), Ordering::Relaxed);
+    } else if let Some(level) = output_level(vbus_mv) {
+        QC2_SET_MV.store(level.millivolts(), Ordering::Relaxed);
+    }
     STATE.store(STATE_ACTIVE, Ordering::Relaxed);
     State::Active {
         session,

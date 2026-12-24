@@ -1953,7 +1953,7 @@ impl Ui {
         let outcome = crate::qc_task::OUTCOME.load(Ordering::Relaxed);
         let failure = crate::qc_task::FAILURE.load(Ordering::Relaxed);
         let tgt_idx = crate::qc_task::TARGET.load(Ordering::Relaxed) as usize;
-        // r336: the badge follows the session's request, not the selection.
+        // r336: the badge follows the level the charger holds, not the selection.
         let held = crate::qc_task::QC2_SET_MV.load(Ordering::Relaxed);
         let mut rows = 0u32;
         for (i, &mv) in crate::qc_task::TARGETS_MV.iter().enumerate() {

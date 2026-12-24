@@ -58,3 +58,21 @@ fn undriven_d_minus_is_not_a_dcp() {
     // Decided once the filter's minimum passed without the short.
     assert_eq!(at, scan_from(FILTER_MIN_MS));
 }
+
+#[test]
+fn a_measured_output_matches_a_level_within_the_tolerance() {
+    use qc_protocol::qc2::Voltage;
+    for (mv, level) in [
+        (5_120, Some(Voltage::V5)),
+        (9_000, Some(Voltage::V9)),
+        (10_000, Some(Voltage::V9)),
+        (10_001, None),
+        (10_500, None),
+        (11_950, Some(Voltage::V12)),
+        (19_600, Some(Voltage::V20)),
+        (0, None),
+        (u16::MAX, None),
+    ] {
+        assert_eq!(Voltage::nearest(mv, 1_000), level, "{mv} mV");
+    }
+}

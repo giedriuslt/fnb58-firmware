@@ -105,14 +105,10 @@ impl Continuous {
     /// is 5 V, not 5.2 V); any other as [`Self::resync`] rounds it. Returns
     /// the new [`Self::set_mv`].
     pub fn count_from(&mut self, measured_mv: u16) -> u16 {
-        let fixed = Voltage::ALL
-            .into_iter()
-            .map(Voltage::millivolts)
-            .find(|mv| mv.abs_diff(measured_mv) <= FIXED_TOLERANCE_MV);
-        match fixed {
-            Some(mv) => {
-                self.set_mv = mv;
-                mv
+        match Voltage::nearest(measured_mv, FIXED_TOLERANCE_MV) {
+            Some(voltage) => {
+                self.set_mv = voltage.millivolts();
+                self.set_mv
             }
             None => self.resync(measured_mv, 0),
         }

@@ -376,9 +376,10 @@ pub mod qc_task {
 /// Selected QC2 target: an index into Voltage::ALL (0 = V5 .. 3 = V20).
 /// Default 9 V — the reason the QC2 screen exists.
 pub static TARGET: AtomicU8 = AtomicU8::new(1);
-/// r336: the voltage a live QC2 session requested (mV), valid in STATE 3.
-/// Apart from TARGET, which LEFT/RIGHT move before OK: the QC2 page's
-/// ACTIVE badge and the overview's badge read this.
+/// r336: the QC2 level the charger holds (mV), valid in STATE 3. Apart from
+/// TARGET, which LEFT/RIGHT move before OK: the QC2 page's ACTIVE badge and
+/// the overview's badge read this. r338: the output's level, so a request
+/// the charger ignores is not shown as held.
 pub static QC2_SET_MV: AtomicU16 = AtomicU16::new(0);
 /// r337: the target a live QC3 session works toward (mV), valid in STATE 5.
 /// Apart from M3_TARGET, which LEFT/RIGHT move before OK.

@@ -176,6 +176,14 @@ fn qc2_badge_stays_on_the_held_row() {
         let badged = [0, 1, 2, 3].map(|i| lcd.fb[(40 + 34 * i + 7) * 320 + 258] == 0x07E0);
         assert_eq!(badged, [false, true, false, false], "selected row {selected}");
     }
+    // r338: 20 V requested, ignored by a charger that stays at 12 V.
+    qc::TARGET.store(3, Relaxed);
+    qc::QC2_SET_MV.store(12000, Relaxed);
+    qc::OUTCOME.store(3, Relaxed);
+    draw(&mut ui, &mut lcd, Screen::Qc);
+    let badged = [0, 1, 2, 3].map(|i| lcd.fb[(40 + 34 * i + 7) * 320 + 258] == 0x07E0);
+    assert_eq!(badged, [false, false, true, false], "20 V ignored at 12 V");
+    qc::OUTCOME.store(0, Relaxed);
     qc::STATE.store(0, Relaxed);
 }
 

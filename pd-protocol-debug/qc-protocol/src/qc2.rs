@@ -90,6 +90,16 @@ impl Voltage {
             Self::V20 => V20_MV,
         }
     }
+
+    /// The level closest to a measured output, in mV, if it is within
+    /// `tolerance_mv`.
+    pub fn nearest(measured_mv: u16, tolerance_mv: u16) -> Option<Self> {
+        let off = |voltage: &Self| voltage.millivolts().abs_diff(measured_mv);
+        Self::ALL
+            .into_iter()
+            .min_by_key(off)
+            .filter(|voltage| off(voltage) <= tolerance_mv)
+    }
 }
 
 /// Why the charger did not enter Quick Charge 2.0.
