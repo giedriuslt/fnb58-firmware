@@ -304,6 +304,17 @@ charger plugged in later is caught by its Rp, and an unplug (Rp gone for
 300 ms) re-arms it. A silent charger already attached at start gets one 400 ms
 Rd release after 3 s (only when the tester is powered from a PC).
 
+### When the charger is unplugged
+
+Without Rp, and with VBUS not above 5.5 V, for 1 s the charger counts as gone
+(seen only on PC power; without it the tester is off). Its offer, contract and
+fast-charge ranges leave the trigger pages and the overview, a running D+/D-
+trigger is stopped, and open PD editors close. A PD contract's target is kept for
+10 s: a charger that comes back within that time and sends its offer is asked for
+the same voltage again. After that the session ends, the target goes back to 5 V
+and the tester listens as after boot. A PPS contract ends sooner, at its next
+refresh (5 s at most). Log: `[pd] charger gone:`, `[pd] charger back`.
+
 ### Requesting a voltage
 
 OK on PD PROFILES, PPS or AVS (or the console `P`/`W`/`V` commands) starts the

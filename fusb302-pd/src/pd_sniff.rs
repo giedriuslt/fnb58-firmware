@@ -316,6 +316,72 @@ impl Departure {
     }
 }
 
+/// fnb58 r332: a source gone this long takes its offer off the screens.
+pub const SOURCE_HIDE_MS: u64 = 1_000;
+/// A contract's target outlives an interruption this long; then the session ends.
+pub const SOURCE_KEEP_MS: u64 = 10_000;
+/// A source back on the line without an offer for this long gets the listener.
+pub const SOURCE_BACK_MS: u64 = 2_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceLoss {
+    /// Forget what it offered; the contract may still come back.
+    Hide,
+    /// End the session.
+    Left,
+}
+
+/// Whether one reading says that no source is there: no Rp, and no raised VBUS
+/// (which a PC feeding 5 V cannot explain). `None`: BMC activity, undecided.
+pub fn no_source(status0: u8, vbus_mv: u32) -> Option<bool> {
+    Some(load(status0)? == Load::NoSource && vbus_mv <= VBUS_DEFAULT_MAX_MV)
+}
+
+/// fnb58 r332: the charger's unplug during a contract, from STATUS0 samples of
+/// the contract's CC. An idle contract notices nothing by itself on PC power.
+#[derive(Debug, Default)]
+pub struct SourceWatch {
+    gone: Option<u64>,
+    back: Option<u64>,
+    hidden: bool,
+}
+
+impl SourceWatch {
+    pub const fn new() -> Self {
+        Self { gone: None, back: None, hidden: false }
+    }
+    /// `offered`: a message arrived since [`SourceLoss::Hide`].
+    pub fn sample(
+        &mut self,
+        status0: u8,
+        vbus_mv: u32,
+        offered: bool,
+        now_ms: u64,
+    ) -> Option<SourceLoss> {
+        if self.hidden && offered {
+            *self = Self::new();
+        }
+        if !no_source(status0, vbus_mv)? {
+            if !self.hidden {
+                self.gone = None;
+                return None;
+            }
+            let back = *self.back.get_or_insert(now_ms);
+            return (now_ms.saturating_sub(back) >= SOURCE_BACK_MS).then_some(SourceLoss::Left);
+        }
+        self.back = None;
+        let gone = now_ms.saturating_sub(*self.gone.get_or_insert(now_ms));
+        if gone >= SOURCE_KEEP_MS {
+            Some(SourceLoss::Left)
+        } else if gone >= SOURCE_HIDE_MS && !self.hidden {
+            self.hidden = true;
+            Some(SourceLoss::Hide)
+        } else {
+            None
+        }
+    }
+}
+
 /// Active CC (1 or 2) from one quiet STATUS0 sample per pin, measured with the
 /// MDAC at 2.1 V and no Rd of the sniffing port. Active: Rd-loaded Rp, 0.2 V < CC <= 2.1 V.
 /// The other pin must be quiet and either open Rp (COMP) or below 0.2 V.
@@ -420,6 +486,38 @@ mod tests {
         5 << 28 | (mv / 20) << 9 | 60
     }
 
+    #[test]
+    fn an_unplugged_source_is_hidden_then_left() {
+        let mut watch = SourceWatch::new();
+        assert_eq!(watch.sample(0x02, 9_000, false, 0), None);
+        // VBUS still up without Rp: not an unplug.
+        assert_eq!(watch.sample(0x00, 9_000, false, 200), None);
+        assert_eq!(watch.sample(0x00, 5_100, false, 400), None);
+        assert_eq!(watch.sample(0x00, 5_100, false, 1_399), None);
+        assert_eq!(watch.sample(0x00, 5_100, false, 1_400), Some(SourceLoss::Hide));
+        assert_eq!(watch.sample(0x00, 5_100, false, 10_399), None); // hidden once
+        assert_eq!(watch.sample(0x00, 5_100, false, 10_400), Some(SourceLoss::Left));
+    }
+    #[test]
+    fn a_short_interruption_keeps_the_contract() {
+        // Shorter than the hide time: nothing at all, and the count starts over.
+        let mut watch = SourceWatch::new();
+        assert_eq!(watch.sample(0x00, 5_100, false, 0), None);
+        assert_eq!(watch.sample(0x02, 5_100, false, 900), None);
+        assert_eq!(watch.sample(0x00, 5_100, false, 1_000), None);
+        assert_eq!(watch.sample(0x40, 5_100, false, 1_500), None); // activity
+        assert_eq!(watch.sample(0x00, 5_100, false, 2_000), Some(SourceLoss::Hide));
+        // Back at 9 s, its offer 0.4 s later: the session goes on.
+        assert_eq!(watch.sample(0x02, 5_100, false, 11_000), None);
+        assert_eq!(watch.sample(0x02, 5_100, true, 11_400), None);
+        assert_eq!(watch.sample(0x02, 9_000, false, 60_000), None);
+        // Gone again: a full count again.
+        assert_eq!(watch.sample(0x00, 5_100, false, 61_000), None);
+        assert_eq!(watch.sample(0x00, 5_100, false, 62_000), Some(SourceLoss::Hide));
+        // Back without an offer (no PD): given up after a while.
+        assert_eq!(watch.sample(0x01, 5_100, false, 63_000), None);
+        assert_eq!(watch.sample(0x01, 5_100, false, 65_000), Some(SourceLoss::Left));
+    }
     #[test]
     fn a_contract_needs_request_accept_and_ps_rdy() {
         let mut tracker = ContractTracker::new();

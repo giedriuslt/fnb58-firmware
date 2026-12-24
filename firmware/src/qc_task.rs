@@ -577,6 +577,11 @@ pub async fn run() {
         } else {
             update(state, now, request, commit, dp_mv, dm_mv, vbus_mv)
         };
+        if matches!(state, State::Off)
+            && crate::pd_task::LEGACY_FORGET.swap(false, Ordering::Relaxed)
+        {
+            forget_charger();
+        }
         crate::pd_task::LEGACY_ACTIVE.store(!matches!(state, State::Off), Ordering::Relaxed);
         UFCS_EXCHANGE.store(
             matches!(&state, State::Ufcs(u) if u.exchanging()),
@@ -678,6 +683,19 @@ enum State {
     },
     /// r314: a UFCS run (qc_task/ufcs.rs).
     Ufcs(ufcs::Ufcs),
+}
+
+/// r332: the charger is gone: its levels, ranges and last failure with it.
+fn forget_charger() {
+    sw_clear_published();
+    AFC_SET_MV.store(0, Ordering::Relaxed);
+    AFC_RX_PEAK_MV.store(0, Ordering::Relaxed);
+    UFCS_MODES.store(0, Ordering::Relaxed);
+    UFCS_NOTE.store(0, Ordering::Relaxed);
+    for slot in [&UFCS_MIN_MV, &UFCS_MAX_MV, &UFCS_MAX_MA, &UFCS_SET_MV, &UFCS_SET_MA] {
+        slot.store(0, Ordering::Relaxed);
+    }
+    STATE.store(STATE_OFF, Ordering::Relaxed);
 }
 
 /// r330: stop whatever runs, for a PD request: each protocol its own way down to

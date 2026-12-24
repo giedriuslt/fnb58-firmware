@@ -447,7 +447,142 @@ fn store_caps(caps: &pd_protocol::pd_rx::Advertisements) {
     }
 }
 
+/// r332: the engine runs, so STATUS0 shows the contract's CC.
+static ENGINE_RUNS: AtomicBool = AtomicBool::new(false);
+/// r332: the charger of the running session was unplugged: its offer and contract
+/// are off the screens until something is received again.
+static SOURCE_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// r332: gone too long: the session ends ([`stop_requested`]).
+static SOURCE_LEFT: AtomicBool = AtomicBool::new(false);
+/// The packet count of the last publish before [`SOURCE_HIDDEN`].
+static SEEN_PACKETS: AtomicU16 = AtomicU16::new(0);
+/// r332: for the main loop: the PD pages leave their editors.
+pub static SOURCE_FORGOTTEN: AtomicBool = AtomicBool::new(false);
+
+/// r332: the charger is gone: clear what the trigger pages and the overview show
+/// of it, and stop a D+/D- trigger (no charger comes back in its mode).
+fn forget_source() {
+    crate::pd_log(b"[pd] charger gone: offer cleared\r\n");
+    CAPS_N.store(0, Ordering::Relaxed);
+    PPS_N.store(0, Ordering::Relaxed);
+    CAPS_COUNT.store(0, Ordering::Relaxed);
+    for slot in &CAPS_RAW {
+        slot.store(0, Ordering::Relaxed);
+    }
+    VIEW.phase.store(phase_code(Phase::Waiting), Ordering::Relaxed);
+    VIEW.selected_mv.store(0, Ordering::Relaxed);
+    VIEW.selected_ma.store(0, Ordering::Relaxed);
+    VIEW.accept.store(false, Ordering::Relaxed);
+    VIEW.psrdy.store(false, Ordering::Relaxed);
+    VIEW.contract.store(false, Ordering::Relaxed);
+    VIEW.peer_rev.store(0, Ordering::Relaxed);
+    CONTRACT_KIND.store(0xFF, Ordering::Relaxed);
+    REQUEST_DECLINED.store(false, Ordering::Relaxed);
+    LAST_PSRDY_MV.store(0, Ordering::Relaxed);
+    OFFER_HEARD.store(false, Ordering::Relaxed);
+    CABLE_ASKED.store(false, Ordering::Relaxed);
+    CABLE.lock(|cell| *cell.borrow_mut() = CableData::EMPTY);
+    if LEGACY_ACTIVE.load(Ordering::Relaxed) {
+        LEGACY_LEAVE.store(true, Ordering::Relaxed);
+    }
+    LEGACY_FORGET.store(true, Ordering::Relaxed);
+    SOURCE_FORGOTTEN.store(true, Ordering::Relaxed);
+}
+
+/// r332: the main loop's meter pass looks for the charger's Rp while a session
+/// runs (STATUS0 has no read-clear bits). `bus`: under the caller's lease.
+pub async fn watch_source(
+    bus: &mut embassy_at32::i2c::I2c,
+    watch: &mut fusb302_pd::pd_sniff::SourceWatch,
+    vbus_mv: u32,
+) {
+    use embedded_hal_async::i2c::I2c as _;
+    use fusb302_pd::pd_sniff::{SourceLoss, SourceWatch};
+    if !ENGINE_RUNS.load(Ordering::Relaxed) {
+        *watch = SourceWatch::new();
+        return;
+    }
+    let mut status = [0u8];
+    let read = bus
+        .write_read(fusb302_pd::snapshot::ADDRESS, &[fusb302_pd::register::STATUS0], &mut status)
+        .await;
+    if read.is_err() {
+        return;
+    }
+    let offered = !SOURCE_HIDDEN.load(Ordering::Relaxed);
+    let now = embassy_time::Instant::now().as_millis();
+    match watch.sample(status[0], vbus_mv, offered, now) {
+        Some(SourceLoss::Hide) => {
+            SOURCE_HIDDEN.store(true, Ordering::Relaxed);
+            forget_source();
+        }
+        Some(SourceLoss::Left) => SOURCE_LEFT.store(true, Ordering::Relaxed),
+        None => {}
+    }
+}
+
+/// r332: no session runs. Wait for a PD page's OK (`false`), or until the charger
+/// is unplugged (`true`): the listener then waits for the next one.
+async fn parked() -> bool {
+    use fusb302_pd::pd_sniff::{SOURCE_HIDE_MS, no_source};
+    let mut gone: Option<embassy_time::Instant> = None;
+    loop {
+        if embassy_time::with_timeout(embassy_time::Duration::from_millis(500), START.wait())
+            .await
+            .is_ok()
+        {
+            return false;
+        }
+        let absent = match listen_attempt(false).await {
+            Listen::NoSource(cc) => {
+                let mv = bus_vbus_mv().await.unwrap_or(u32::MAX);
+                cc.iter().all(|cc| no_source(*cc, mv) == Some(true))
+            }
+            Listen::Started(_) => {
+                let mut guard = BUS.lock().await;
+                if let Some(bus) = guard.0.as_mut() {
+                    let _ = restore_baseline(bus).await;
+                }
+                false
+            }
+            Listen::Fail => false,
+        };
+        if !absent {
+            gone = None;
+        } else if gone.get_or_insert_with(embassy_time::Instant::now).elapsed().as_millis()
+            >= SOURCE_HIDE_MS
+        {
+            return !restart_requested();
+        }
+    }
+}
+
+/// r332: the session gives the port back to the listener. The next contract
+/// starts from the 5 V default, not from the last charger's target.
+fn leave_session() {
+    DESIRED_MV.store(5_000, Ordering::Relaxed);
+    DESIRED_PPS.store(false, Ordering::Relaxed);
+    DESIRED_AVS.store(false, Ordering::Relaxed);
+    COMMIT.store(false, Ordering::Relaxed);
+    SOURCE_HIDDEN.store(false, Ordering::Relaxed);
+    SOURCE_LEFT.store(false, Ordering::Relaxed);
+    SESSION_ACTIVE.store(false, Ordering::Relaxed);
+    BUSY.store(false, Ordering::Relaxed);
+    crate::pd_log(b"[pd] charger gone: back to listening\r\n");
+}
+
 fn publish(observation: Observation) {
+    if SOURCE_HIDDEN.load(Ordering::Relaxed) {
+        if observation.rx_packets == SEEN_PACKETS.load(Ordering::Relaxed) {
+            if observation.spr.is_some_and(|spr| spr.psrdy_seen) {
+                BUSY.store(false, Ordering::Relaxed);
+            }
+            return;
+        }
+        SOURCE_HIDDEN.store(false, Ordering::Relaxed);
+        crate::pd_log(b"[pd] charger back, contract goes on\r\n");
+    }
+    SEEN_PACKETS.store(observation.rx_packets, Ordering::Relaxed);
     // r236: the caps store runs LIVE — the moment caps are observed,
     // reachable for persistent contracts too.
     if let Some(caps) = observation.capabilities {
@@ -547,7 +682,9 @@ fn publish(observation: Observation) {
 }
 
 fn stop_requested() -> bool {
-    BTN.load(Ordering::Relaxed) & BACK_BIT != 0 || restart_requested()
+    BTN.load(Ordering::Relaxed) & BACK_BIT != 0
+        || restart_requested()
+        || SOURCE_LEFT.load(Ordering::Relaxed)
 }
 
 /// Write the power-on configuration back: a session that dies mid-startup
@@ -1087,8 +1224,10 @@ pub async fn sniff_task() {
     // set restored (Rd on both CCs), which is listen()'s start state
     // (listen_attempt rewrites the baseline itself anyway).
     sniff().await;
-    listen().await;
-    session().await;
+    loop {
+        listen().await;
+        session().await;
+    }
 }
 
 /// r287: set once the sniffer's FIRST start attempt has returned (Rd
@@ -1614,6 +1753,8 @@ impl Flip {
 pub static LEGACY_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// r330: a PD request wants the port: qc_task stops its trigger (taken there).
 pub static LEGACY_LEAVE: AtomicBool = AtomicBool::new(false);
+/// r332: the charger is gone: qc_task clears what it found out about it.
+pub static LEGACY_FORGET: AtomicBool = AtomicBool::new(false);
 /// The longest stop is UFCS's (exit, then up to 3 s for VBUS), with a margin.
 const LEGACY_STOP_MS: u64 = 5_000;
 
@@ -2129,6 +2270,10 @@ async fn listen() {
     // r325: held over receiver restarts and the wait for a source.
     let mut flip = Flip(fusb302_pd::pd_sniff::FlipHint::new());
     let mut failing = false;
+    // r332: since when no source is there; `None` once forgotten, and before
+    // the first one (a USB-A cable shows no Rp, its trigger must go on).
+    let mut absent: Option<embassy_time::Instant> = None;
+    let mut known = false;
     // r320: the level watch for a device plugged in later. It outlives a
     // receiver restart, which is no new attach. r327: no probe at the attach any
     // more; a device already there is found by its PD messages.
@@ -2157,6 +2302,8 @@ async fn listen() {
             match attempt {
                 Listen::Started(sniffer) => {
                     failing = false;
+                    known = true;
+                    absent = None;
                     break sniffer;
                 }
                 Listen::NoSource(cc) => {
@@ -2172,6 +2319,22 @@ async fn listen() {
                             == Some(fusb302_pd::pd_sniff::Load::NoSource)
                     }) {
                         level = None;
+                    }
+                    if known {
+                        let mv = bus_vbus_mv().await.unwrap_or(u32::MAX);
+                        if !cc.iter().all(|cc| {
+                            fusb302_pd::pd_sniff::no_source(*cc, mv) == Some(true)
+                        }) {
+                            absent = None;
+                        } else if absent
+                            .get_or_insert_with(embassy_time::Instant::now)
+                            .elapsed()
+                            .as_millis()
+                            >= fusb302_pd::pd_sniff::SOURCE_HIDE_MS
+                        {
+                            known = false;
+                            forget_source();
+                        }
                     }
                     if last_wait.is_none() {
                         let mut d = [0u8; 48];
@@ -2460,14 +2623,20 @@ async fn listen() {
 /// the sink session straight away, as every boot did before r282.
 #[embassy_executor::task]
 pub async fn sink_boot() {
-    session().await;
+    loop {
+        session().await;
+        listen().await;
+    }
 }
 
 #[embassy_executor::task]
 pub async fn run() {
     // r282: no boot contract — listen for the offer until a PD page asks.
-    listen().await;
-    session().await;
+    // r332: and again once a session's charger is gone.
+    loop {
+        listen().await;
+        session().await;
+    }
 }
 
 /// The sink session (the r171 boot session and its retry loop); r264:
@@ -2528,7 +2697,11 @@ async fn session() {
     loop {
         if !first {
             STAGE.store(6, Ordering::Relaxed); // parked, waiting for OK
-            START.wait().await;
+            if parked().await {
+                forget_source();
+                leave_session();
+                return;
+            }
         }
         first = false;
         if restart_requested() && !REBOOT.load(Ordering::Relaxed) {
@@ -2541,6 +2714,8 @@ async fn session() {
         crate::dbg_stage(11);
         SESSION_ACTIVE.store(true, Ordering::Relaxed);
         BUSY.store(true, Ordering::Relaxed);
+        SOURCE_HIDDEN.store(false, Ordering::Relaxed);
+        SOURCE_LEFT.store(false, Ordering::Relaxed);
         // r145: fresh view per attempt — a stale err=45/40/st= from the
         // previous attempt mislabeled the next one on the LCD.
         VIEW.error.store(0, Ordering::Relaxed);
@@ -3038,7 +3213,10 @@ async fn session() {
                 }
                 let established = selection.established_target();
                 CONTRACT_KIND.store(
-                    match established.map(|t| t.supply) {
+                    match established
+                        .filter(|_| !SOURCE_HIDDEN.load(Ordering::Relaxed))
+                        .map(|t| t.supply)
+                    {
                         None => 0xFF,
                         Some(Supply::Fixed) => 0,
                         Some(Supply::Pps(_)) => 1,
@@ -3472,10 +3650,12 @@ async fn session() {
             let mut trial = pd_spr::Trial::maintained();
             STAGE.store(4, Ordering::Relaxed); // engine running
             crate::dbg_stage(13);
-            match trial
+            ENGINE_RUNS.store(true, Ordering::Relaxed);
+            let ended = trial
                 .run_selectable::<_, PdClock>(&mut phy, &trace, &selection)
-                .await
-            {
+                .await;
+            ENGINE_RUNS.store(false, Ordering::Relaxed);
+            match ended {
                 // The engine loop ended without a stop request: kws-x1
                 // codes this 43 (should not happen for a persistent run).
                 Ok(()) => engine_code = 43,
@@ -3832,6 +4012,13 @@ async fn session() {
                     b"[pd] baseline restore FAIL\r\n"
                 });
             }
+        }
+        // r332: unplugged (a PPS contract ends by itself then, its refresh
+        // unanswered).
+        let left = SOURCE_LEFT.load(Ordering::Relaxed) || SOURCE_HIDDEN.load(Ordering::Relaxed);
+        if left && !restart_requested() {
+            leave_session();
+            return;
         }
         if rerun {
             // r144: our Hard Reset was sent and honored; run the next

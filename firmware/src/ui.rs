@@ -1660,6 +1660,14 @@ impl Ui {
         self.lock_drawn = Some(line);
     }
 
+    /// r332: the charger is gone, and with it what the PD pages were editing.
+    pub fn close_pd_editors(&mut self) {
+        self.profiles_edit = false;
+        self.profiles_boot_mv = 0;
+        self.pps_focus = None;
+        self.avs_focus = false;
+    }
+
     /// Switch screens: full clear, title and static chrome. Any switch
     /// also leaves voltage-selection mode. r199: a ripple hold lasts only
     /// while Ripple is shown (kws-x1 buttons.rs:1421-1424 — coming back

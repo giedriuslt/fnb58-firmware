@@ -89,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r331",
+    None => b"r332",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -950,6 +950,7 @@ async fn main(spawner: Spawner) {
     // r289: set by the PD-ACTIVE modal's OK — the main loop's reboot
     // fallback deadline (boot-relative millis).
     let mut pd_reboot_at: Option<u32> = None;
+    let mut source_watch = fusb302_pd::pd_sniff::SourceWatch::new();
 
     loop {
         // Wake on ANY EXTI edge (buttons, FUSB302 INT_N) or every 10 ms
@@ -2074,6 +2075,13 @@ async fn main(spawner: Spawner) {
                 Press::None => {}
             }
         }
+        // r332: the charger is gone: no editor stays open on its offer.
+        if pd_task::SOURCE_FORGOTTEN.swap(false, Ordering::Relaxed) {
+            ui.close_pd_editors();
+            if matches!(ui.screen, Screen::Profiles | Screen::Pd | Screen::Avs) {
+                ui.draw_hint(&mut lcd).await;
+            }
+        }
         pd_task::BTN.store(held, Ordering::Relaxed);
         // r283: the listener's hand-over asks for its boot target in
         // flash (before the session's Hard Reset); a contract made with a
@@ -2179,6 +2187,13 @@ async fn main(spawner: Spawner) {
             let Some(bus) = guard.0.as_mut() else {
                 continue;
             };
+            // r332: is the session's charger still there?
+            pd_task::watch_source(
+                bus,
+                &mut source_watch,
+                u32::from(qc_task::VBUS_MV.load(Ordering::Relaxed)),
+            )
+            .await;
             // r221: the power register read dropped — the displayed
             // power derives from the calibrated V/I (kws-x1 reads bus +
             // current only), one bus transaction less per read.
