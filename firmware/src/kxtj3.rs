@@ -40,8 +40,9 @@ const WAKE_CONFIG: [(u8, u8); 7] = [
     (0x6A, (WAKE_THRESHOLD >> 4) as u8),
     (0x6B, (WAKE_THRESHOLD << 4) as u8),
 ];
-/// The wake-up threshold, 256 counts per g: ~0.12 g.
-const WAKE_THRESHOLD: u16 = 31;
+/// The wake-up threshold, 256 counts per g: 0.5 g, the chip's default (r334; r333's 0.12 g
+/// woke the screen on hits some distance away on the same sofa).
+const WAKE_THRESHOLD: u16 = 128;
 /// DCST_RESP (0x06): the first of the six output bytes (XOUT_L).
 const XOUT_L: u8 = 0x06;
 

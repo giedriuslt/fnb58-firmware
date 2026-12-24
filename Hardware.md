@@ -293,12 +293,13 @@ restores it. PC-link mode keeps full brightness.
 **Wake on motion** (SET: MOTION WAKE, default ON): moving or knocking the tester
 also restores a dimmed screen and restarts the DIM IDLE time. The 200 ms
 accelerometer poll checks two things while the screen is dimmed: the KXTJ3's
-wake-up engine (100 Hz, a change of ~0.12 g between samples, latched in
+wake-up engine (100 Hz, a change of ~0.5 g between samples, latched in
 INT_SOURCE1) and a pose change of ~0.15 g since the screen dimmed, for a slow
 pick-up. The chip has no tap engine, so a light tap can be missed and a bumped
 desk can wake the screen. Its INT pin stays off: where it goes on the board is
 unknown, and the poll does not need it. Log: `[bl] wake (motion)` or
-`[bl] wake (tilt)`. **Not bench-verified yet.**
+`[bl] wake (tilt)`. The latch works with the INT pin off (r333 bench log); the
+threshold is still being tuned.
 
 ## USB PD
 
