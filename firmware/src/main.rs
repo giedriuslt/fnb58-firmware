@@ -89,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r332",
+    None => b"r333",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -944,6 +944,9 @@ async fn main(spawner: Spawner) {
     let mut flipped = boot_flipped;
     let mut last_seen = boot_flipped;
     let mut flip_hold: u32 = 0;
+    // r333: the pose when the screen dimmed (None = bright, or motion wake
+    // off); the accelerometer poll wakes the screen when it changes.
+    let mut dim_pose: Option<kxtj3::Gravity> = None;
     // Held-button bitmask for the PD session's stop gate (persists across
     // loop iterations; r114 reset it every pass, breaking BACK-stop).
     let mut held: u8 = 0;
@@ -1510,6 +1513,7 @@ async fn main(spawner: Spawner) {
                             .get(ui.set_sel)
                             .copied()
                             .unwrap_or(1);
+                        settings::MOTION_WAKE_OFF.store(ui.set_wake_off, Ordering::Relaxed);
                         settings::save(
                             &mut flash,
                             &mut store,
@@ -1885,6 +1889,18 @@ async fn main(spawner: Spawner) {
                     // the QC screens cycle their own targets. r226: the
                     // settings page's Edit mode changes the CURSOR row's
                     // value (dim, or the energy checkpoint interval).
+                    if ui.screen == Screen::Settings && ui.set_row == 5 {
+                        // r333: the MOTION WAKE row toggles (ON <-> OFF),
+                        // saved by the OK.
+                        ui.set_wake_off = !ui.set_wake_off;
+                        ui.set_drawn = -1;
+                        sender.push(if ui.set_wake_off {
+                            b"[set] motion wake=OFF\r\n"
+                        } else {
+                            b"[set] motion wake=ON\r\n"
+                        });
+                        continue;
+                    }
                     if ui.screen == Screen::Settings && ui.set_row == 4 {
                         // r253: the BUTTON TONE row toggles (ON <-> OFF). It
                         // is saved by the OK like every row; the click on
@@ -2136,6 +2152,31 @@ async fn main(spawner: Spawner) {
             if let Some(bus) = guard.0.as_mut()
                 && let Ok(g) = kxtj3::read(bus).await
             {
+                // r333: motion wakes the dimmed screen. The first poll after
+                // the dim takes the pose and drops what the engine latched
+                // while the screen was bright.
+                if !BL_DIMMED.load(Ordering::Relaxed) || !settings::motion_wake() {
+                    dim_pose = None;
+                } else {
+                    let knocked = kxtj3::take_motion(bus).await.unwrap_or(false);
+                    match dim_pose {
+                        None => dim_pose = Some(g),
+                        Some(pose) => {
+                            let moved = g.moved_from(&pose);
+                            if knocked || moved {
+                                dim_pose = None;
+                                BL_LAST_ACTIVITY.store(now_ms, Ordering::Relaxed);
+                                BL_DIMMED.store(false, Ordering::Relaxed);
+                                backlight::set_percent(100);
+                                sender.push(if knocked {
+                                    b"[bl] wake (motion)\r\n"
+                                } else {
+                                    b"[bl] wake (tilt)\r\n"
+                                });
+                            }
+                        }
+                    }
+                }
                 // r256: absolute orientation from the screen's vertical
                 // axis (kxtj3::Gravity::upside_down). No confident
                 // reading (flat on the desk, on a short end, mid-tilt)

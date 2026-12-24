@@ -146,6 +146,24 @@ pub fn tone_muted() -> bool {
     TONE_MUTED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// r333: the applied motion wake, true when OFF (the word's bit means off,
+/// so old records keep it on). The SET screen's OK stores it right before
+/// `save`, which packs it into the word like [`BOOT`].
+pub static MOTION_WAKE_OFF: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// r333: whether motion wakes the dimmed screen.
+pub fn motion_wake() -> bool {
+    !MOTION_WAKE_OFF.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The settings word's fields that `save` takes from their statics: the
+/// boot target (r283) and the motion-wake flag (r333).
+fn extra_bits() -> u32 {
+    let wake = if motion_wake() { 0 } else { settings_core::MOTION_WAKE_OFF };
+    BOOT.load(core::sync::atomic::Ordering::Relaxed) | wake
+}
+
 /// r226: the applied interval in seconds, `None` = Off (the main
 /// loop's checkpoint cadence reads this).
 pub fn energy_interval() -> Option<u64> {
@@ -311,9 +329,11 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
         rec,
         tone_muted,
         boot,
+        motion_wake_off,
         cal,
     } = state;
     BOOT.store(boot, core::sync::atomic::Ordering::Relaxed);
+    MOTION_WAKE_OFF.store(motion_wake_off, core::sync::atomic::Ordering::Relaxed);
     match dim {
         Some(minutes) => {
             DIM_MINUTES.store(minutes, core::sync::atomic::Ordering::Relaxed);
@@ -345,7 +365,7 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
                             passthrough,
                             rec.unwrap_or(0),
                             tone_muted,
-                        ) | boot,
+                        ) | extra_bits(),
                         cal.calibration(),
                     ),
                 },
@@ -481,7 +501,7 @@ fn record_set(
 ) -> [u32; 1 + FIELDS] {
     let mut records = [0u32; 1 + FIELDS];
     records[0] = settings_word(minutes, energy_idx, passthrough, rec_idx, tone_muted)
-        | BOOT.load(core::sync::atomic::Ordering::Relaxed);
+        | extra_bits();
     records[1..].copy_from_slice(&cal.records());
     records
 }
@@ -508,7 +528,7 @@ pub fn save(
         return;
     }
     let word = settings_word(minutes, energy_idx, passthrough, rec_idx, tone_muted)
-        | BOOT.load(core::sync::atomic::Ordering::Relaxed);
+        | extra_bits();
     if word == store.saved.0 && cal == store.saved.1 {
         return;
     }

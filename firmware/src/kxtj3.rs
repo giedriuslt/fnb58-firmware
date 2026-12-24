@@ -1,5 +1,6 @@
 //! KXTJ3-1057 3-axis accelerometer (I2C 0x0E, WHO_AM_I 0x35 — verified on
-//! this board in r20) used as the screen-flip sensor.
+//! this board in r20): the screen-flip sensor and, since r333, the motion
+//! sensor that wakes the dimmed screen (the chip has no tap engine).
 //!
 //! The KWS-X1 used an LIS3DH with hardware 6D position interrupts; the
 //! KXTJ3 has no such engine, so orientation is decided in software from
@@ -18,9 +19,29 @@ pub const ADDRESS: u8 = 0x0E;
 const WHO_AM_I: u8 = 0x0F;
 const WHO_AM_I_VALUE: u8 = 0x35;
 
-/// CTRL_REG1 (0x1B): PC1 = powered, RES = high resolution, DR = 50 Hz.
+/// CTRL_REG1 (0x1B): PC1 = powered, RES = high resolution, ±2 g, WUFE =
+/// wake-up engine on. The output rate is DATA_CTRL_REG's reset value, 50 Hz.
 const CTRL_REG1: u8 = 0x1B;
-const CTRL_REG1_POWERED_50HZ: u8 = 0b1 << 7 | 0b1 << 6 | 0b0011;
+const CTRL_REG1_STANDBY: u8 = 0;
+const CTRL_REG1_RUN: u8 = 0b1 << 7 | 0b1 << 6 | 0b1 << 1;
+/// INT_SOURCE1 (0x16): WUFS = the wake-up engine saw motion, latched until
+/// INT_REL (0x1A) is read.
+const INT_SOURCE1: u8 = 0x16;
+const WUFS: u8 = 1 << 1;
+const INT_REL: u8 = 0x1A;
+/// r333: the wake-up engine, writable only in standby. It compares samples
+/// taken 100 times a second, on all axes and in both directions.
+const WAKE_CONFIG: [(u8, u8); 7] = [
+    (0x1D, 0b111),        // CTRL_REG2: OWUF = 100 Hz
+    (0x1E, 0b1 << 4),     // INT_CTRL_REG1: INT pin off (wiring unknown), latched
+    (0x1F, 0b0011_1111),  // INT_CTRL_REG2: every axis and direction, latched
+    (0x29, 1),            // WAKEUP_COUNTER: one 10 ms period above the threshold
+    (0x2A, 1),            // NA_COUNTER: one quiet period re-arms it
+    (0x6A, (WAKE_THRESHOLD >> 4) as u8),
+    (0x6B, (WAKE_THRESHOLD << 4) as u8),
+];
+/// The wake-up threshold, 256 counts per g: ~0.12 g.
+const WAKE_THRESHOLD: u16 = 31;
 /// DCST_RESP (0x06): the first of the six output bytes (XOUT_L).
 const XOUT_L: u8 = 0x06;
 
@@ -37,7 +58,20 @@ pub struct Gravity {
 /// tester tilted at least ~27 degrees up from lying flat.
 const ORIENT_MIN: i16 = 450;
 
+/// r333: a pose change of ~0.15 g on one axis (about 9 degrees of tilt
+/// from flat) counts as picked up.
+const MOVED_MIN: u16 = 150;
+
 impl Gravity {
+    /// r333: whether the tester was tilted or lifted since `pose`. It catches
+    /// the slow pick-up whose sample-to-sample change is too small for the
+    /// wake-up engine.
+    pub fn moved_from(&self, pose: &Gravity) -> bool {
+        [(self.x, pose.x), (self.y, pose.y), (self.z, pose.z)]
+            .iter()
+            .any(|(now, was)| now.abs_diff(*was) >= MOVED_MIN)
+    }
+
     /// Absolute screen orientation from the fixed mounting axes, calibrated
     /// on the bench (r256): upright and readable reads x ≈ -1 g, upside
     /// down (rotated 180 degrees in the screen plane) reads x ≈ +1 g, flat
@@ -57,8 +91,8 @@ impl Gravity {
     }
 }
 
-/// Configure the KXTJ3: high resolution, 50 Hz output. Returns false when
-/// the WHO_AM_I or the configuration write fails.
+/// Configure the KXTJ3: high resolution, 50 Hz output, wake-up engine on
+/// (r333). Returns false when the WHO_AM_I or a configuration write fails.
 pub async fn init(bus: &mut I2c) -> bool {
     let mut id = [0u8; 1];
     if bus
@@ -72,9 +106,34 @@ pub async fn init(bus: &mut I2c) -> bool {
     {
         return false;
     }
-    write(bus, CTRL_REG1, CTRL_REG1_POWERED_50HZ)
+    // An MCU-only reset leaves the chip running: standby first.
+    if write(bus, CTRL_REG1, CTRL_REG1_STANDBY).await.is_err() {
+        return false;
+    }
+    for (reg, val) in WAKE_CONFIG {
+        if write(bus, reg, val).await.is_err() {
+            return false;
+        }
+    }
+    write(bus, CTRL_REG1, CTRL_REG1_RUN).await.is_ok()
+}
+
+async fn read_reg(bus: &mut I2c, reg: u8) -> Result<u8, ()> {
+    let mut val = [0u8; 1];
+    bus.transaction(ADDRESS, &mut [Operation::Write(&[reg]), Operation::Read(&mut val)])
         .await
-        .is_ok()
+        .map_err(|_| ())?;
+    Ok(val[0])
+}
+
+/// r333: whether the wake-up engine saw motion since the last call; clears
+/// its latch.
+pub async fn take_motion(bus: &mut I2c) -> Result<bool, ()> {
+    if read_reg(bus, INT_SOURCE1).await? & WUFS == 0 {
+        return Ok(false);
+    }
+    read_reg(bus, INT_REL).await?;
+    Ok(true)
 }
 
 async fn write(bus: &mut I2c, reg: u8, val: u8) -> Result<(), ()> {

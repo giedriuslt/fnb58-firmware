@@ -207,6 +207,17 @@ pub fn boot_trigger_from_record(word: u32) -> Option<(u8, u16)> {
     Some(((word >> 19 & 0b111) as u8, ((word >> 22 & 0xFF) * 100) as u16))
 }
 
+/// r333: bit 30 = the screen does NOT wake on motion (the SET screen's
+/// MOTION WAKE row). The bit means OFF, like the mute flag, so records
+/// written before it existed read as ON. Bit 31 stays clear, so the top
+/// byte never reaches the calibration tag (0xca).
+pub const MOTION_WAKE_OFF: u32 = 1 << 30;
+
+/// r333: decode a record word's motion-wake flag (true = off).
+pub fn motion_wake_off_from_record(word: u32) -> bool {
+    word & MOTION_WAKE_OFF != 0
+}
+
 /// The scan fold's carried findings: the newest dim minutes, the newest
 /// energy-memory index and the newest calibration fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -219,6 +230,8 @@ pub struct ScanState {
     pub tone_muted: bool,
     /// r283: the newest settings word's boot field (0 = not armed).
     pub boot: u32,
+    /// r333: false (motion wakes the screen) until a record says otherwise.
+    pub motion_wake_off: bool,
     pub cal: Found,
 }
 
@@ -256,6 +269,7 @@ pub fn scan_records(
             state.rec = Some(rec_interval_from_record(word));
             state.tone_muted = tone_muted_from_record(word);
             state.boot = word & 0x3FFF_0000;
+            state.motion_wake_off = motion_wake_off_from_record(word);
         }
         slot += RECORD;
         if slot + RECORD > end {
@@ -390,6 +404,35 @@ mod tests {
         let (state, _) =
             scan_records(records.into_iter(), ScanState::default(), FIRST + 2 * RECORD);
         assert!(state.tone_muted);
+    }
+
+    /// r333: the motion-wake flag shares the word with every other field.
+    #[test]
+    fn motion_wake_flag_roundtrips_and_old_words_wake() {
+        for rest in [
+            settings_word(10, 4, true, 7, true) | boot_trigger_bits(7, 20_000),
+            settings_word(1, 0, false, 0, false) | boot_bits(2, 28_000),
+            settings_word(0, 0, false, 0, false),
+        ] {
+            assert!(!motion_wake_off_from_record(rest));
+            let off = rest | MOTION_WAKE_OFF;
+            assert!(motion_wake_off_from_record(off));
+            assert!(!Found::default().read(off));
+            assert_eq!(boot_from_record(off), boot_from_record(rest));
+            assert_eq!(boot_trigger_from_record(off), boot_trigger_from_record(rest));
+            let (state, _) =
+                scan_records([(off, !off)].into_iter(), ScanState::default(), FIRST + RECORD);
+            assert!(state.motion_wake_off);
+            assert_eq!(state.boot, rest & 0x3FFF_0000);
+            // The newest record wins.
+            let (state, _) = scan_records(
+                [(off, !off), (rest, !rest)].into_iter(),
+                ScanState::default(),
+                FIRST + 2 * RECORD,
+            );
+            assert!(!state.motion_wake_off);
+        }
+        assert!(!ScanState::default().motion_wake_off);
     }
 
     #[test]

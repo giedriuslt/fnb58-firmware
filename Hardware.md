@@ -20,7 +20,7 @@ inference that has not been confirmed on the bench.
 | Artery **AT32F403A** (LQFP48, 1 MiB flash, 224 KiB SRAM) | MCU, 192 MHz from the 8 MHz HEXT crystal; 32.768 kHz LEXT crystal present |
 | TPA626 (INA226-compatible) @ I²C 0x40 | Bus voltage and current, 10 mΩ shunt |
 | FUSB302B @ I²C 0x22, INT_N on PC13 | USB PD PHY on the CC lines |
-| KXTJ3-1057 @ I²C 0x0E | Accelerometer (automatic 180° screen flip) |
+| KXTJ3-1057 @ I²C 0x0E | Accelerometer (automatic 180° screen flip, wake on motion) |
 | W25Q128 (16 MiB SPI NOR, JEDEC EF 40 18) | Settings, energy journal, offline recorder |
 | ST7789V 320×240 panel on SPI2 | Display (write-only: no MISO from the panel) |
 | RS2228 analog switch, SELECT on PB2 | Can join the main connectors' D+/D- to the tester's own USB (PC over the main plug); **not implemented**, see pin note 3 |
@@ -290,6 +290,16 @@ current orientation; the boot orientation is applied before the first frame.
 without a button press (default 1 min) the backlight dims to 20 %; any press
 restores it. PC-link mode keeps full brightness.
 
+**Wake on motion** (SET: MOTION WAKE, default ON): moving or knocking the tester
+also restores a dimmed screen and restarts the DIM IDLE time. The 200 ms
+accelerometer poll checks two things while the screen is dimmed: the KXTJ3's
+wake-up engine (100 Hz, a change of ~0.12 g between samples, latched in
+INT_SOURCE1) and a pose change of ~0.15 g since the screen dimmed, for a slow
+pick-up. The chip has no tap engine, so a light tap can be missed and a bumped
+desk can wake the screen. Its INT pin stays off: where it goes on the board is
+unknown, and the poll does not need it. Log: `[bl] wake (motion)` or
+`[bl] wake (tilt)`. **Not bench-verified yet.**
+
 ## USB PD
 
 ### Boot: listen, don't contract
@@ -387,7 +397,7 @@ summary, raw VDOs, SVIDs and modes, manufacturer info, statuses); LEFT/RIGHT
 skip sections the cable left empty, and console `Kp` prints the section map.
 Log: `[cable] step=<n> c=<cause> vc=<vconn> st0=<STATUS0>` per step, then
 `[cable] report s=<0 id,1 nak,2 busy,3 timeout,4 deferred> n= rev= sync=`.
-A read of a real e-marker is not bench-verified yet.
+Bench-verified with a real e-marked cable.
 
 ### PD passthrough sniffer
 
@@ -665,7 +675,8 @@ has room (an erase happens once per ~10,240 records, never during a save). The
 settings word: idle-dim minutes in bits 7..0 (0/1/2/5/10), energy-save index in
 bits 10..8, PD PASS in bit 11, REC interval index in bits 14..12, the
 button-click **mute** flag in bit 15 (zero = click on, so old records keep the
-click), and the one-shot boot target in bits 16..29. Calibration fields ride
+click), the one-shot boot target in bits 16..29, and the motion-wake **off**
+flag in bit 30 (zero = on). Calibration fields ride
 beside it as separate tagged records.
 
 **Energy journal**: kws-x1's `energy_store` durability core ("EN02" pair,
@@ -882,19 +893,18 @@ is also why SWD is not needed and both images disable SWJ.
 
 ## Open items
 
-1. PD passthrough: tell external power from VBUS power, so a charger attached
-   at boot without a device can wait instead of falling back to the sink.
-2. AVS on a real AVS charger; a real cable e-marker read; PD 2.0 chargers.
-3. QC3: a load that drags VBUS during verification (untested); the page shows
+1. PD 2.0-only chargers: no bench test recorded.
+2. QC3: a load that drags VBUS during verification (untested); the page shows
    the counted setpoint, not the corrected output.
-4. SCP authentication and current-limit editing.
-5. Ripple at the stock rate: ADC1+ADC2 short-shift interleave on PA6/PA7
+3. SCP authentication and current-limit editing.
+4. Ripple at the stock rate: ADC1+ADC2 short-shift interleave on PA6/PA7
    (≈3.4 MSPS at the current clocks — pin note 2).
-6. RTC on the 32 kHz crystal; KXTJ3 tap/wake features.
+5. RTC on the 32 kHz crystal.
+6. Wake on motion: bench check and threshold tuning.
 7. Composite USB (CDC + HID) so the PC link no longer needs BACK at plug-in.
-8. Pin follow-ups: meter VBAT (pin 1); read a Dash cable on PB0;
-   an OTG adapter on PB1;
-   where the RS2228's OE goes; a continuity check on PA14. The
-   USART1 (PA9/PA10) Bluetooth link needs a BT-equipped unit.
+8. Pin follow-ups: meter VBAT (pin 1); what PA1 (pin 11) is connected to; read
+   a Dash cable on PB0; an OTG adapter on PB1; where the RS2228's OE goes; a
+   continuity check on PA14. The USART1 (PA9/PA10) Bluetooth link needs a
+   BT-equipped unit.
 9. USB over the main plug: a MICRO / MAIN / AUTO setting for the RS2228 (pin
    note 3).

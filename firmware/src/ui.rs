@@ -414,21 +414,21 @@ pub enum SetMode {
 }
 
 /// r253: how many rows the SET screen has (DIM IDLE, ENERGY SAVE,
-/// PD PASS, REC INT, BUTTON TONE). Pub: the main loop's row cursor wraps
+/// PD PASS, REC INT, BUTTON TONE, MOTION WAKE). Pub: the main loop's row cursor wraps
 /// on it — the literal it used had to be found for every new row.
-pub const SET_ROWS: usize = 5;
+pub const SET_ROWS: usize = 6;
 /// The SET rows' geometry: outlined cards of this many rows, starting
-/// here, this many rows apart (the last one ends at 205, above the hint
+/// here, this many rows apart (the last one ends at 204, above the hint
 /// at 216). The gap is 3, not the 2 the four-row layout had: a card's
 /// label starts 3 rows above its top edge (card()), and with a 2-row gap
 /// that first label row sat on the bottom border of the card above —
 /// its opaque cells cut notches into it.
 const SET_TOP: u16 = 34;
-const SET_CARD_ROWS: u16 = 32;
-const SET_PITCH: u16 = 35;
+const SET_CARD_ROWS: u16 = 26;
+const SET_PITCH: u16 = 29;
 /// The value's row inside its card (14 px tall at scale 2; four blank
 /// rows stay under it before the bottom border).
-const SET_VALUE_ROW: u16 = 14;
+const SET_VALUE_ROW: u16 = 7;
 
 pub struct Ui {
     pub screen: Screen,
@@ -546,6 +546,9 @@ pub struct Ui {
     /// r253: the BUTTON TONE row's edited value (true = the click is
     /// off), re-read from the applied value on entry.
     pub set_tone_muted: bool,
+    /// r333: the MOTION WAKE row's edited value (true = off), re-read from
+    /// the applied value on entry.
+    pub set_wake_off: bool,
     /// r221: the calibration wizard (created fresh on the OK that
     /// enters it, from the applied calibration; nothing applies until
     /// the last OK). r226: `cal_active` gates the wizard — without it
@@ -974,6 +977,7 @@ impl Ui {
             set_drawn: -1,
             set_rec: 0,
             set_tone_muted: false,
+            set_wake_off: false,
             set_mode: SetMode::Idle,
             set_row: 0,
             set_energy: 0,
@@ -1755,6 +1759,7 @@ impl Ui {
             self.set_rec =
                 crate::settings::REC_IDX.load(core::sync::atomic::Ordering::Relaxed);
             self.set_tone_muted = crate::settings::tone_muted();
+            self.set_wake_off = !crate::settings::motion_wake();
             self.set_mode = SetMode::Idle;
             self.set_drawn = -1;
         }
@@ -3209,7 +3214,8 @@ impl Ui {
     /// energy checkpoint interval) with kws-x1's cursor model: Idle
     /// shows both flat, Row/Edit highlight the cursor row in yellow.
     /// r253: a fifth row, BUTTON TONE (ON/OFF) — the click on every
-    /// press; the cards tighten to fit (SET_ROWS and its consts).
+    /// press; the cards tighten to fit (SET_ROWS and its consts). r333: a
+    /// sixth, MOTION WAKE (ON/OFF).
     pub async fn draw_settings(&mut self, lcd: &mut Lcd) {
         // r239: the REC row joins the identity (the old i16 packing
         // had no room for a 4th field; i32 with wide spacing). r253: the
@@ -3218,6 +3224,7 @@ impl Ui {
             + self.set_row as i32 * 100_000
             + self.set_sel as i32 * 10_000
             + self.set_energy as i32 * 1_000
+            + i32::from(self.set_wake_off) * 100
             + self.set_rec as i32 * 10
             + i32::from(self.set_passthrough) * 2
             + i32::from(self.set_tone_muted);
@@ -3244,6 +3251,7 @@ impl Ui {
         let pass_value: &[u8] = if self.set_passthrough { b"ON" } else { b"OFF" };
         // r253: the BUTTON TONE row — ON unless the click is muted.
         let tone_value: &[u8] = if self.set_tone_muted { b"OFF" } else { b"ON" };
+        let wake_value: &[u8] = if self.set_wake_off { b"OFF" } else { b"ON" };
         // r239: the REC interval row — the interval a FRESH recording
         // starts with (a resumed log keeps its own).
         let rec_value: &[u8] = match crate::settings::REC_INTERVALS
@@ -3270,6 +3278,7 @@ impl Ui {
             (b"PD PASS", pass_value),
             (b"REC INT", rec_value),
             (b"BUTTON TONE", tone_value),
+            (b"MOTION WAKE", wake_value),
         ];
         for (i, (label, value)) in rows.iter().enumerate() {
             let y0 = SET_TOP + i as u16 * SET_PITCH;
