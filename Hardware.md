@@ -387,6 +387,10 @@ sends another. Log: `[pd] reboot: session HR=<0|1> vbus=`, `[pd] direct HR:`.
   the cursor, OK again opens that protocol's page; BACK on an unfocused page
   returns to the picker.
 
+**PD 2.0 chargers**: bench-verified without a load on one offering 5 V 3 A /
+9 V 2 A / 12 V 1.5 A. Every fixed voltage works; PPS, AVS and the CABLE read are
+refused without disturbing the contract.
+
 ### CABLE e-marker read
 
 On the CABLE screen, OK asks for an e-marker read (console `K`). It needs a
@@ -894,17 +898,16 @@ is also why SWD is not needed and both images disable SWJ.
 
 ## Open items
 
-1. PD 2.0-only chargers: no bench test recorded.
-2. QC3: a load that drags VBUS during verification (untested); the page shows
+1. QC3: a load that drags VBUS during verification (untested); the page shows
    the counted setpoint, not the corrected output.
-3. SCP authentication and current-limit editing.
-4. Ripple at the stock rate: ADC1+ADC2 short-shift interleave on PA6/PA7
+2. SCP authentication and current-limit editing.
+3. Ripple at the stock rate: ADC1+ADC2 short-shift interleave on PA6/PA7
    (≈3.4 MSPS at the current clocks — pin note 2).
-5. RTC on the 32 kHz crystal.
-6. Composite USB (CDC + HID) so the PC link no longer needs BACK at plug-in.
-7. Pin follow-ups: meter VBAT (pin 1); what PA1 (pin 11) is connected to; read
+4. RTC on the 32 kHz crystal.
+5. Composite USB (CDC + HID) so the PC link no longer needs BACK at plug-in.
+6. Pin follow-ups: meter VBAT (pin 1); what PA1 (pin 11) is connected to; read
    a Dash cable on PB0; an OTG adapter on PB1; where the RS2228's OE goes; a
    continuity check on PA14. The USART1 (PA9/PA10) Bluetooth link needs a
    BT-equipped unit.
-8. USB over the main plug: a MICRO / MAIN / AUTO setting for the RS2228 (pin
+7. USB over the main plug: a MICRO / MAIN / AUTO setting for the RS2228 (pin
    note 3).
