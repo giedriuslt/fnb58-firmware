@@ -810,7 +810,7 @@ fn protocol_badge() -> ([u8; 24], u16) {
                 },
                 crate::qc_task::SW_SET_MV.load(Ordering::Relaxed),
             ),
-            1 => (b"QC3 ", u32::from(crate::qc_task::M3_TARGET.load(Ordering::Relaxed)) as u16),
+            1 => (b"QC3 ", crate::qc_task::QC3_REQ_MV.load(Ordering::Relaxed)),
             2 => {
                 // The request a session is holding; the pending one when
                 // none is.
@@ -2043,7 +2043,9 @@ impl Ui {
     /// The SET VOLTAGE card shows the SELECTED target (M3_TARGET — what
     /// the next OK walks to) in CYAN, set apart from VBUS: both had been
     /// yellow, so nothing marked the selection. The pill follows kws-x1's
-    /// row state: STEPPING until the ramp reaches the target, ACTIVE then.
+    /// row state: STEPPING until the ramp reaches the target, ACTIVE then;
+    /// r337: TARGET while the selection is not the session's target (OK
+    /// requests it). A ramp still under way stays STEPPING.
     /// Value bands are padded to 7 cells (r227's value_text rule): the old
     /// 12-cell pad at scale 3 is 216 px and ran through the card borders
     /// (the SET value reached x=227, past its border at 156 and across the
@@ -2059,11 +2061,13 @@ impl Ui {
         let failure = crate::qc_task::FAILURE.load(Ordering::Relaxed);
         let set = crate::qc_task::SET_MV.load(Ordering::Relaxed);
         let target = crate::qc_task::M3_TARGET.load(Ordering::Relaxed);
+        let requested = crate::qc_task::QC3_REQ_MV.load(Ordering::Relaxed);
         let pill: u8 = match (state, failure) {
             (4, 1) => 1,
             (4, 2) => 2,
-            (5, _) if set == target => 3,
-            (5, _) => 4,
+            (5, _) if set != requested => 4,
+            (5, _) if target != requested => 5,
+            (5, _) => 3,
             (3, _) => 3,
             _ => 0,
         };
@@ -2146,13 +2150,15 @@ impl Ui {
         }
         if changed(4) {
             // The QC2 rows' pill: outlined, the label at scale 1 inside.
-            // Index by `pill`: none, NO DCP, NO QC, ACTIVE, STEPPING.
-            const PILLS: [(&[u8], u16); 5] = [
+            // Index by `pill`: none, NO DCP, NO QC, ACTIVE, STEPPING,
+            // TARGET.
+            const PILLS: [(&[u8], u16); 6] = [
                 (b"", GRAY),
                 (b"NO DCP", ORANGE),
                 (b"NO QC", ORANGE),
                 (b"ACTIVE", GREEN),
                 (b"STEPPING", ORANGE),
+                (b"TARGET", CYAN),
             ];
             let (label, color) = PILLS[pill as usize];
             if old.is_some() {

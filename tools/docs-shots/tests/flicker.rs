@@ -117,6 +117,7 @@ fn change(rng: &mut Rng, ui: &mut Ui) {
             qc::SW_SET_MV.store(held, Relaxed);
             qc::UFCS_SET_MV.store(held, Relaxed);
             qc::SET_MV.store(held, Relaxed);
+            qc::QC3_REQ_MV.store(rng.pick(&[held, 9000]), Relaxed);
             qc::SW_SET_MA.store(rng.pick(&[0, 3000]), Relaxed);
             qc::UFCS_SET_MA.store(3000, Relaxed);
         }
@@ -178,9 +179,41 @@ fn qc2_badge_stays_on_the_held_row() {
     qc::STATE.store(0, Relaxed);
 }
 
+/// r337: moving the QC3 selection shows TARGET, not STEPPING; STEPPING is
+/// only a ramp under way.
+fn qc3_pill_tells_a_selection_from_a_ramp() {
+    const ACTIVE: u16 = 0x07E0;
+    const STEPPING: u16 = 0xF9E0;
+    const TARGET: u16 = 0x07FF;
+    let (mut ui, mut lcd) = (Ui::new(), Lcd::new());
+    qc::STATE.store(5, Relaxed);
+    ui.selecting = true;
+    block_on(ui.enter(&mut lcd, Screen::Qc3));
+    // (selected, requested, stepped to) -> the pill's outline colour.
+    for (selected, requested, set, pill) in [
+        (9000, 9000, 9000, ACTIVE),
+        (9200, 9000, 9000, TARGET),
+        (9000, 9000, 9000, ACTIVE),
+        (9200, 9000, 8800, STEPPING),
+        (9200, 9200, 9000, STEPPING),
+        (9400, 9200, 9000, STEPPING),
+        (9400, 9200, 9200, TARGET),
+        (9200, 9200, 9200, ACTIVE),
+    ] {
+        qc::M3_TARGET.store(selected, Relaxed);
+        qc::QC3_REQ_MV.store(requested, Relaxed);
+        qc::SET_MV.store(set, Relaxed);
+        draw(&mut ui, &mut lcd, Screen::Qc3);
+        // The pill's left edge.
+        assert_eq!(lcd.fb[169 * 320 + 258], pill, "{selected} {requested} {set}");
+    }
+    qc::STATE.store(0, Relaxed);
+}
+
 #[test]
 fn trigger_pages_redraw_in_place() {
     qc2_badge_stays_on_the_held_row();
+    qc3_pill_tells_a_selection_from_a_ramp();
     for (p, screen) in PAGES.into_iter().enumerate() {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 + p as u64);
         charger(true);

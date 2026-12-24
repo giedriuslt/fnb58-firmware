@@ -46,6 +46,9 @@ pub static TARGET: AtomicU8 = AtomicU8::new(1);
 /// Apart from TARGET, which LEFT/RIGHT move before OK: the QC2 page's
 /// ACTIVE badge and the overview's badge read this.
 pub static QC2_SET_MV: AtomicU16 = AtomicU16::new(0);
+/// r337: the target a live QC3 session works toward (mV), valid in STATE 5.
+/// Apart from M3_TARGET, which LEFT/RIGHT move before OK.
+pub static QC3_REQ_MV: AtomicU16 = AtomicU16::new(0);
 /// Selected QC3 target in mV (the QC3 screen cycles it in 200 mV steps,
 /// clamped to qc3::MIN_MV..=20000).
 pub static M3_TARGET: AtomicU16 = AtomicU16::new(9000);
@@ -1016,6 +1019,7 @@ fn update(
                 match request {
                     Request::Continuous(t) if t != target => {
                         log_dec(b"[qc] step retarget ", &[u32::from(t)], &[b"mV\r\n"]);
+                        QC3_REQ_MV.store(t, Ordering::Relaxed);
                         return State::Stepping {
                             session,
                             continuous,
@@ -1127,6 +1131,7 @@ fn update(
                     }
                 }
             }
+            QC3_REQ_MV.store(target, Ordering::Relaxed);
             STATE.store(STATE_STEPPING, Ordering::Relaxed);
             State::Stepping {
                 session,
@@ -2092,6 +2097,7 @@ fn dispatch(
                 &[b"mV target=", b"mV\r\n"],
             );
             let _ = (dp_mv, dm_mv);
+            QC3_REQ_MV.store(target, Ordering::Relaxed);
             STATE.store(STATE_STEPPING, Ordering::Relaxed);
             State::Stepping {
                 session,
