@@ -390,10 +390,11 @@ pub static M3_TARGET: AtomicU16 = AtomicU16::new(9000);
 /// r198: the AFC screen's PENDING request in mV — one of AFC_TARGETS_MV
 /// (r252: 5000, 9000 or 12000; 5 V is the stop/restore).
 pub static AFC_TARGET: AtomicU16 = AtomicU16::new(9000);
-/// r252: the output a live AFC session is HOLDING (mV; 0 = none) — the
-/// session's own target. Published apart from the pending request because
-/// LEFT/RIGHT may move the pending one while the session holds its own;
-/// the AFC screen's ACTIVE badge and the overview's badge read this.
+/// r252: the output a live AFC session is HOLDING (mV; 0 = none).
+/// Published apart from the pending request because LEFT/RIGHT may move the
+/// pending one while the session holds its own; the AFC screen's ACTIVE
+/// badge and the overview's badge read this. r339: the output's level, so a
+/// request the charger ignores is not shown as held.
 pub static AFC_SET_MV: AtomicU16 = AtomicU16::new(0);
 /// r257: the highest D− level (mV) the last AFC detection exchange saw
 /// in its receive windows (0 = no exchange yet). The AFC screen prints it
@@ -447,8 +448,9 @@ pub static FCP_TARGET: AtomicU16 = AtomicU16::new(9000);
 /// The SCP screen's pending setpoint in mV (100 mV steps on the screen;
 /// the adapter's own step snaps it). 5000 is the stop/restore.
 pub static SCP_TARGET: AtomicU16 = AtomicU16::new(9000);
-/// The setpoint a live FCP/SCP session has requested (0 = none) and, for
-/// SCP, its current limit (0 for FCP).
+/// The voltage a live FCP/SCP session holds (0 = no verdict yet) and, for
+/// SCP, the requested current limit (0 for FCP). r339: the voltage is the
+/// output's, so a request the adapter ignores is not shown as held.
 pub static SW_SET_MV: AtomicU16 = AtomicU16::new(0);
 pub static SW_SET_MA: AtomicU16 = AtomicU16::new(0);
 /// The live SCP request fell back to FCP (an FCP-only adapter, or SCP

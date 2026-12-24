@@ -15,7 +15,7 @@
 use super::{
     Request, FAILURE, MODE, MODE_UFCS, OUTCOME, STATE, STATE_FAILED, STATE_OFF, UFCS_MAX_MA,
     UFCS_MAX_MV, UFCS_MIN_MV, UFCS_MODES, UFCS_NOTE, UFCS_REASON, UFCS_SET_MA, UFCS_SET_MV, log,
-    log_dec, release_lines,
+    log_dec, release_lines, track_ignored,
 };
 use crate::console::push_bytes;
 use crate::ufcs_phy;
@@ -64,6 +64,9 @@ pub(super) struct Run {
     last_rx: u64,
     /// The held voltage being judged against VBUS and since when.
     follow: Option<(u16, u64)>,
+    /// r339: the voltage of the last Power_Ready (0 = none); UFCS_SET_MV is
+    /// the one the output is at.
+    ready_mv: u16,
     /// A commit for another trigger: exit, then go Off.
     switching: bool,
     last_report: u64,
@@ -288,6 +291,7 @@ pub(super) fn step(u: Ufcs, now: u64, request: Request, commit: bool, vbus_mv: u
                 baud: ufcs::BAUDS[0],
                 last_rx: now,
                 follow: None,
+                ready_mv: 0,
                 switching: false,
                 last_report: now,
                 started: now,
@@ -414,6 +418,7 @@ fn active(mut run: Run, now: u64, request: Request, commit: bool, vbus_mv: u32) 
         // Give the meter a fresh reading after Power_Ready first.
         if elapsed >= 300 && sw::output_reached(mv, vbus) {
             log_dec(b"[ufcs] verify set=", &[u32::from(mv), vbus_mv], &[b"mV vbus=", b"mV ok\r\n"]);
+            UFCS_SET_MV.store(mv, Ordering::Relaxed);
             OUTCOME.store(2, Ordering::Relaxed);
             run.follow = None;
         } else if elapsed > sw::OUTPUT_SETTLE_MS {
@@ -427,6 +432,17 @@ fn active(mut run: Run, now: u64, request: Request, commit: bool, vbus_mv: u32) 
         }
     }
 
+    if run.follow.is_none()
+        && run.ready_mv != 0
+        && run.session.phase() == Phase::Holding
+        && let Some((_, vbus)) = track_ignored(&UFCS_SET_MV, None, vbus_mv)
+        && sw::output_reached(run.ready_mv, vbus)
+    {
+        UFCS_SET_MV.store(run.ready_mv, Ordering::Relaxed);
+        OUTCOME.store(2, Ordering::Relaxed);
+        log(b"[ufcs] verify: output reached late\r\n");
+    }
+
     match run.session.phase() {
         Phase::Ping | Phase::Caps => STATE.store(STATE_UFCS_DETECT, Ordering::Relaxed),
         Phase::Holding | Phase::Request | Phase::PowerReady | Phase::Exiting => {
@@ -436,7 +452,7 @@ fn active(mut run: Run, now: u64, request: Request, commit: bool, vbus_mv: u32) 
                 log_dec(
                     b"[ufcs] hold set=",
                     &[
-                        u32::from(UFCS_SET_MV.load(Ordering::Relaxed)),
+                        u32::from(run.ready_mv),
                         vbus_mv,
                         run.session.pings(),
                         ufcs_phy::RX_ERRORS.load(Ordering::Relaxed),
@@ -561,11 +577,14 @@ fn event(run: &mut Run, e: Event, now: u64, vbus_mv: u32) {
                 &[p.mv, p.ma, vbus_mv],
                 &[b"mV ", b"mA vbus(now)=", b"mV\r\n"],
             );
-            UFCS_SET_MV.store(p.mv.min(65_535) as u16, Ordering::Relaxed);
+            run.ready_mv = p.mv.min(65_535) as u16;
+            if vbus_mv == 0 {
+                UFCS_SET_MV.store(run.ready_mv, Ordering::Relaxed);
+            }
             UFCS_SET_MA.store(p.ma.min(65_535) as u16, Ordering::Relaxed);
             MODE.store(MODE_UFCS, Ordering::Relaxed);
             OUTCOME.store(1, Ordering::Relaxed);
-            run.follow = Some((p.mv.min(65_535) as u16, now));
+            run.follow = Some((run.ready_mv, now));
         }
         Event::SourceMsg { kind, cmd, refused } => {
             line(&[

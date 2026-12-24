@@ -769,6 +769,26 @@ fn output_reached_tolerates_drop_but_not_the_old_voltage() {
     assert!(!output_reached(12_000, 9_103));
 }
 
+/// r339: what is shown as held after a request the charger ignored.
+#[test]
+fn an_ignored_request_shows_the_measured_output() {
+    use trigger_core::single_wire::held_after_ignored;
+    let afc: Option<&[u16]> = Some(&[5_000, 9_000, 12_000]);
+    // 12 V asked of a 9 V adapter: it stays at 9 V, or falls to 5 V.
+    assert_eq!(held_after_ignored(afc, 9_000, 8_960), 9_000);
+    assert_eq!(held_after_ignored(afc, 9_000, 5_120), 5_000);
+    // Between levels on the way down: the last one stands.
+    assert_eq!(held_after_ignored(afc, 9_000, 7_000), 9_000);
+    // FCP: the adapter's own listed level.
+    assert_eq!(held_after_ignored(Some(&[5_200, 9_000]), 0, 5_080), 5_200);
+    // A range: 100 mV steps, still while the reading wobbles.
+    assert_eq!(held_after_ignored(None, 0, 5_126), 5_100);
+    assert_eq!(held_after_ignored(None, 9_000, 9_099), 9_000);
+    assert_eq!(held_after_ignored(None, 9_000, 8_901), 9_000);
+    assert_eq!(held_after_ignored(None, 9_000, 9_100), 9_100);
+    assert_eq!(held_after_ignored(None, 9_000, 5_460), 5_500);
+}
+
 /// r270: a damaged write reply is retried (the write is absolute and read
 /// back), instead of ending the session - bench: ~1 in 100 SCP write
 /// replies failed framing.

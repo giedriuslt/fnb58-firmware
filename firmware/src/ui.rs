@@ -799,9 +799,9 @@ fn protocol_badge() -> ([u8; 24], u16) {
     if state == 3 || state == 5 || state == 7 || state == 9 || state == 11 {
         let mode = crate::qc_task::MODE.load(Ordering::Relaxed);
         let (name, mv): (&[u8], u16) = match mode {
-            // r314: the voltage a live UFCS session holds (Power_Ready).
+            // r314: the voltage a live UFCS session holds.
             5 if state == 11 => (b"UFCS ", crate::qc_task::UFCS_SET_MV.load(Ordering::Relaxed)),
-            // r269: the setpoint a live FCP/SCP session requested.
+            // r269: the voltage a live FCP/SCP session holds.
             3 | 4 if state == 9 => (
                 if mode == 4 && !crate::qc_task::SW_FELL_BACK.load(Ordering::Relaxed) {
                     b"SCP "
@@ -811,24 +811,14 @@ fn protocol_badge() -> ([u8; 24], u16) {
                 crate::qc_task::SW_SET_MV.load(Ordering::Relaxed),
             ),
             1 => (b"QC3 ", crate::qc_task::QC3_REQ_MV.load(Ordering::Relaxed)),
-            2 => {
-                // The request a session is holding; the pending one when
-                // none is.
-                let held = crate::qc_task::AFC_SET_MV.load(Ordering::Relaxed);
-                (
-                    b"AFC ",
-                    if held != 0 {
-                        held
-                    } else {
-                        crate::qc_task::AFC_TARGET.load(Ordering::Relaxed)
-                    },
-                )
-            }
+            2 => (b"AFC ", crate::qc_task::AFC_SET_MV.load(Ordering::Relaxed)),
             _ => (
                 b"QC2 ",
                 crate::qc_task::QC2_SET_MV.load(Ordering::Relaxed),
             ),
         };
+        // r339: no verdict yet: the output starts at 5 V.
+        let mv = if mv == 0 { 5000 } else { mv };
         let mut b = [0u8; 24];
         let mut n = 0;
         n = push_bytes(&mut b, n, name);

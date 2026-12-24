@@ -56,10 +56,11 @@ pub static M3_TARGET: AtomicU16 = AtomicU16::new(9000);
 /// r198: the AFC screen's PENDING request in mV — one of AFC_TARGETS_MV
 /// (r252: 5000, 9000 or 12000; 5 V is the stop/restore).
 pub static AFC_TARGET: AtomicU16 = AtomicU16::new(9000);
-/// r252: the output a live AFC session is HOLDING (mV; 0 = none) — the
-/// session's own target. Published apart from the pending request because
-/// LEFT/RIGHT may move the pending one while the session holds its own;
-/// the AFC screen's ACTIVE badge and the overview's badge read this.
+/// r252: the output a live AFC session is HOLDING (mV; 0 = none).
+/// Published apart from the pending request because LEFT/RIGHT may move the
+/// pending one while the session holds its own; the AFC screen's ACTIVE
+/// badge and the overview's badge read this. r339: the output's level, so a
+/// request the charger ignores is not shown as held.
 pub static AFC_SET_MV: AtomicU16 = AtomicU16::new(0);
 /// r257: the highest D− level (mV) the last AFC detection exchange saw
 /// in its receive windows (0 = no exchange yet). The AFC screen prints it
@@ -103,8 +104,9 @@ pub static FCP_TARGET: AtomicU16 = AtomicU16::new(9000);
 /// The SCP screen's pending setpoint in mV (100 mV steps on the screen;
 /// the adapter's own step snaps it). 5000 is the stop/restore.
 pub static SCP_TARGET: AtomicU16 = AtomicU16::new(9000);
-/// The setpoint a live FCP/SCP session has requested (0 = none) and, for
-/// SCP, its current limit (0 for FCP).
+/// The voltage a live FCP/SCP session holds (0 = no verdict yet) and, for
+/// SCP, the requested current limit (0 for FCP). r339: the voltage is the
+/// output's, so a request the adapter ignores is not shown as held.
 pub static SW_SET_MV: AtomicU16 = AtomicU16::new(0);
 pub static SW_SET_MA: AtomicU16 = AtomicU16::new(0);
 /// The live SCP request fell back to FCP (an FCP-only adapter, or SCP
@@ -142,7 +144,8 @@ pub static UFCS_MODES: AtomicU8 = AtomicU8::new(0);
 pub static UFCS_MIN_MV: AtomicU16 = AtomicU16::new(0);
 pub static UFCS_MAX_MV: AtomicU16 = AtomicU16::new(0);
 pub static UFCS_MAX_MA: AtomicU16 = AtomicU16::new(0);
-/// The voltage / current the source confirmed with Power_Ready (0 = none).
+/// The voltage held (0 = no verdict yet; r339: the output's, as SW_SET_MV)
+/// and the current the source confirmed with Power_Ready.
 pub static UFCS_SET_MV: AtomicU16 = AtomicU16::new(0);
 pub static UFCS_SET_MA: AtomicU16 = AtomicU16::new(0);
 /// The last request's other outcome: 0 none, 1 refused (reason in
@@ -1284,7 +1287,8 @@ fn update(
                     let session =
                         afc::Session::sent_byte(afc::Adapter, afc_voltage(target), byte);
                     STATE.store(STATE_AFC, Ordering::Relaxed);
-                    AFC_SET_MV.store(target, Ordering::Relaxed);
+                    // r339: 5 V until the output follows.
+                    AFC_SET_MV.store(if vbus_mv == 0 { target } else { 5000 }, Ordering::Relaxed);
                     OUTCOME.store(1, Ordering::Relaxed);
                     State::AfcActive {
                         session,
@@ -1368,7 +1372,9 @@ fn update(
                         match session.set(afc_voltage(t)) {
                             Ok(()) => {
                                 log_dec(b"[afc] req ", &[u32::from(t / 1000)], &[b"v\r\n"]);
-                                AFC_SET_MV.store(t, Ordering::Relaxed);
+                                if vbus_mv == 0 {
+                                    AFC_SET_MV.store(t, Ordering::Relaxed);
+                                }
                                 STATE.store(STATE_AFC, Ordering::Relaxed);
                                 return State::AfcActive {
                                     session,
@@ -1492,6 +1498,7 @@ fn update(
                     Outcome::Waiting => (Some(f), false),
                     Outcome::Followed => {
                         log(b"[afc] follow: output followed\r\n");
+                        AFC_SET_MV.store(target, Ordering::Relaxed);
                         OUTCOME.store(2, Ordering::Relaxed);
                         (None, true)
                     }
@@ -1504,6 +1511,13 @@ fn update(
             } else {
                 (follow, decided)
             };
+            if decided
+                && let Some((held, _)) = track_ignored(&AFC_SET_MV, Some(&AFC_TARGETS_MV), vbus_mv)
+                && held == target
+            {
+                OUTCOME.store(2, Ordering::Relaxed);
+                log(b"[afc] follow: output followed late\r\n");
+            }
             STATE.store(STATE_AFC, Ordering::Relaxed);
             State::AfcActive {
                 session,
@@ -1697,6 +1711,9 @@ fn update(
                     &[b" mA=", b"\r\n"],
                 );
                 OUTCOME.store(1, Ordering::Relaxed);
+                if vbus_mv == 0 {
+                    SW_SET_MV.store(mv, Ordering::Relaxed);
+                }
                 follow = Some(now);
                 decided = false;
             }
@@ -1717,6 +1734,7 @@ fn update(
                     Outcome::Waiting => {}
                     Outcome::Followed => {
                         log_tagged(tag, b" follow: output followed\r\n");
+                        SW_SET_MV.store(mv, Ordering::Relaxed);
                         OUTCOME.store(2, Ordering::Relaxed);
                         follow = None;
                         decided = true;
@@ -1729,6 +1747,18 @@ fn update(
                     }
                 }
             }
+            // r339: `judged_mv` is the setpoint the verdict is about.
+            if decided && phase == SwPhase::Holding {
+                let adapter = trigger.fcp_adapter().filter(|_| trigger.in_use() == SwKind::Fcp);
+                let levels = adapter.as_ref().map(|a| a.levels());
+                if let Some((_, vbus)) = track_ignored(&SW_SET_MV, levels, vbus_mv)
+                    && sw::output_reached(judged_mv, vbus)
+                {
+                    SW_SET_MV.store(judged_mv, Ordering::Relaxed);
+                    OUTCOME.store(2, Ordering::Relaxed);
+                    log_tagged(tag, b" follow: output followed late\r\n");
+                }
+            }
             State::SwActive {
                 trigger,
                 judged_mv,
@@ -1738,6 +1768,19 @@ fn update(
             }
         }
     }
+}
+
+/// r339: after an ignored request (OUTCOME 3) the held voltage follows the
+/// measured output. Returns the held and the measured mV; None when there
+/// is no such verdict or no reading.
+fn track_ignored(slot: &AtomicU16, levels: Option<&[u16]>, vbus_mv: u32) -> Option<(u16, u16)> {
+    if OUTCOME.load(Ordering::Relaxed) != 3 || vbus_mv == 0 {
+        return None;
+    }
+    let vbus = u16::try_from(vbus_mv).unwrap_or(u16::MAX);
+    let held = sw::held_after_ignored(levels, slot.load(Ordering::Relaxed), vbus);
+    slot.store(held, Ordering::Relaxed);
+    Some((held, vbus))
 }
 
 /// r269: the console tag of a single-wire run (the protocol in use).
@@ -1853,8 +1896,7 @@ fn sw_publish(trigger: &sw::Trigger) {
     }
     SW_FELL_BACK.store(trigger.fell_back(), Ordering::Relaxed);
     SW_WRITTEN.store(trigger.phase() == SwPhase::Holding, Ordering::Relaxed);
-    if let Some((mv, ma)) = trigger.setpoint() {
-        SW_SET_MV.store(mv, Ordering::Relaxed);
+    if let Some((_, ma)) = trigger.setpoint() {
         SW_SET_MA.store(ma.unwrap_or(0), Ordering::Relaxed);
     }
 }

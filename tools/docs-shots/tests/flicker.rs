@@ -111,7 +111,7 @@ fn change(rng: &mut Rng, ui: &mut Ui) {
             qc::AFC_RX_PEAK_MV.store(rng.pick(&[0, 88, 1104]), Relaxed);
         }
         8 => {
-            let held = rng.pick(&[0, 5000, 9000, 12000]);
+            let held = rng.pick(&[0, 5000, 5200, 9000, 12000]);
             qc::AFC_SET_MV.store(held, Relaxed);
             qc::QC2_SET_MV.store(held, Relaxed);
             qc::SW_SET_MV.store(held, Relaxed);
@@ -218,8 +218,56 @@ fn qc3_pill_tells_a_selection_from_a_ramp() {
     qc::STATE.store(0, Relaxed);
 }
 
+/// r339: a request the charger ignores: AFC and FCP keep ACTIVE on the
+/// level the output is at, SCP and UFCS show that voltage as HELD.
+fn other_triggers_show_the_held_output() {
+    qc::OUTCOME.store(3, Relaxed);
+    qc::SW_WRITTEN.store(true, Relaxed);
+    for (slot, mv) in qc::FCP_LEVELS.iter().zip([5000, 9000, 12000]) {
+        slot.store(mv, Relaxed);
+    }
+    let page = |screen, state, mode, target: u16, held: u16| {
+        let (mut ui, mut lcd) = (Ui::new(), Lcd::new());
+        qc::STATE.store(state, Relaxed);
+        qc::MODE.store(mode, Relaxed);
+        for slot in [&qc::AFC_TARGET, &qc::FCP_TARGET, &qc::SCP_TARGET, &qc::UFCS_TARGET] {
+            slot.store(target, Relaxed);
+        }
+        for slot in [&qc::AFC_SET_MV, &qc::SW_SET_MV, &qc::UFCS_SET_MV] {
+            slot.store(held, Relaxed);
+        }
+        block_on(ui.enter(&mut lcd, screen));
+        draw(&mut ui, &mut lcd, screen);
+        lcd.fb
+    };
+    for (screen, state, mode) in [(Screen::Afc, 7, 2), (Screen::Fcp, 9, qc::MODE_FCP)] {
+        let fb = page(screen, state, mode, 12000, 9000);
+        let badged = [0, 1, 2].map(|i| fb[(40 + 34 * i + 7) * 320 + 258] == 0x07E0);
+        assert_eq!(badged, [false, true, false], "12 V ignored at 9 V, mode {mode}");
+    }
+    for (screen, state, mode) in
+        [(Screen::Scp, 9, qc::MODE_SCP), (Screen::Ufcs, qc::STATE_UFCS, qc::MODE_UFCS)]
+    {
+        // The inside of the HELD card.
+        let card = |target, held| {
+            let fb = page(screen, state, mode, target, held);
+            (90..145).flat_map(|y| fb[y * 320 + 170..y * 320 + 310].to_vec()).collect::<Vec<_>>()
+        };
+        assert!(card(12000, 9000) == card(9000, 9000), "HELD follows the target, mode {mode}");
+        assert!(card(12000, 9000) != card(12000, 12000), "HELD ignores the output, mode {mode}");
+    }
+    for slot in &qc::FCP_LEVELS {
+        slot.store(0, Relaxed);
+    }
+    qc::SW_WRITTEN.store(false, Relaxed);
+    qc::OUTCOME.store(0, Relaxed);
+    qc::STATE.store(0, Relaxed);
+    qc::MODE.store(0, Relaxed);
+}
+
 #[test]
 fn trigger_pages_redraw_in_place() {
+    other_triggers_show_the_held_output();
     qc2_badge_stays_on_the_held_row();
     qc3_pill_tells_a_selection_from_a_ramp();
     for (p, screen) in PAGES.into_iter().enumerate() {

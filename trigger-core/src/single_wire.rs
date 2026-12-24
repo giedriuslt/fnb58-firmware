@@ -63,6 +63,30 @@ pub fn output_reached(setpoint_mv: u16, vbus_mv: u16) -> bool {
     u32::from(setpoint_mv.abs_diff(vbus_mv)) <= tolerance
 }
 
+/// r339: how far the output may read from a level and still be at it.
+const LEVEL_TOLERANCE_MV: u16 = 1_000;
+/// r339: a measured held voltage is shown in these steps.
+const HELD_STEP_MV: u16 = 100;
+
+/// r339: the voltage to show as held after an ignored request, from the
+/// measured output. With `levels` the nearest one within 1 V, else the last
+/// `held_mv`. Without (a continuous range) the reading rounded to 100 mV,
+/// moved only by a change of 100 mV or more, so the page does not jitter.
+pub fn held_after_ignored(levels: Option<&[u16]>, held_mv: u16, vbus_mv: u16) -> u16 {
+    match levels {
+        Some(levels) => levels
+            .iter()
+            .copied()
+            .filter(|mv| mv.abs_diff(vbus_mv) <= LEVEL_TOLERANCE_MV)
+            .min_by_key(|mv| mv.abs_diff(vbus_mv))
+            .unwrap_or(held_mv),
+        None if held_mv.abs_diff(vbus_mv) >= HELD_STEP_MV => {
+            vbus_mv.saturating_add(HELD_STEP_MV / 2) / HELD_STEP_MV * HELD_STEP_MV
+        }
+        None => held_mv,
+    }
+}
+
 /// SCP low-voltage (LVC) adapters take one-byte setpoints up to 5.5 V.
 const LVC_MAX_MV: u16 = 5_500;
 
