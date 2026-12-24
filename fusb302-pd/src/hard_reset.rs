@@ -18,6 +18,33 @@ pub fn needs_direct(sent: bool, vbus_mv: Option<u32>) -> bool {
     !sent || vbus_mv.is_none_or(|mv| mv > VBUS_DEFAULT_MAX_MV)
 }
 
+/// fnb58 r330: least time a charger gets to leave its D+/D- mode once the lines
+/// are released, and the most it gets to bring VBUS back to 5 V.
+pub const LEGACY_LEAVE_MIN_MS: u64 = 300;
+pub const LEGACY_LEAVE_MAX_MS: u64 = 2_000;
+
+/// What a PD request does once a D+/D- trigger has let go of the lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterLegacy {
+    Wait,
+    /// The session may start (it does so only at 4.5-5.5 V).
+    Start,
+    /// VBUS stays up (or unreadable): a direct Hard Reset first.
+    Reset,
+}
+
+/// `elapsed_ms` since the lines were released.
+pub fn after_legacy(elapsed_ms: u64, vbus_mv: Option<u32>) -> AfterLegacy {
+    let at_5v = vbus_mv.is_some_and(|mv| (4_500..=VBUS_DEFAULT_MAX_MV).contains(&mv));
+    if at_5v && elapsed_ms >= LEGACY_LEAVE_MIN_MS {
+        AfterLegacy::Start
+    } else if elapsed_ms < LEGACY_LEAVE_MAX_MS {
+        AfterLegacy::Wait
+    } else {
+        AfterLegacy::Reset
+    }
+}
+
 /// The boot into a legacy trigger page: whether the charger may still hold the
 /// old contract. Only after a pure software reset: a power-up means VBUS was
 /// gone, and a Hard Reset that powers the meter off cannot come here twice.
@@ -224,6 +251,18 @@ mod tests {
         assert!(needs_direct(true, Some(9_050)));
         assert!(needs_direct(true, None));
         assert!(needs_direct(false, Some(5_080))); // a 5 V contract ends too
+    }
+    #[test]
+    fn pd_after_a_legacy_trigger_waits_for_5v_then_resets() {
+        // Not at once, even at 5 V: the charger must leave its mode first.
+        assert_eq!(after_legacy(0, Some(5_050)), AfterLegacy::Wait);
+        assert_eq!(after_legacy(LEGACY_LEAVE_MIN_MS, Some(5_050)), AfterLegacy::Start);
+        // Still up, dropped out for a moment, or unreadable: wait, bounded.
+        for mv in [Some(9_000), Some(5_501), Some(0), Some(4_499), None] {
+            assert_eq!(after_legacy(LEGACY_LEAVE_MAX_MS - 1, mv), AfterLegacy::Wait);
+            assert_eq!(after_legacy(LEGACY_LEAVE_MAX_MS, mv), AfterLegacy::Reset);
+        }
+        assert_eq!(after_legacy(LEGACY_LEAVE_MAX_MS, Some(5_050)), AfterLegacy::Start);
     }
     #[test]
     fn no_second_reset_after_our_own() {

@@ -1612,6 +1612,60 @@ impl Flip {
 }
 /// r320: a D+/D- trigger runs (qc_task sets it): no Rd probe meanwhile.
 pub static LEGACY_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// r330: a PD request wants the port: qc_task stops its trigger (taken there).
+pub static LEGACY_LEAVE: AtomicBool = AtomicBool::new(false);
+/// The longest stop is UFCS's (exit, then up to 3 s for VBUS), with a margin.
+const LEGACY_STOP_MS: u64 = 5_000;
+
+/// r330: before a PD request's Hard Reset, get the charger back to 5 V. A session
+/// starts only at 4.5-5.5 V, so under a D+/D- trigger's raised VBUS the request
+/// ended with nothing sent. The trigger is stopped its own way; if VBUS stays up
+/// (also without a trigger: a contract whose session died), a direct Hard Reset
+/// goes out. `stored`: the target is in flash for a meter this powers off.
+async fn leave_legacy(stored: &mut bool) {
+    use fusb302_pd::hard_reset::{AfterLegacy, after_legacy};
+    let legacy = LEGACY_ACTIVE.load(Ordering::Relaxed);
+    let before = bus_vbus_mv().await;
+    if !legacy && before.is_none_or(|mv| mv <= VBUS_DEFAULT_MAX_MV) {
+        return;
+    }
+    // No new trigger from here on (blocks_legacy).
+    SESSION_ACTIVE.store(true, Ordering::Relaxed);
+    if !*stored {
+        store_boot_target().await;
+        *stored = true;
+    }
+    let mut reset = true;
+    if legacy {
+        crate::pd_log(b"[pd] request: stop the D+/D- trigger\r\n");
+        LEGACY_LEAVE.store(true, Ordering::Relaxed);
+        let asked = embassy_time::Instant::now();
+        while (LEGACY_LEAVE.load(Ordering::Relaxed) || LEGACY_ACTIVE.load(Ordering::Relaxed))
+            && asked.elapsed().as_millis() < LEGACY_STOP_MS
+        {
+            Timer::after_millis(10).await;
+        }
+        let released = embassy_time::Instant::now();
+        reset = loop {
+            match after_legacy(released.elapsed().as_millis(), bus_vbus_mv().await) {
+                AfterLegacy::Wait => Timer::after_millis(20).await,
+                AfterLegacy::Start => break false,
+                AfterLegacy::Reset => break true,
+            }
+        };
+    }
+    let mut d = [0u8; 64];
+    let mut n = 0;
+    n = push_bytes(&mut d, n, b"[pd] request: vbus ");
+    n = crate::push_dec(&mut d, n, before.unwrap_or(0));
+    n = push_bytes(&mut d, n, b" -> ");
+    n = crate::push_dec(&mut d, n, bus_vbus_mv().await.unwrap_or(0));
+    n = push_bytes(&mut d, n, if reset { b"mV, direct HR\r\n" } else { b"mV\r\n" });
+    crate::pd_log(&d[..n]);
+    if reset {
+        direct_hard_reset().await;
+    }
+}
 /// Sniffer errors in a row (each within [`AUTO_ERROR_WINDOW_MS`] of the one
 /// before) after which the automatic passthrough gives up and listens again.
 const AUTO_ERRORS_MAX: u8 = 5;
@@ -2477,6 +2531,9 @@ async fn session() {
             START.wait().await;
         }
         first = false;
+        if restart_requested() && !REBOOT.load(Ordering::Relaxed) {
+            leave_legacy(&mut stored).await;
+        }
         // r145: RESTART is consumed below once the restart has been
         // performed; every OK press is a restart (fresh session on the
         // fresh attach our own Hard Reset creates).

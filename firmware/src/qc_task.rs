@@ -570,7 +570,13 @@ pub async fn run() {
             STATE.store(STATE_FAILED, Ordering::Relaxed);
             state = State::Off;
         }
-        state = update(state, now, request, commit, dp_mv, dm_mv, vbus_mv);
+        // r330: a PD request takes the port.
+        let leaving = crate::pd_task::LEGACY_LEAVE.swap(false, Ordering::Relaxed);
+        state = if leaving && !matches!(state, State::Off) {
+            leave(state, now, vbus_mv)
+        } else {
+            update(state, now, request, commit, dp_mv, dm_mv, vbus_mv)
+        };
         crate::pd_task::LEGACY_ACTIVE.store(!matches!(state, State::Off), Ordering::Relaxed);
         UFCS_EXCHANGE.store(
             matches!(&state, State::Ufcs(u) if u.exchanging()),
@@ -672,6 +678,40 @@ enum State {
     },
     /// r314: a UFCS run (qc_task/ufcs.rs).
     Ufcs(ufcs::Ufcs),
+}
+
+/// r330: stop whatever runs, for a PD request: each protocol its own way down to
+/// 5 V, then the lines released. A run still entering has raised nothing yet.
+fn leave(state: State, now: u64, vbus_mv: u32) -> State {
+    let stop = match &state {
+        State::Active { session, .. }
+        | State::Stepping { session, .. }
+        | State::Exiting { session, .. } => {
+            // The 5 V pair, held for its settle time, also ends continuous mode.
+            let (dp, dm) = session.request(Voltage::V5);
+            drive_request(dp, dm);
+            log(b"[qc] pd request: 5v, then release\r\n");
+            STATE.store(STATE_OFF, Ordering::Relaxed);
+            return State::Stopping(now);
+        }
+        State::Stopping(_) => return state,
+        State::AfcActive { .. } => Request::Afc(5000),
+        State::SwActive { trigger, .. } => match trigger.requested() {
+            SwKind::Fcp => Request::Fcp(5000),
+            SwKind::Scp => Request::Scp(5000),
+        },
+        State::Ufcs(ufcs::Ufcs::Active(_) | ufcs::Ufcs::ExitCheck { .. }) => Request::Ufcs(0),
+        _ => {
+            if crate::ufcs_phy::claimed() {
+                crate::ufcs_phy::release();
+            }
+            release_lines_logged();
+            STATE.store(STATE_OFF, Ordering::Relaxed);
+            return State::Off;
+        }
+    };
+    let commit = !matches!(state, State::Ufcs(ufcs::Ufcs::ExitCheck { .. }));
+    update(state, now, stop, commit, None, None, vbus_mv)
 }
 
 fn update(

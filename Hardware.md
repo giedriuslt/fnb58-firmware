@@ -321,6 +321,12 @@ Reset of its own (it would switch the tester off, the target already used): if
 no offer is heard it listens again, five passes of about 0.5 s in all. On PC
 power one Hard Reset wakes a charger that stays silent.
 
+A PD request while a legacy trigger is active first stops that trigger its own
+way and waits for VBUS to come back to 5 V (0.3 to 2 s): a session starts only
+at 4.5-5.5 V. If VBUS stays up, one Hard Reset goes out directly. Then it goes
+on as above, so on charger-only power the tester restarts into the chosen PD
+page. Log: `[pd] request: vbus <before> -> <after>mV`.
+
 A legacy trigger (QC2/QC3/AFC/FCP/SCP) while a PD session owns the lines shows
 a **PD ACTIVE / REBOOT?** window instead of failing: OK stores the trigger page
 and row the same way, resets, and the next boot opens that page in listen mode
