@@ -89,7 +89,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r334",
+    None => b"r335",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -1202,7 +1202,6 @@ async fn main(spawner: Spawner) {
             settings::log_tone();
             if ui.screen == Screen::Settings {
                 ui.set_tone_muted = settings::tone_muted();
-                ui.set_drawn = -1;
             }
         }
         // r287: console 'pp' — flip PD PASS and save (the 'bt' pattern).
@@ -1225,7 +1224,6 @@ async fn main(spawner: Spawner) {
             });
             if ui.screen == Screen::Settings {
                 ui.set_passthrough = settings::PASSTHROUGH.load(Ordering::Relaxed);
-                ui.set_drawn = -1;
             }
         }
 
@@ -1525,7 +1523,6 @@ async fn main(spawner: Spawner) {
                             settings::applied(),
                         );
                         ui.set_mode = SetMode::Row;
-                        ui.set_drawn = -1; // redraw shows the applied value
                         ui.draw_hint(&mut lcd).await;
                     } else if ui.screen == Screen::Energy {
                         // r226: the energy page's OK resets the totals and
@@ -1693,7 +1690,6 @@ async fn main(spawner: Spawner) {
                     // count is the screen's, not a literal here).
                     ui.set_row =
                         ((ui.set_row as i16 + dir).rem_euclid(crate::ui::SET_ROWS as i16)) as usize;
-                    ui.set_drawn = -1;
                     let mut d = [0u8; 24];
                     let mut n = 0;
                     n = push_bytes(&mut d, n, b"[set] row=");
@@ -1710,7 +1706,6 @@ async fn main(spawner: Spawner) {
                         .position(|&t| t == ui.graph_trace)
                         .unwrap_or(0);
                     ui.graph_trace = all[((index as i16 + dir).rem_euclid(all.len() as i16)) as usize];
-                    ui.set_drawn = -1; // n/a but keeps any cached body redraw honest
                     let mut d = [0u8; 32];
                     let mut n = 0;
                     n = push_bytes(&mut d, n, b"[graph] trace=");
@@ -1893,7 +1888,6 @@ async fn main(spawner: Spawner) {
                         // r333: the MOTION WAKE row toggles (ON <-> OFF),
                         // saved by the OK.
                         ui.set_wake_off = !ui.set_wake_off;
-                        ui.set_drawn = -1;
                         sender.push(if ui.set_wake_off {
                             b"[set] motion wake=OFF\r\n"
                         } else {
@@ -1906,7 +1900,6 @@ async fn main(spawner: Spawner) {
                         // is saved by the OK like every row; the click on
                         // the presses after that follows the saved value.
                         ui.set_tone_muted = !ui.set_tone_muted;
-                        ui.set_drawn = -1;
                         let mut d = [0u8; 32];
                         let mut n = 0;
                         n = push_bytes(&mut d, n, b"[set] button tone=");
@@ -1923,7 +1916,6 @@ async fn main(spawner: Spawner) {
                         let len = settings::REC_INTERVALS.len() as i16;
                         ui.set_rec =
                             ((ui.set_rec as i16 + dir).rem_euclid(len)) as usize;
-                        ui.set_drawn = -1;
                         let seconds = settings::REC_INTERVALS
                             .get(ui.set_rec)
                             .copied()
@@ -1944,7 +1936,6 @@ async fn main(spawner: Spawner) {
                         // the mode applies at the next boot (kws-x1's
                         // boot-chosen passthrough).
                         ui.set_passthrough = !ui.set_passthrough;
-                        ui.set_drawn = -1;
                         let mut d = [0u8; 24];
                         let mut n = 0;
                         n = push_bytes(&mut d, n, b"[set] pd pass=");
@@ -1962,7 +1953,6 @@ async fn main(spawner: Spawner) {
                         let idx = (ui.set_energy as i16 + dir)
                             .rem_euclid(all.len() as i16) as usize;
                         ui.set_energy = idx;
-                        ui.set_drawn = -1;
                         // Previewing intervals must not write checkpoints
                         // on every arrow tap (kws-x1): re-arm the deadline.
                         next_energy_save = None;

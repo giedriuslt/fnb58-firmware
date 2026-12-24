@@ -429,6 +429,8 @@ const SET_PITCH: u16 = 29;
 /// The value's row inside its card (14 px tall at scale 2; four blank
 /// rows stay under it before the bottom border).
 const SET_VALUE_ROW: u16 = 7;
+/// r335: the SET page's layout word ([`Ui::page_changes`]).
+const SET_PAGE: u32 = 0x5345_0001;
 
 pub struct Ui {
     pub screen: Screen,
@@ -530,9 +532,6 @@ pub struct Ui {
     /// `settings::DIM_CHOICES`, re-read from the applied value on
     /// screen entry (enter()). Pub: the main loop's commit arm reads it.
     pub set_sel: usize,
-    /// r218: the settings body's cache (a change redraws). Pub: the
-    /// commit arm forces a redraw after saving.
-    pub set_drawn: i32,
     /// r226: the settings page's mode and row cursor, plus the edited
     /// energy-interval index (settings-core's ALL order) and the r233
     /// PD passthrough toggle.
@@ -974,7 +973,6 @@ impl Ui {
             ripple_at: 0,
             ripple_tag: 0xFFFF,
             set_sel: 0,
-            set_drawn: -1,
             set_rec: 0,
             set_tone_muted: false,
             set_wake_off: false,
@@ -1514,7 +1512,6 @@ impl Ui {
         self.body_blank = false;
         self.ripple_at = 0;
         self.ripple_tag = 0xFFFF;
-        self.set_drawn = -1;
         self.cal_ident = u32::MAX;
         self.cal_live = (0, 0, false);
         // r227: the graph redraws its whole plot after a forced repaint.
@@ -1761,7 +1758,6 @@ impl Ui {
             self.set_tone_muted = crate::settings::tone_muted();
             self.set_wake_off = !crate::settings::motion_wake();
             self.set_mode = SetMode::Idle;
-            self.set_drawn = -1;
         }
         // r226: the calibration screen lands on the applied summary; the
         // wizard is created by the OK that enters it (kws-x1's
@@ -3217,22 +3213,25 @@ impl Ui {
     /// press; the cards tighten to fit (SET_ROWS and its consts). r333: a
     /// sixth, MOTION WAKE (ON/OFF).
     pub async fn draw_settings(&mut self, lcd: &mut Lcd) {
-        // r239: the REC row joins the identity (the old i16 packing
-        // had no room for a 4th field; i32 with wide spacing). r253: the
-        // tone flag takes the units place beside passthrough's.
-        let ident = self.set_mode as i32 * 1_000_000
-            + self.set_row as i32 * 100_000
-            + self.set_sel as i32 * 10_000
-            + self.set_energy as i32 * 1_000
-            + i32::from(self.set_wake_off) * 100
-            + self.set_rec as i32 * 10
-            + i32::from(self.set_passthrough) * 2
-            + i32::from(self.set_tone_muted);
-        if ident == self.set_drawn {
-            return;
+        // r335: one word per row (Ui::page_changes): its value, and whether
+        // the cursor is on it. Every key press used to clear the whole body.
+        let values = [
+            self.set_sel,
+            self.set_energy,
+            usize::from(self.set_passthrough),
+            self.set_rec,
+            usize::from(self.set_tone_muted),
+            usize::from(self.set_wake_off),
+        ];
+        let cursor = |i: usize| self.set_mode != SetMode::Idle && self.set_row == i;
+        let mut keys: PageKeys = [0; 12];
+        keys[0] = SET_PAGE;
+        for (i, &value) in values.iter().enumerate() {
+            keys[1 + i] = (value as u32) << 1 | u32::from(cursor(i));
         }
-        self.set_drawn = ident;
-        lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        let Some(old) = self.page_changes(lcd, keys).await else {
+            return;
+        };
         let dim_value: &[u8] = match crate::settings::DIM_CHOICES
             .get(self.set_sel)
             .copied()
@@ -3281,19 +3280,17 @@ impl Ui {
             (b"MOTION WAKE", wake_value),
         ];
         for (i, (label, value)) in rows.iter().enumerate() {
+            let was = old.map(|old| old[1 + i]);
+            if was == Some(keys[1 + i]) {
+                continue;
+            }
             let y0 = SET_TOP + i as u16 * SET_PITCH;
-            let cursor = self.set_mode != SetMode::Idle && self.set_row == i;
-            let color = if cursor { YELLOW } else { GRAY };
-            card(
-                lcd,
-                4,
-                y0,
-                315,
-                y0 + SET_CARD_ROWS - 1,
-                label,
-                color,
-            )
-            .await;
+            let on = keys[1 + i] & 1;
+            let color = if on != 0 { YELLOW } else { GRAY };
+            // The frame and label change only with the cursor.
+            if was.is_none_or(|was| was & 1 != on) {
+                card(lcd, 4, y0, 315, y0 + SET_CARD_ROWS - 1, label, color).await;
+            }
             let mut v = Line12::new();
             v.push(value);
             v.pad();

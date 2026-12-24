@@ -1,0 +1,69 @@
+//! r335: the SET screen redraws in place (the trigger pages' rule, see
+//! flicker.rs): after any press the panel shows exactly what a fresh paint
+//! shows, and nothing is cleared and drawn again on the way.
+use docs_shots::block_on;
+use docs_shots::lcd::Lcd;
+use docs_shots::settings::{DIM_CHOICES, REC_INTERVALS};
+use docs_shots::ui::{SET_ROWS, Screen, SetMode, Ui};
+
+/// The top edge of two cards crosses their labels when the cursor moves.
+const BLINK_LIMIT: usize = 160;
+
+fn draw(ui: &mut Ui, lcd: &mut Lcd) {
+    block_on(async {
+        ui.draw_settings(lcd).await;
+        ui.draw_hint(lcd).await;
+    });
+}
+
+fn check(ui: &mut Ui, lcd: &mut Lcd, what: &str) -> usize {
+    lcd.watch_flashes();
+    draw(ui, lcd);
+    let blink = lcd.flashes();
+    assert!(blink <= BLINK_LIMIT, "{what}: {blink} px blink");
+    let mut fresh = Lcd::new();
+    ui.force_repaint();
+    draw(ui, &mut fresh);
+    // Below the title bar, which draw_settings does not draw.
+    if let Some(i) = (30 * 320..lcd.fb.len()).find(|&i| lcd.fb[i] != fresh.fb[i]) {
+        panic!("{what}: stale pixel at {},{}", i % 320, i / 320);
+    }
+    // The body's glyphs only: the font has no J for the hint's "LR:ADJ".
+    let mut body = Lcd::new();
+    ui.force_repaint();
+    block_on(ui.draw_settings(&mut body));
+    let stats = body.reset_stats();
+    assert!(stats.unknown_glyphs.is_empty(), "{what}: {:?}", stats.unknown_glyphs);
+    assert_eq!(stats.oob_pixels, 0, "{what}: {:?}", stats.first_oob);
+    blink
+}
+
+#[test]
+fn settings_redraw_in_place() {
+    let (mut ui, mut lcd) = (Ui::new(), Lcd::new());
+    block_on(ui.enter(&mut lcd, Screen::Settings));
+    draw(&mut ui, &mut lcd);
+    let mut worst = 0;
+    // The cursor over every row, both ways round, in and out of Edit.
+    for row in (0..SET_ROWS).chain((0..SET_ROWS).rev()) {
+        ui.set_mode = SetMode::Row;
+        ui.set_row = row;
+        worst = worst.max(check(&mut ui, &mut lcd, &format!("cursor on {row}")));
+        ui.set_mode = SetMode::Edit;
+        worst = worst.max(check(&mut ui, &mut lcd, &format!("edit {row}")));
+        for step in 0..8 {
+            match row {
+                0 => ui.set_sel = (ui.set_sel + 1) % DIM_CHOICES.len(),
+                1 => ui.set_energy = (ui.set_energy + 1) % settings_core::EnergyMemory::ALL.len(),
+                2 => ui.set_passthrough = !ui.set_passthrough,
+                3 => ui.set_rec = (ui.set_rec + 1) % REC_INTERVALS.len(),
+                4 => ui.set_tone_muted = !ui.set_tone_muted,
+                _ => ui.set_wake_off = !ui.set_wake_off,
+            }
+            worst = worst.max(check(&mut ui, &mut lcd, &format!("row {row} value {step}")));
+        }
+    }
+    ui.set_mode = SetMode::Idle;
+    worst = worst.max(check(&mut ui, &mut lcd, "cursor off"));
+    println!("SET: at most {worst} px blink");
+}
