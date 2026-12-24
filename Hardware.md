@@ -298,8 +298,8 @@ INT_SOURCE1) and a pose change of ~0.15 g since the screen dimmed, for a slow
 pick-up. The chip has no tap engine, so a light tap can be missed and a bumped
 desk can wake the screen. Its INT pin stays off: where it goes on the board is
 unknown, and the poll does not need it. Log: `[bl] wake (motion)` or
-`[bl] wake (tilt)`. The latch works with the INT pin off (r333 bench log); the
-threshold is still being tuned.
+`[bl] wake (tilt)`. Bench-checked: handling the tester wakes the
+screen, and it stays dimmed when left alone.
 
 ## USB PD
 
@@ -901,11 +901,10 @@ is also why SWD is not needed and both images disable SWJ.
 4. Ripple at the stock rate: ADC1+ADC2 short-shift interleave on PA6/PA7
    (≈3.4 MSPS at the current clocks — pin note 2).
 5. RTC on the 32 kHz crystal.
-6. Wake on motion: bench check and threshold tuning.
-7. Composite USB (CDC + HID) so the PC link no longer needs BACK at plug-in.
-8. Pin follow-ups: meter VBAT (pin 1); what PA1 (pin 11) is connected to; read
+6. Composite USB (CDC + HID) so the PC link no longer needs BACK at plug-in.
+7. Pin follow-ups: meter VBAT (pin 1); what PA1 (pin 11) is connected to; read
    a Dash cable on PB0; an OTG adapter on PB1; where the RS2228's OE goes; a
    continuity check on PA14. The USART1 (PA9/PA10) Bluetooth link needs a
    BT-equipped unit.
-9. USB over the main plug: a MICRO / MAIN / AUTO setting for the RS2228 (pin
+8. USB over the main plug: a MICRO / MAIN / AUTO setting for the RS2228 (pin
    note 3).
