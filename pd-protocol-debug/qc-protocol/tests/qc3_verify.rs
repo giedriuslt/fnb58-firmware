@@ -202,6 +202,32 @@ mod resync {
         assert_eq!(continuous.resync(9_101, 0), 9_200);
     }
 
+    fn pulses_to(continuous: &mut Continuous, target_mv: u16) -> usize {
+        std::iter::from_fn(|| continuous.step_toward(target_mv)).count()
+    }
+
+    #[test]
+    fn continuous_from_a_held_9v_needs_no_pulse_to_9v() {
+        // r335 bench: counted from 5 V, 9 V QC2 -> 9 V QC3 ended at 11 V.
+        let mut continuous = counted_to(5_000);
+        assert_eq!(continuous.count_from(9_110), 9_000);
+        assert_eq!(pulses_to(&mut continuous, 9_000), 0);
+        assert_eq!(pulses_to(&mut continuous, 9_400), 2);
+    }
+
+    #[test]
+    fn continuous_from_a_charger_back_at_5v_steps_up_from_5v() {
+        let mut continuous = counted_to(9_000);
+        assert_eq!(continuous.count_from(5_126), 5_000);
+        assert_eq!(pulses_to(&mut continuous, 9_000), 20);
+    }
+
+    #[test]
+    fn continuous_from_an_odd_output_counts_the_nearest_step() {
+        let mut continuous = counted_to(5_000);
+        assert_eq!(continuous.count_from(7_090), 7_000);
+    }
+
     #[test]
     fn count_never_goes_below_the_minimum() {
         let mut continuous = counted_to(9_000);

@@ -42,6 +42,10 @@ mod ufcs;
 /// Selected QC2 target: an index into Voltage::ALL (0 = V5 .. 3 = V20).
 /// Default 9 V — the reason the QC2 screen exists.
 pub static TARGET: AtomicU8 = AtomicU8::new(1);
+/// r336: the voltage a live QC2 session requested (mV), valid in STATE 3.
+/// Apart from TARGET, which LEFT/RIGHT move before OK: the QC2 page's
+/// ACTIVE badge and the overview's badge read this.
+pub static QC2_SET_MV: AtomicU16 = AtomicU16::new(0);
 /// Selected QC3 target in mV (the QC3 screen cycles it in 200 mV steps,
 /// clamped to qc3::MIN_MV..=20000).
 pub static M3_TARGET: AtomicU16 = AtomicU16::new(9000);
@@ -422,6 +426,9 @@ const REARM_MAX_MS: u64 = 2_000;
 /// r198: kws-x1's DP_SETTLE_MS — the charger needs D+ stable at the AFC
 /// data level before the wire exchange.
 const DP_SETTLE_MS: u64 = 80;
+/// r336: longest wait (ms) for a settled output when QC3 starts from a QC2
+/// level; then the last reading counts.
+const COUNT_MAX_MS: u64 = 3_000;
 
 fn now_ms() -> u64 {
     Instant::now().as_millis()
@@ -619,6 +626,9 @@ enum State {
         verify_at: u64,
         /// r296: the output check of the current target.
         verify: Verify,
+        /// r336: entered from a raised QC2 output: no pulse until the
+        /// settled output has set the count, or this time (ms) passes.
+        count_by: Option<u64>,
     },
     /// The 5 V pair is held — it exits continuous mode (sustained levels
     /// are not a pulse) and requests 5 V — while the next request
@@ -905,7 +915,7 @@ fn update(
                                 target,
                             }
                         }
-                        _ => dispatch(session, entry_request, now, vbus_mv),
+                        _ => dispatch(session, entry_request, Voltage::V5, now, vbus_mv),
                     }
                 }
                 Progress::Failed(failure) => {
@@ -961,7 +971,7 @@ fn update(
                     return State::Stopping(now);
                 }
                 if request != Request::Fixed(voltage) {
-                    return dispatch(session, request, now, vbus_mv);
+                    return dispatch(session, request, voltage, now, vbus_mv);
                 }
             }
             // Follow the output until it decides (midpoint crossing or
@@ -998,6 +1008,7 @@ fn update(
             next_pulse,
             verify_at,
             mut verify,
+            mut count_by,
         } => {
             // A commit retargets the stepping, switches the flow, or
             // stops (5 V).
@@ -1013,6 +1024,7 @@ fn update(
                             verify_at,
                             // r298: keep the charger offset learned so far.
                             verify: verify.next_target(),
+                            count_by,
                         };
                     }
                     Request::Continuous(_) => {}
@@ -1027,7 +1039,26 @@ fn update(
             // One pulse per settle window toward the target.
             let mut next_pulse = next_pulse;
             let mut verify_at = verify_at;
-            if now >= next_pulse {
+            if let Some(deadline) = count_by {
+                // r336: chargers may keep the QC2 level in continuous mode
+                // or fall back to 5 V: count from the output itself.
+                let measured = u16::try_from(vbus_mv).unwrap_or(u16::MAX);
+                if now >= next_pulse
+                    && ((vbus_mv != 0 && verify.settled(now, measured)) || now >= deadline)
+                {
+                    // Without a reading the QC2 level stays the count.
+                    if vbus_mv != 0 {
+                        SET_MV.store(continuous.count_from(measured), Ordering::Relaxed);
+                    }
+                    log_dec(
+                        b"[qc3] start vbus=",
+                        &[vbus_mv, u32::from(continuous.set_mv())],
+                        &[b"mV set=", b"mV\r\n"],
+                    );
+                    count_by = None;
+                    verify = Verify::new();
+                }
+            } else if now >= next_pulse {
                 if let Some(pulse) = continuous.step_toward(target) {
                     send_pulse(&continuous, pulse);
                     SET_MV.store(continuous.set_mv(), Ordering::Relaxed);
@@ -1104,13 +1135,14 @@ fn update(
                 next_pulse,
                 verify_at,
                 verify,
+                count_by,
             }
         }
         State::Exiting { since, session, request } => {
             if now.saturating_sub(since) < REQUEST_SETTLE_MS {
                 return State::Exiting { since, session, request };
             }
-            dispatch(session, request, now, vbus_mv)
+            dispatch(session, request, Voltage::V5, now, vbus_mv)
         }
         State::Rearming { since, released } => {
             let elapsed = now.saturating_sub(since);
@@ -2004,8 +2036,14 @@ fn afc_voltage(target_mv: u16) -> AfcVoltage {
 
 /// Route a settled session to its request: fixed voltages drive and
 /// follow; a continuous target takes the mode (from the current output)
-/// and steps toward it.
-fn dispatch(session: Session, request: Request, now: u64, vbus_mv: u32) -> State {
+/// and steps toward it. `from` is the fixed voltage the session holds.
+fn dispatch(
+    session: Session,
+    request: Request,
+    from: Voltage,
+    now: u64,
+    vbus_mv: u32,
+) -> State {
     match request {
         // r314: a wire protocol picked while a QC2/QC3 session runs (the
         // entry handshake routes wire requests itself, so only a commit
@@ -2042,8 +2080,9 @@ fn dispatch(session: Session, request: Request, now: u64, vbus_mv: u32) -> State
         Request::Continuous(target) => {
             // The output is wherever the last request left it; continuous
             // mode starts from there (kws-x1 resets to 5 V first — ours
-            // starts from the honest current set point).
-            let from = Voltage::V5;
+            // starts from the honest current set point). r336: `from` was
+            // always 5 V, so 9 V QC2 -> 9 V QC3 sent 20 up pulses to the
+            // 12 V maximum and the 5 corrections ended at 11 V.
             let (continuous, hold) = Continuous::request(&session, from);
             let (dp_mv, dm_mv) = drive_request(hold.0, hold.1);
             SET_MV.store(continuous.set_mv(), Ordering::Relaxed);
@@ -2062,6 +2101,7 @@ fn dispatch(session: Session, request: Request, now: u64, vbus_mv: u32) -> State
                 next_pulse: now + qc3::ENTRY_SETTLE_MS,
                 verify_at: now + qc3::ENTRY_SETTLE_MS,
                 verify: Verify::new(),
+                count_by: (from != Voltage::V5).then_some(now + COUNT_MAX_MS),
             }
         }
     }
@@ -2124,6 +2164,7 @@ fn begin(session: Session, voltage: Voltage, now: u64, vbus_mv: u32) -> State {
         OUTCOME.store(0, Ordering::Relaxed);
         None
     };
+    QC2_SET_MV.store(voltage.millivolts(), Ordering::Relaxed);
     STATE.store(STATE_ACTIVE, Ordering::Relaxed);
     State::Active {
         session,

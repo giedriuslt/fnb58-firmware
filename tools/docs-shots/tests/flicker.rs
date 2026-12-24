@@ -113,6 +113,7 @@ fn change(rng: &mut Rng, ui: &mut Ui) {
         8 => {
             let held = rng.pick(&[0, 5000, 9000, 12000]);
             qc::AFC_SET_MV.store(held, Relaxed);
+            qc::QC2_SET_MV.store(held, Relaxed);
             qc::SW_SET_MV.store(held, Relaxed);
             qc::UFCS_SET_MV.store(held, Relaxed);
             qc::SET_MV.store(held, Relaxed);
@@ -159,8 +160,27 @@ fn change(rng: &mut Rng, ui: &mut Ui) {
     }
 }
 
+/// r336: ACTIVE stays on the row the charger holds while LEFT/RIGHT move
+/// the selection.
+fn qc2_badge_stays_on_the_held_row() {
+    let (mut ui, mut lcd) = (Ui::new(), Lcd::new());
+    qc::STATE.store(3, Relaxed);
+    qc::QC2_SET_MV.store(9000, Relaxed);
+    ui.selecting = true;
+    block_on(ui.enter(&mut lcd, Screen::Qc));
+    for selected in [1, 2, 3, 0, 1] {
+        qc::TARGET.store(selected, Relaxed);
+        draw(&mut ui, &mut lcd, Screen::Qc);
+        // The badge's left edge, x 258, on each row (40 + 34 i).
+        let badged = [0, 1, 2, 3].map(|i| lcd.fb[(40 + 34 * i + 7) * 320 + 258] == 0x07E0);
+        assert_eq!(badged, [false, true, false, false], "selected row {selected}");
+    }
+    qc::STATE.store(0, Relaxed);
+}
+
 #[test]
 fn trigger_pages_redraw_in_place() {
+    qc2_badge_stays_on_the_held_row();
     for (p, screen) in PAGES.into_iter().enumerate() {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 + p as u64);
         charger(true);

@@ -826,10 +826,7 @@ fn protocol_badge() -> ([u8; 24], u16) {
             }
             _ => (
                 b"QC2 ",
-                crate::qc_task::TARGETS_MV
-                    .get(crate::qc_task::TARGET.load(Ordering::Relaxed) as usize)
-                    .copied()
-                    .unwrap_or(5000),
+                crate::qc_task::QC2_SET_MV.load(Ordering::Relaxed),
             ),
         };
         let mut b = [0u8; 24];
@@ -1956,16 +1953,18 @@ impl Ui {
         let outcome = crate::qc_task::OUTCOME.load(Ordering::Relaxed);
         let failure = crate::qc_task::FAILURE.load(Ordering::Relaxed);
         let tgt_idx = crate::qc_task::TARGET.load(Ordering::Relaxed) as usize;
+        // r336: the badge follows the session's request, not the selection.
+        let held = crate::qc_task::QC2_SET_MV.load(Ordering::Relaxed);
         let mut rows = 0u32;
-        for i in 0..crate::qc_task::TARGETS_MV.len() {
+        for (i, &mv) in crate::qc_task::TARGETS_MV.iter().enumerate() {
             let mut bits = 0;
             if tgt_idx == i {
                 // The pending request framed in the accent (kws-x1's
-                // choice frame), and held by the charger in state 3.
+                // choice frame).
                 bits |= ROW_FRAMED;
                 bits |= if self.selecting { ROW_EDITED } else { 0 };
-                bits |= if state == 3 { ROW_ACTIVE } else { 0 };
             }
+            bits |= if state == 3 && held == mv { ROW_ACTIVE } else { 0 };
             rows |= bits << (i * 4);
         }
         let status = u32::from(state) | u32::from(outcome) << 8 | u32::from(failure) << 16;

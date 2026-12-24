@@ -36,6 +36,10 @@ pub enum Step {
     Down,
 }
 
+/// How far a fixed output may read from its nominal level and still be it,
+/// in mV: a step and a half, for the charger's offset and the cable drop.
+pub const FIXED_TOLERANCE_MV: u16 = STEP_MV * 3 / 2;
+
 /// Levels between pulses (NCP4371 Table 4; CHY103 Table 1).
 pub(crate) const HOLD: (Level, Level) = (Level::Mid, Level::High);
 
@@ -93,6 +97,25 @@ impl Continuous {
         let rounded = (nominal + step / 2) / step * step;
         self.set_mv = (rounded.clamp(i32::from(MIN_MV), i32::from(u16::MAX))) as u16;
         self.set_mv
+    }
+
+    /// Set the count from the settled output `measured_mv` when continuous
+    /// mode starts from a raised fixed output. A reading within
+    /// [`FIXED_TOLERANCE_MV`] of a fixed level counts as that level (5.12 V
+    /// is 5 V, not 5.2 V); any other as [`Self::resync`] rounds it. Returns
+    /// the new [`Self::set_mv`].
+    pub fn count_from(&mut self, measured_mv: u16) -> u16 {
+        let fixed = Voltage::ALL
+            .into_iter()
+            .map(Voltage::millivolts)
+            .find(|mv| mv.abs_diff(measured_mv) <= FIXED_TOLERANCE_MV);
+        match fixed {
+            Some(mv) => {
+                self.set_mv = mv;
+                mv
+            }
+            None => self.resync(measured_mv, 0),
+        }
     }
 
     /// `(D+, D−)` levels to hold between pulses.

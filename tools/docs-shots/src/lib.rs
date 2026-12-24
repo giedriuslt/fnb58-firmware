@@ -376,6 +376,10 @@ pub mod qc_task {
 /// Selected QC2 target: an index into Voltage::ALL (0 = V5 .. 3 = V20).
 /// Default 9 V — the reason the QC2 screen exists.
 pub static TARGET: AtomicU8 = AtomicU8::new(1);
+/// r336: the voltage a live QC2 session requested (mV), valid in STATE 3.
+/// Apart from TARGET, which LEFT/RIGHT move before OK: the QC2 page's
+/// ACTIVE badge and the overview's badge read this.
+pub static QC2_SET_MV: AtomicU16 = AtomicU16::new(0);
 /// Selected QC3 target in mV (the QC3 screen cycles it in 200 mV steps,
 /// clamped to qc3::MIN_MV..=20000).
 pub static M3_TARGET: AtomicU16 = AtomicU16::new(9000);
