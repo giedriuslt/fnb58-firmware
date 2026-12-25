@@ -212,7 +212,9 @@ class SimLink:
                 self.go(mv, d)
                 self.say(d + 0.2, f"[scp] set mV={mv} mA=2000", "[scp] follow: output followed")
             else:
-                self.fail(d + 0.1, "[scp] fail NOT OFFERED err=- ok=9")
+                near = min(max(mv, lo), hi)      # the firmware clamps
+                self.go(near, d)
+                self.say(d + 0.2, f"[scp] set mV={near} mA=2000", "[scp] follow: output followed")
         elif k == "U":
             if not c["ufcs"]:
                 return self.fail(0.6, "[ufcs] fail NO HANDSHAKE (D+ never answered the D- pulses)")
@@ -283,6 +285,13 @@ class ProtocolTest(unittest.TestCase):
         code, data, _, _ = run(FULL, ["--only", "scp"], scp_readback=True)
         self.assertEqual(code, 1)
         self.assertEqual(verdicts(data, "scp"), {9000: F, 5500: F, 10000: F})
+
+    def test_scp_range_that_ends_below_the_first_request(self):
+        # Bench, 2026-12-25: the SP 20W power bank offers SCP 3.4-5.5 V.
+        code, data, _, link = run({**FULL, "scp": (3400, 5500)}, ["--only", "scp"])
+        self.assertEqual((code, verdicts(data, "scp")), (0, {9000: N, 5500: P, 3400: P}))
+        self.assertEqual([c for c in link.sent if c[0] == "S"],
+                         ["S9000", "S5000", "S5500", "S3400", "S5000"])
 
     def test_scp_on_an_fcp_adapter(self):
         _, data, _, _ = run({**FULL, "scp": None}, ["--only", "scp"])

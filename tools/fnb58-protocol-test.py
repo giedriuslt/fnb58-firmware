@@ -583,6 +583,12 @@ class Run:
                 res["verdict"] = UNSUPPORTED
                 res["reason"] = ("not offered by the adapter, which lists "
                                  + ", ".join(f"{v} mV" for v in sorted(listed)))
+            # Out of the adapter's SCP range the firmware sets the nearest end.
+            clamped = next((int(m[1]) for m in (re.match(r"\[scp\] set mV=(\d+)", s)
+                                                for s in seen) if m and int(m[1]) != mv), None)
+            if clamped:
+                res["verdict"] = UNSUPPORTED
+                res["reason"] = f"outside the adapter's range, the tester set {clamped} mV"
             out["points"].append(res)
             self.say(f"  {res['command']:<7} {res['verdict']:<14}"
                      + (f" {res['vbus_mv']} mV" if res["vbus_mv"] is not None else "")
@@ -601,7 +607,12 @@ class Run:
             if not asked_range:
                 asked_range = True
                 todo = sorted(todo + proto.points(self, seen), key=low_last)
-        if out["points"]:
+            if clamped and todo:
+                # The range end is set already: request it from a new entry.
+                self.legacy_ran = True
+                if (error := self.restore(proto, False)) or self.dead:
+                    break
+        if out["points"] and not error:      # an error has rebooted it already
             # No verdict at all: the state is unknown, so reboot as well.
             self.legacy_ran |= proto.key not in PD_KEYS
             error = self.restore(proto, dropped or kind in (RESET, None))
