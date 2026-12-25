@@ -157,11 +157,23 @@ pub fn motion_wake() -> bool {
     !MOTION_WAKE_OFF.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// r340: the applied idle screen, true = fully off, false = 20 %. Stored by
+/// the SET screen's OK like [`MOTION_WAKE_OFF`].
+pub static IDLE_SCREEN_OFF: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// r340: whether the idle screen goes fully dark.
+pub fn idle_screen_off() -> bool {
+    IDLE_SCREEN_OFF.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The settings word's fields that `save` takes from their statics: the
-/// boot target (r283) and the motion-wake flag (r333).
+/// boot target (r283), the motion-wake flag (r333) and the idle-screen flag
+/// (r340).
 fn extra_bits() -> u32 {
     let wake = if motion_wake() { 0 } else { settings_core::MOTION_WAKE_OFF };
-    BOOT.load(core::sync::atomic::Ordering::Relaxed) | wake
+    let idle = if idle_screen_off() { settings_core::IDLE_SCREEN_OFF } else { 0 };
+    BOOT.load(core::sync::atomic::Ordering::Relaxed) | wake | idle
 }
 
 /// r226: the applied interval in seconds, `None` = Off (the main
@@ -330,10 +342,12 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
         tone_muted,
         boot,
         motion_wake_off,
+        idle_screen_off,
         cal,
     } = state;
     BOOT.store(boot, core::sync::atomic::Ordering::Relaxed);
     MOTION_WAKE_OFF.store(motion_wake_off, core::sync::atomic::Ordering::Relaxed);
+    IDLE_SCREEN_OFF.store(idle_screen_off, core::sync::atomic::Ordering::Relaxed);
     match dim {
         Some(minutes) => {
             DIM_MINUTES.store(minutes, core::sync::atomic::Ordering::Relaxed);

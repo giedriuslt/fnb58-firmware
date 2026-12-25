@@ -287,11 +287,16 @@ the current screen. Every press clicks unless BUTTON TONE is off.
 current orientation; the boot orientation is applied before the first frame.
 
 **Backlight**: PB3 runs as TMR2 CH2 PWM at 20 kHz. After the DIM IDLE time
-without a button press (default 1 min) the backlight dims to 20 %; any press
-restores it. PC-link mode keeps full brightness.
+without a button press (default 1 min) the backlight dims to 20 %, or turns fully
+off with SET: IDLE SCREEN = OFF (default 20%). A press on a dimmed screen
+restores it and acts as usual; on a dark screen the first press only wakes it.
+Only the backlight stops: the meter, the recorder, PD and the triggers keep
+running, so **the output can still carry up to 20 V while the screen is dark**.
+PC-link mode dims the same way. Log: `[bl] dim 20%`, `[bl] off`, `[bl] wake`,
+`[bl] wake (button)` (from dark).
 
 **Wake on motion** (SET: MOTION WAKE, default ON): moving or knocking the tester
-also restores a dimmed screen and restarts the DIM IDLE time. The 200 ms
+also restores a dimmed or dark screen and restarts the DIM IDLE time. The 200 ms
 accelerometer poll checks two things while the screen is dimmed: the KXTJ3's
 wake-up engine (100 Hz, a change of ~0.5 g between samples, latched in
 INT_SOURCE1) and a pose change of ~0.15 g since the screen dimmed, for a slow
@@ -677,8 +682,10 @@ erased) on first use.
 `[word, !word]` records append after the claim, the scan walks claims
 oldest-first with the later record winning, and only the newest sector ever
 has room (an erase happens once per ~10,240 records, never during a save). The
-settings word: idle-dim minutes in bits 7..0 (0/1/2/5/10), energy-save index in
-bits 10..8, PD PASS in bit 11, REC interval index in bits 14..12, the
+settings word: idle-dim minutes in bits 6..0 (0/1/2/5/10), the idle screen
+**off** flag in bit 7 (zero = 20 %; firmware before r340 skips the dim time of a
+record with it set and keeps an earlier one), energy-save index in bits 10..8,
+PD PASS in bit 11, REC interval index in bits 14..12, the
 button-click **mute** flag in bit 15 (zero = click on, so old records keep the
 click), the one-shot boot target in bits 16..29, and the motion-wake **off**
 flag in bit 30 (zero = on). Calibration fields ride
@@ -746,7 +753,7 @@ panic.
 | `c` | applied calibration and raw meter registers |
 | `pp` | toggle PD PASS (saved) |
 | `bt` | toggle the button click (saved) |
-| `b` | toggle the backlight dim now |
+| `b` | toggle the idle screen now (20 % or off, as IDLE SCREEN is set) |
 | `a`, `rs`, `r2`, `m` | ADC pin scan, ripple DMA burst checks, DMA engine test |
 | `ri`, `rd <first> <count>` | recorder info / hex dump |
 | `i`, `f<sector>` | W25Q128 JEDEC ID, 4 KiB sector dump |

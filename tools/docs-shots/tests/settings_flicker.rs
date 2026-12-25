@@ -4,7 +4,10 @@
 use docs_shots::block_on;
 use docs_shots::lcd::Lcd;
 use docs_shots::settings::{DIM_CHOICES, REC_INTERVALS};
-use docs_shots::ui::{SET_ROWS, Screen, SetMode, Ui};
+use docs_shots::ui::{
+    SET_DIM, SET_ENERGY, SET_IDLE, SET_PASS, SET_REC, SET_ROWS, SET_TONE, SET_WAKE, Screen,
+    SetMode, Ui,
+};
 
 /// The top edge of two cards crosses their labels when the cursor moves.
 const BLINK_LIMIT: usize = 160;
@@ -53,12 +56,16 @@ fn settings_redraw_in_place() {
         worst = worst.max(check(&mut ui, &mut lcd, &format!("edit {row}")));
         for step in 0..8 {
             match row {
-                0 => ui.set_sel = (ui.set_sel + 1) % DIM_CHOICES.len(),
-                1 => ui.set_energy = (ui.set_energy + 1) % settings_core::EnergyMemory::ALL.len(),
-                2 => ui.set_passthrough = !ui.set_passthrough,
-                3 => ui.set_rec = (ui.set_rec + 1) % REC_INTERVALS.len(),
-                4 => ui.set_tone_muted = !ui.set_tone_muted,
-                _ => ui.set_wake_off = !ui.set_wake_off,
+                SET_DIM => ui.set_sel = (ui.set_sel + 1) % DIM_CHOICES.len(),
+                SET_IDLE => ui.set_idle_off = !ui.set_idle_off,
+                SET_WAKE => ui.set_wake_off = !ui.set_wake_off,
+                SET_TONE => ui.set_tone_muted = !ui.set_tone_muted,
+                SET_ENERGY => {
+                    ui.set_energy = (ui.set_energy + 1) % settings_core::EnergyMemory::ALL.len();
+                }
+                SET_REC => ui.set_rec = (ui.set_rec + 1) % REC_INTERVALS.len(),
+                SET_PASS => ui.set_passthrough = !ui.set_passthrough,
+                _ => unreachable!(),
             }
             worst = worst.max(check(&mut ui, &mut lcd, &format!("row {row} value {step}")));
         }

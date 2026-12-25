@@ -53,6 +53,12 @@ pub(crate) use console::*;
 static BL_LAST_ACTIVITY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static BL_DIMMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// r340: the idle screen's brightness in percent (SET: IDLE SCREEN), 0 =
+/// dark.
+fn idle_percent() -> u32 {
+    if settings::idle_screen_off() { 0 } else { 20 }
+}
+
 /// r223: console 'shot' armed — the main loop's consume block forces a
 /// full repaint of the current screen with the LCD's capture sink on,
 /// streaming the draw primitives to the host (tools/fnb58-shot.py).
@@ -89,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r339",
+    None => b"r340",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -1355,6 +1361,17 @@ async fn main(spawner: Spawner) {
         // Buttons: debounced active-low (50 ms at this cadence); events
         // to the console queue, presses drive the UI screens.
         while let Some((i, down)) = btns.poll() {
+            // r340: on a dark screen the user cannot see what a press would
+            // do: it only wakes the screen. No click, no page action, no
+            // held bit, no release event.
+            if down && BL_DIMMED.load(Ordering::Relaxed) && idle_percent() == 0 {
+                btns.swallow(i);
+                BL_LAST_ACTIVITY.store(now_ms, Ordering::Relaxed);
+                BL_DIMMED.store(false, Ordering::Relaxed);
+                backlight::set_percent(100);
+                sender.push(b"[bl] wake (button)\r\n");
+                continue;
+            }
             let name = buttons::Buttons::name(i);
             let mut line = [0u8; 64];
             let mut w = 0;
@@ -1512,6 +1529,7 @@ async fn main(spawner: Spawner) {
                             .copied()
                             .unwrap_or(1);
                         settings::MOTION_WAKE_OFF.store(ui.set_wake_off, Ordering::Relaxed);
+                        settings::IDLE_SCREEN_OFF.store(ui.set_idle_off, Ordering::Relaxed);
                         settings::save(
                             &mut flash,
                             &mut store,
@@ -1884,7 +1902,18 @@ async fn main(spawner: Spawner) {
                     // the QC screens cycle their own targets. r226: the
                     // settings page's Edit mode changes the CURSOR row's
                     // value (dim, or the energy checkpoint interval).
-                    if ui.screen == Screen::Settings && ui.set_row == 5 {
+                    if ui.screen == Screen::Settings && ui.set_row == crate::ui::SET_IDLE {
+                        // r340: the IDLE SCREEN row toggles (20% <-> OFF),
+                        // saved by the OK.
+                        ui.set_idle_off = !ui.set_idle_off;
+                        sender.push(if ui.set_idle_off {
+                            b"[set] idle screen=OFF\r\n"
+                        } else {
+                            b"[set] idle screen=20%\r\n"
+                        });
+                        continue;
+                    }
+                    if ui.screen == Screen::Settings && ui.set_row == crate::ui::SET_WAKE {
                         // r333: the MOTION WAKE row toggles (ON <-> OFF),
                         // saved by the OK.
                         ui.set_wake_off = !ui.set_wake_off;
@@ -1895,7 +1924,7 @@ async fn main(spawner: Spawner) {
                         });
                         continue;
                     }
-                    if ui.screen == Screen::Settings && ui.set_row == 4 {
+                    if ui.screen == Screen::Settings && ui.set_row == crate::ui::SET_TONE {
                         // r253: the BUTTON TONE row toggles (ON <-> OFF). It
                         // is saved by the OK like every row; the click on
                         // the presses after that follows the saved value.
@@ -1909,7 +1938,7 @@ async fn main(spawner: Spawner) {
                         sender.push(&d[..n]);
                         continue;
                     }
-                    if ui.screen == Screen::Settings && ui.set_row == 3 {
+                    if ui.screen == Screen::Settings && ui.set_row == crate::ui::SET_REC {
                         // r239: the REC INT row cycles the interval
                         // index (1-2-3-5-10-20-30-60 s; a fresh
                         // recording takes this value).
@@ -1931,7 +1960,7 @@ async fn main(spawner: Spawner) {
                         sender.push(&d[..n]);
                         continue;
                     }
-                    if ui.screen == Screen::Settings && ui.set_row == 2 {
+                    if ui.screen == Screen::Settings && ui.set_row == crate::ui::SET_PASS {
                         // r233: the PD PASS row toggles (OFF <-> ON);
                         // the mode applies at the next boot (kws-x1's
                         // boot-chosen passthrough).
@@ -1948,7 +1977,7 @@ async fn main(spawner: Spawner) {
                         sender.push(&d[..n]);
                         continue;
                     }
-                    if ui.screen == Screen::Settings && ui.set_row == 1 {
+                    if ui.screen == Screen::Settings && ui.set_row == crate::ui::SET_ENERGY {
                         let all = settings_core::EnergyMemory::ALL;
                         let idx = (ui.set_energy as i16 + dir)
                             .rem_euclid(all.len() as i16) as usize;
@@ -2118,7 +2147,8 @@ async fn main(spawner: Spawner) {
         );
 
         // r216: idle dim — the settings timeout without a press drops
-        // the backlight to 20% (TMR2 CH2 PWM). Presses reset
+        // the backlight to 20% (TMR2 CH2 PWM), or r340 to 0 (SET: IDLE
+        // SCREEN); everything else keeps running. Presses reset
         // BL_LAST_ACTIVITY in the button loop; the console 'b' toggle
         // writes both statics. r218: the timeout comes from the store
         // (1/2/5/10 minutes, 0 = never).
@@ -2129,8 +2159,9 @@ async fn main(spawner: Spawner) {
                 >= dim_minutes * 60_000
         {
             BL_DIMMED.store(true, Ordering::Relaxed);
-            backlight::set_percent(20);
-            sender.push(b"[bl] dim 20%\r\n");
+            let percent = idle_percent();
+            backlight::set_percent(percent);
+            sender.push(if percent == 0 { b"[bl] off\r\n" } else { b"[bl] dim 20%\r\n" });
         }
 
         // Orientation poll: 200 ms cadence; a flip must hold ~1 s before
@@ -2759,18 +2790,20 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             PASS_TOGGLE_ARMED.store(true, Ordering::Relaxed);
             send_direct(b"[set] pd pass toggle armed\r\n");
         }
-        // r216: toggle the idle dim immediately (the same 20%/100% the
-        // idle logic applies) — hardware verification without waiting
+        // r216: toggle the idle dim immediately (the same level the
+        // idle logic applies, r340: 20% or off) — hardware verification without waiting
         // the 60 s. Also resets the idle clock so an undim sticks.
         b'b' => {
             let dimmed = !BL_DIMMED.load(Ordering::Relaxed);
             BL_DIMMED.store(dimmed, Ordering::Relaxed);
-            backlight::set_percent(if dimmed { 20 } else { 100 });
+            backlight::set_percent(if dimmed { idle_percent() } else { 100 });
             BL_LAST_ACTIVITY.store(
                 embassy_time::Instant::now().as_millis() as u32,
                 Ordering::Relaxed,
             );
-            if dimmed {
+            if dimmed && idle_percent() == 0 {
+                send_direct(b"[bl] off (toggle)\r\n");
+            } else if dimmed {
                 send_direct(b"[bl] dim 20% (toggle)\r\n");
             } else {
                 send_direct(b"[bl] wake (toggle)\r\n");

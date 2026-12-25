@@ -413,22 +413,30 @@ pub enum SetMode {
     Edit,
 }
 
-/// r253: how many rows the SET screen has (DIM IDLE, ENERGY SAVE,
-/// PD PASS, REC INT, BUTTON TONE, MOTION WAKE). Pub: the main loop's row cursor wraps
-/// on it — the literal it used had to be found for every new row.
-pub const SET_ROWS: usize = 6;
-/// The SET rows' geometry: outlined cards of this many rows, starting
-/// here, this many rows apart (the last one ends at 204, above the hint
-/// at 216). The gap is 3, not the 2 the four-row layout had: a card's
-/// label starts 3 rows above its top edge (card()), and with a 2-row gap
-/// that first label row sat on the bottom border of the card above —
-/// its opaque cells cut notches into it.
+/// r340: the SET rows in the cursor's order: down the left column, then
+/// down the right one. Pub: the main loop edits the cursor row's value.
+pub const SET_DIM: usize = 0;
+pub const SET_IDLE: usize = 1;
+pub const SET_WAKE: usize = 2;
+pub const SET_TONE: usize = 3;
+pub const SET_ENERGY: usize = 4;
+pub const SET_REC: usize = 5;
+pub const SET_PASS: usize = 6;
+/// r253: how many rows there are; the main loop's cursor wraps on it.
+pub const SET_ROWS: usize = 7;
+/// r340: the SET cards' geometry, two columns of up to SET_COLUMN cards.
+/// The last one ends at 205, above the hint. A card's label starts 3 rows
+/// above its top edge (card()), so the gap between cards must be 3 or more.
+const SET_COLUMN: usize = 4;
+const SET_X: [u16; 2] = [4, 162];
+const SET_CARD_W: u16 = 154;
 const SET_TOP: u16 = 34;
-const SET_CARD_ROWS: u16 = 26;
-const SET_PITCH: u16 = 29;
-/// The value's row inside its card (14 px tall at scale 2; four blank
-/// rows stay under it before the bottom border).
-const SET_VALUE_ROW: u16 = 7;
+const SET_CARD_ROWS: u16 = 40;
+const SET_PITCH: u16 = 44;
+/// The value inside its card: 21 px tall at scale 3, SET_VALUE_CELLS wide
+/// (the longest is "10 MIN").
+const SET_VALUE_ROW: u16 = 11;
+const SET_VALUE_CELLS: usize = 6;
 /// r335: the SET page's layout word ([`Ui::page_changes`]).
 const SET_PAGE: u32 = 0x5345_0001;
 
@@ -548,6 +556,9 @@ pub struct Ui {
     /// r333: the MOTION WAKE row's edited value (true = off), re-read from
     /// the applied value on entry.
     pub set_wake_off: bool,
+    /// r340: the IDLE SCREEN row's edited value (true = fully off), re-read
+    /// from the applied value on entry.
+    pub set_idle_off: bool,
     /// r221: the calibration wizard (created fresh on the OK that
     /// enters it, from the applied calibration; nothing applies until
     /// the last OK). r226: `cal_active` gates the wizard — without it
@@ -963,6 +974,7 @@ impl Ui {
             set_rec: 0,
             set_tone_muted: false,
             set_wake_off: false,
+            set_idle_off: false,
             set_mode: SetMode::Idle,
             set_row: 0,
             set_energy: 0,
@@ -1744,6 +1756,7 @@ impl Ui {
                 crate::settings::REC_IDX.load(core::sync::atomic::Ordering::Relaxed);
             self.set_tone_muted = crate::settings::tone_muted();
             self.set_wake_off = !crate::settings::motion_wake();
+            self.set_idle_off = crate::settings::idle_screen_off();
             self.set_mode = SetMode::Idle;
         }
         // r226: the calibration screen lands on the applied summary; the
@@ -3206,18 +3219,19 @@ impl Ui {
     /// shows both flat, Row/Edit highlight the cursor row in yellow.
     /// r253: a fifth row, BUTTON TONE (ON/OFF) — the click on every
     /// press; the cards tighten to fit (SET_ROWS and its consts). r333: a
-    /// sixth, MOTION WAKE (ON/OFF).
+    /// sixth, MOTION WAKE (ON/OFF). r340: a seventh, IDLE SCREEN (20%/OFF),
+    /// and two columns.
     pub async fn draw_settings(&mut self, lcd: &mut Lcd) {
         // r335: one word per row (Ui::page_changes): its value, and whether
         // the cursor is on it. Every key press used to clear the whole body.
-        let values = [
-            self.set_sel,
-            self.set_energy,
-            usize::from(self.set_passthrough),
-            self.set_rec,
-            usize::from(self.set_tone_muted),
-            usize::from(self.set_wake_off),
-        ];
+        let mut values = [0; SET_ROWS];
+        values[SET_DIM] = self.set_sel;
+        values[SET_IDLE] = usize::from(self.set_idle_off);
+        values[SET_WAKE] = usize::from(self.set_wake_off);
+        values[SET_TONE] = usize::from(self.set_tone_muted);
+        values[SET_ENERGY] = self.set_energy;
+        values[SET_REC] = self.set_rec;
+        values[SET_PASS] = usize::from(self.set_passthrough);
         let cursor = |i: usize| self.set_mode != SetMode::Idle && self.set_row == i;
         let mut keys: PageKeys = [0; 12];
         keys[0] = SET_PAGE;
@@ -3246,6 +3260,7 @@ impl Ui {
         // r253: the BUTTON TONE row — ON unless the click is muted.
         let tone_value: &[u8] = if self.set_tone_muted { b"OFF" } else { b"ON" };
         let wake_value: &[u8] = if self.set_wake_off { b"OFF" } else { b"ON" };
+        let idle_value: &[u8] = if self.set_idle_off { b"OFF" } else { b"20%" };
         // r239: the REC interval row — the interval a FRESH recording
         // starts with (a resumed log keeps its own).
         let rec_value: &[u8] = match crate::settings::REC_INTERVALS
@@ -3264,33 +3279,31 @@ impl Ui {
         };
         // r232: the settings as outlined cards (the box style the
         // graphical screens use) — the cursor row's card in yellow, the
-        // others in gray, the value big inside. r239: four rows (the REC
-        // interval joins). r253: five (BUTTON TONE joins), at SET_PITCH.
-        let rows: [(&[u8], &[u8]); SET_ROWS] = [
-            (b"DIM IDLE", dim_value),
-            (b"ENERGY SAVE", energy_value),
-            (b"PD PASS", pass_value),
-            (b"REC INT", rec_value),
-            (b"BUTTON TONE", tone_value),
-            (b"MOTION WAKE", wake_value),
-        ];
+        // others in gray, the value big inside.
+        let mut rows: [(&[u8], &[u8]); SET_ROWS] = [(b"", b""); SET_ROWS];
+        rows[SET_DIM] = (b"DIM IDLE", dim_value);
+        rows[SET_IDLE] = (b"IDLE SCREEN", idle_value);
+        rows[SET_WAKE] = (b"MOTION WAKE", wake_value);
+        rows[SET_TONE] = (b"BUTTON TONE", tone_value);
+        rows[SET_ENERGY] = (b"ENERGY SAVE", energy_value);
+        rows[SET_REC] = (b"REC INT", rec_value);
+        rows[SET_PASS] = (b"PD PASS", pass_value);
         for (i, (label, value)) in rows.iter().enumerate() {
             let was = old.map(|old| old[1 + i]);
             if was == Some(keys[1 + i]) {
                 continue;
             }
-            let y0 = SET_TOP + i as u16 * SET_PITCH;
+            let x0 = SET_X[i / SET_COLUMN];
+            let y0 = SET_TOP + (i % SET_COLUMN) as u16 * SET_PITCH;
             let on = keys[1 + i] & 1;
             let color = if on != 0 { YELLOW } else { GRAY };
             // The frame and label change only with the cursor.
             if was.is_none_or(|was| was & 1 != on) {
-                card(lcd, 4, y0, 315, y0 + SET_CARD_ROWS - 1, label, color).await;
+                let (x1, y1) = (x0 + SET_CARD_W - 1, y0 + SET_CARD_ROWS - 1);
+                card(lcd, x0, y0, x1, y1, label, color).await;
             }
-            let mut v = Line12::new();
-            v.push(value);
-            v.pad();
-            lcd.draw_text(20, y0 + SET_VALUE_ROW, v.bytes(), 2, color, BLACK)
-                .await;
+            let (x, y) = (x0 + 16, y0 + SET_VALUE_ROW);
+            field(lcd, x, y, value, SET_VALUE_CELLS, false, 3, color).await;
         }
     }
 

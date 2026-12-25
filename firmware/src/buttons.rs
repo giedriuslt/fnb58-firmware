@@ -34,7 +34,8 @@ pub struct Buttons {
     deb: [u8; 4],
     /// r265: buttons already down when this consumer started (BACK held
     /// through boot to skip passthrough): no press and no release is
-    /// reported for them until they have been released once.
+    /// reported for them until they have been released once. r340: also a
+    /// press that only woke the dark screen ([`Buttons::swallow`]).
     muted: [bool; 4],
 }
 
@@ -88,6 +89,12 @@ impl Buttons {
             }
         }
         None
+    }
+
+    /// r340: the press of button `i` just polled does nothing more: its
+    /// release is not reported either.
+    pub fn swallow(&mut self, i: usize) {
+        self.muted[i] = true;
     }
 
     /// r264: the raw (undebounced) level of button `i` right now — the

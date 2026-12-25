@@ -36,7 +36,7 @@ W, H = 320, 240
 
 # --- the 5x7 font, copied from firmware/src/lcd.rs (keep in sync!) ---
 
-FONT_CHARS = b"0123456789. VAWmu-PSCDBEFGHIKLMNORTUY:/QXksdivp~<>+hb?,_#"
+FONT_CHARS = b"0123456789. VAWmu-PSCDBEFGHIKLMNORTUY:/QXksdivp~<>+hb?,_#%"
 
 FONT_5X7 = [
     [0x3E, 0x51, 0x49, 0x45, 0x3E],  # 0
@@ -96,6 +96,7 @@ FONT_5X7 = [
     [0x00, 0x40, 0x20, 0x00, 0x00],  # , (r238, "YES, ACTIVE")
     [0x40, 0x40, 0x40, 0x40, 0x40],  # _ (r238, "PD2 NO GET_STATUS")
     [0x14, 0x7F, 0x14, 0x7F, 0x14],  # # (the PD SNIFF rows' message id)
+    [0x23, 0x13, 0x08, 0x64, 0x62],  # %
 ]
 
 FILL_RE = re.compile(r"^F (\d+) (\d+) (\d+) (\d+) ([0-9a-fA-F]{4})$")

@@ -431,8 +431,8 @@ impl Lcd {
         // (the cable page's Gbps / "A ?" / "YES, ACTIVE" / GET_STATUS
         // strings); the blank fallback stays at index 11 — append only
         // at the end.
-        const FONT_CHARS: &[u8] = b"0123456789. VAWmu-PSCDBEFGHIKLMNORTUY:/QXksdivp~<>+hb?,_#";
-        static FONT_5X7: [[u8; 5]; 57] = [
+        const FONT_CHARS: &[u8] = b"0123456789. VAWmu-PSCDBEFGHIKLMNORTUY:/QXksdivp~<>+hb?,_#%";
+        static FONT_5X7: [[u8; 5]; 58] = [
             [0x3E, 0x51, 0x49, 0x45, 0x3E], // 0
             [0x00, 0x42, 0x7F, 0x40, 0x00], // 1
             [0x62, 0x51, 0x49, 0x49, 0x46], // 2
@@ -490,6 +490,7 @@ impl Lcd {
             [0x00, 0x40, 0x20, 0x00, 0x00], // , (r238, "YES, ACTIVE")
             [0x40, 0x40, 0x40, 0x40, 0x40], // _ (r238, "PD2 NO GET_STATUS")
             [0x14, 0x7F, 0x14, 0x7F, 0x14], // # (the PD SNIFF rows' message id)
+            [0x23, 0x13, 0x08, 0x64, 0x62], // % (r340, the SET screen's 20%)
         ];
         let idx = FONT_CHARS
             .iter()

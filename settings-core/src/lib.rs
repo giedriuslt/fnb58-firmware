@@ -56,12 +56,12 @@ pub fn dim_minutes_to_record(minutes: u32) -> Option<u32> {
     }
 }
 
-/// Decode a record word's dim-minutes setting: the low byte, valid
-/// values only. r226: the bits above now carry the energy-memory index
+/// Decode a record word's dim-minutes setting: bits 0..6 (bit 7 is
+/// [`IDLE_SCREEN_OFF`] since r340), valid values only. r226: the bits above now carry the energy-memory index
 /// (the r218 reservation taken) — they are ignored here.
 pub fn dim_minutes_from_record(word: u32) -> Option<u32> {
-    match word & 0xFF {
-        0 | 1 | 2 | 5 | 10 => Some(word & 0xFF),
+    match word & 0x7F {
+        0 | 1 | 2 | 5 | 10 => Some(word & 0x7F),
         _ => None,
     }
 }
@@ -109,7 +109,7 @@ impl EnergyMemory {
     }
 }
 
-/// The settings record word: the dim minutes in the low byte, the
+/// The settings record word: the dim minutes in bits 0..6, the
 /// energy-memory index in bits 8..10 (kws-x1 packs its settings word
 /// as bitfields; the r218 word's reserved bits were held for exactly
 /// this), the PD passthrough flag in bit 11 (r233), the recording
@@ -123,7 +123,7 @@ pub fn settings_word(
     rec_idx: usize,
     tone_muted: bool,
 ) -> u32 {
-    (minutes & 0xFF)
+    (minutes & 0x7F)
         | ((energy_idx as u32 & 0x7) << 8)
         | (u32::from(passthrough) << 11)
         | ((rec_idx as u32 & 0x7) << 12)
@@ -218,6 +218,19 @@ pub fn motion_wake_off_from_record(word: u32) -> bool {
     word & MOTION_WAKE_OFF != 0
 }
 
+/// r340: bit 7 = the idle screen goes fully dark instead of to 20 % (the
+/// SET screen's IDLE SCREEN row). Every older record has it clear, so it
+/// reads as 20 %. Firmware before r340 sees an unknown dim value in a word
+/// with this bit: it keeps the dim time of an earlier record (or its
+/// default) and still reads every other field. Not bit 31: with bit 30 set
+/// the top byte could then become the calibration tag (0xca).
+pub const IDLE_SCREEN_OFF: u32 = 1 << 7;
+
+/// r340: decode a record word's idle-screen flag (true = fully off).
+pub fn idle_screen_off_from_record(word: u32) -> bool {
+    word & IDLE_SCREEN_OFF != 0
+}
+
 /// The scan fold's carried findings: the newest dim minutes, the newest
 /// energy-memory index and the newest calibration fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -232,6 +245,9 @@ pub struct ScanState {
     pub boot: u32,
     /// r333: false (motion wakes the screen) until a record says otherwise.
     pub motion_wake_off: bool,
+    /// r340: false (the idle screen stays at 20 %) until a record says
+    /// otherwise.
+    pub idle_screen_off: bool,
     pub cal: Found,
 }
 
@@ -270,6 +286,7 @@ pub fn scan_records(
             state.tone_muted = tone_muted_from_record(word);
             state.boot = word & 0x3FFF_0000;
             state.motion_wake_off = motion_wake_off_from_record(word);
+            state.idle_screen_off = idle_screen_off_from_record(word);
         }
         slot += RECORD;
         if slot + RECORD > end {
@@ -433,6 +450,38 @@ mod tests {
             assert!(!state.motion_wake_off);
         }
         assert!(!ScanState::default().motion_wake_off);
+    }
+
+    /// r340: the idle-screen flag shares the low byte with the dim time and
+    /// the word with every other field.
+    #[test]
+    fn idle_screen_flag_roundtrips_and_old_words_dim() {
+        for minutes in [0, 1, 2, 5, 10] {
+            for rest in [
+                settings_word(minutes, 4, true, 7, true)
+                    | boot_trigger_bits(7, 20_000)
+                    | MOTION_WAKE_OFF,
+                settings_word(minutes, 0, false, 0, false) | boot_bits(2, 28_000),
+                settings_word(minutes, 2, false, 3, false),
+            ] {
+                assert!(!idle_screen_off_from_record(rest));
+                let off = rest | IDLE_SCREEN_OFF;
+                assert!(!Found::default().read(off));
+                let scan = |words: &[u32]| {
+                    let words = words.iter().map(|&w| (w, !w));
+                    scan_records(words, ScanState::default(), FIRST + 4 * RECORD).0
+                };
+                let (dims, dark) = (scan(&[rest]), scan(&[off]));
+                assert_eq!(dims.dim, Some(minutes));
+                assert!(!dims.idle_screen_off && dark.idle_screen_off);
+                // Nothing else differs.
+                assert_eq!(ScanState { idle_screen_off: false, ..dark }, dims);
+                // The newest record wins, either way round.
+                assert_eq!(scan(&[off, rest]), dims);
+                assert_eq!(scan(&[rest, off]), dark);
+            }
+        }
+        assert!(!ScanState::default().idle_screen_off);
     }
 
     #[test]
