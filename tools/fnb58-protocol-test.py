@@ -571,9 +571,18 @@ class Run:
         asked_range = False
         kind = error = None
         dropped = False              # the last point failed below 5 V
+        listed = set()               # FCP: the voltages the adapter reported
         while todo:
             mv = todo.pop(0)
             res, seen, kind = self.point(proto, mv)
+            for line in seen:
+                if m := re.match(r"\[fcp\] listed mV=([\d ]+)", line):
+                    listed = {int(v) for v in m[1].split()} - {0}
+            if listed and mv not in listed and "retarget refused" in res["reason"]:
+                # The firmware words "not offered" and "busy" the same.
+                res["verdict"] = UNSUPPORTED
+                res["reason"] = ("not offered by the adapter, which lists "
+                                 + ", ".join(f"{v} mV" for v in sorted(listed)))
             out["points"].append(res)
             self.say(f"  {res['command']:<7} {res['verdict']:<14}"
                      + (f" {res['vbus_mv']} mV" if res["vbus_mv"] is not None else "")
@@ -688,10 +697,14 @@ class Run:
         return self.hear_offer()
 
     def hear_offer(self):
-        """Wait for the charger's PD offer; False if none is heard."""
+        """Wait for the charger's PD offer; False if none is heard. An offer
+        shorter than an earlier one gets the same time to grow back (bench: a
+        Votme 30W leaves out PPS for ~1.5 s after it dropped out)."""
         end = self.t.link.now() + OFFER_S
-        while not (raw := self.t.offer()):
+        while len(raw := self.t.offer()) < max(1, len(self.raw)):
             if self.t.link.now() > end:
+                if raw:
+                    break
                 return False
             self.t.pause(1.0)
         self.raw, self.pdos = raw, [decode_pdo(r) for r in raw]

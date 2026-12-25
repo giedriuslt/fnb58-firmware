@@ -107,6 +107,8 @@ class SimLink:
             self.say(0.02, "[app] reboot")
         elif cmd == "q":
             heard = self.c["pdos"] if self.t >= self.offer_at else []
+            if self.f.get("offer_grows") and self.sent.count("reboot") > 1 and self.t < self.offer_at + 1.5:
+                heard = heard[:5]
             raw = heard + [0] * (7 - len(heard))
             self.say(0.02, f"[pd] count={len(heard)} pps=1",
                      *(f"p{i}={r:08x}" for i, r in enumerate(raw, 1)))
@@ -189,8 +191,12 @@ class SimLink:
         elif k == "F":
             if not c["fcp"]:
                 self.fail(d, "[fcp] fail SILENT err=TIMEOUT ok=0 gap=70 st=0 ping=0 rx_lo=1 rx_hi")
+            elif d < 1 and mv not in c["fcp"]:
+                self.mode = "F"
+                self.say(0.05, "[fcp] retarget refused (busy/not offered) - ok again")
             elif mv in c["fcp"]:
                 self.go(mv, d)
+                self.say(d, f"[fcp] listed mV=5000 {' '.join(map(str, c['fcp']))} 0 max mW=18000")
                 self.say(d + 0.2, f"[fcp] set mV={mv} mA=0", "[fcp] follow: output followed")
             else:
                 self.fail(d, "[fcp] fail NOT OFFERED err=- ok=9")
@@ -327,6 +333,16 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(set(verdicts(data, "pd").values()), {P})
         self.assertEqual(verdicts(data, "pps"), {5900: P, 4600: F, 3300: F})
         self.assertEqual(set(verdicts(data, "avs").values()), {P})
+
+    def test_fcp_voltage_the_adapter_does_not_list(self):
+        code, data, _, _ = run({**FULL, "fcp": [9000]}, ["--only", "fcp"])
+        self.assertEqual((code, verdicts(data, "fcp")), (0, {9000: P, 12000: N}))
+
+    def test_offer_that_is_short_at_first_after_a_reboot(self):
+        # Bench, 2026-12-25: the Votme 30W sends PPS only in its second offer.
+        code, data, _, _ = run(FULL, offer_grows=True)
+        self.assertEqual((code, len(data["offer"])), (0, 7))
+        self.assertEqual(set(verdicts(data, "pps").values()), {P})
 
     def test_dead_pd_is_an_error_in_every_pd_protocol(self):
         _, data, _, _ = run(FULL, ["--only", "pd,pps"], pd_dead=True)
