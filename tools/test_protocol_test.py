@@ -128,6 +128,9 @@ class SimLink:
             self.say(delay + 0.1, f"[pd] psrdy v={mv}mV ma=3000")
         self.contract = mv
         self.go(self.f.get("pd_stuck", mv + 30), delay + 0.1)
+        if mv < 5000 and self.f.get("low_drops"):    # and PD stays dead
+            self.pd_locked = True
+            self.go(5060, delay + 0.2)
 
     def stop(self):
         if not self.mode:
@@ -211,6 +214,8 @@ class SimLink:
                           for i, (lo, hi) in enumerate(c["ufcs"], 1)))
             self.go(mv, d)
             self.say(d + 0.5, f"[ufcs] verify set={mv}mV vbus={mv}mV ok")
+            if mv < 5000 and self.f.get("low_drops"):
+                self.go(30, d + 0.6)
 
 
 def run(charger, argv=(), **faults):
@@ -305,9 +310,27 @@ class ProtocolTest(unittest.TestCase):
             self.assertIn(f"after {text}", page)
         self.assertEqual(run(FULL, ["--only", "qc3"])[1]["protocols"][0]["checks"], [])
 
+    def test_below_5v_comes_last_in_each_protocol(self):
+        _, _, _, link = run(FULL)
+        asked = lambda k: [int(c[1:]) for c in link.sent if c[0] == k and c not in ("S5000", "U0")]
+        self.assertEqual(asked("C"), [6000, 9000, 12000, 20000, 3600])
+        self.assertEqual(asked("S"), [9000, 5500, 10000])
+        self.assertEqual(asked("U"), [9000, 20000, 3400])
+        self.assertEqual(asked("W"), [7140, 11000, 3300])
+
+    def test_dropout_below_5v_spoils_nothing_else(self):
+        # Bench, 2026-12-25: the Blue Star 60W resets or cuts VBUS below 5 V.
+        pdos = FULL["pdos"][:5] + [FULL["pdos"][5], pps(3300, 5900, 3000)]
+        code, data, _, _ = run({**FULL, "pdos": pdos}, low_drops=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(verdicts(data, "ufcs"), {9000: P, 20000: P, 3400: F})
+        self.assertEqual(set(verdicts(data, "pd").values()), {P})
+        self.assertEqual(verdicts(data, "pps"), {5900: P, 4600: F, 3300: F})
+        self.assertEqual(set(verdicts(data, "avs").values()), {P})
+
     def test_dead_pd_is_an_error_in_every_pd_protocol(self):
         _, data, _, _ = run(FULL, ["--only", "pd,pps"], pd_dead=True)
-        self.assertEqual((verdicts(data, "pd"), verdicts(data, "pps")), ({5000: E}, {3300: E}))
+        self.assertEqual((verdicts(data, "pd"), verdicts(data, "pps")), ({5000: E}, {7140: E}))
 
     def test_pps_first_after_boot(self):
         code, data, _, _ = run(FULL, ["--only", "pps,avs"])

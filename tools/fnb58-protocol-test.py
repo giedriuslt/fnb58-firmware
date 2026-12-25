@@ -11,8 +11,12 @@ Deterministic: the run starts from a rebooted tester, the order and the set
 points are fixed (SCP, UFCS and PD points come only from what the charger
 advertises), every wait ends on a console line or a fixed timeout, and
 nothing is retried (one exception: a charger that enters Quick Charge but
-follows no QC 3.0 step gets two fixed extra checks). The D+/D- protocols run first because an active PD
-contract blocks them. The tester reboots again before the PD protocols: some
+follows no QC 3.0 step gets two fixed extra checks). Every protocol requests
+5 V and up first and the voltages below 5 V last, highest first: some chargers
+(bench: Blue Star 60W) drop out down there. After such a failure the tester
+reboots, so the next set point or protocol starts clean.
+
+The D+/D- protocols run first because an active PD contract blocks them. The tester reboots again before the PD protocols: some
 chargers (bench: Novoo 100W) ignore PD, Hard Resets included, once they have
 served AFC, FCP or SCP, until the tester restarts. So this test does NOT cover
 going from a D+/D- protocol straight to PD.
@@ -60,7 +64,13 @@ RECOVER_5V_S = 6.0       # lines released -> VBUS back at 5 V
 REST_S = 1.0             # pause between two protocols
 OFFER_S = 12.0           # boot -> PD offer heard
 LOAD_MA = 50             # more than this at the start = a device is attached
+LOW_MV = 5000            # set points below this run last in their protocol
 PD_TARGETS = (5000, 9000, 12000, 15000, 20000)  # limits.rs FIXED_TARGETS
+
+
+def low_last(mv):
+    """Sort key: 5 V and up ascending, then below 5 V descending."""
+    return mv < LOW_MV, abs(mv - LOW_MV)
 
 
 def tolerance(mv):
@@ -555,11 +565,12 @@ class Run:
                 out["note"] = "The PD offer heard at the start is gone."
                 out["verdict"] = ERROR
                 return out
-        todo = list(proto.points(self, None))
+        todo = sorted(proto.points(self, None), key=low_last)
         if not todo and not out["note"]:
             out["note"] = f"Nothing to request at or below {self.max_mv} mV in the charger's offer."
         asked_range = False
         kind = error = None
+        dropped = False              # the last point failed below 5 V
         while todo:
             mv = todo.pop(0)
             res, seen, kind = self.point(proto, mv)
@@ -567,6 +578,12 @@ class Run:
             self.say(f"  {res['command']:<7} {res['verdict']:<14}"
                      + (f" {res['vbus_mv']} mV" if res["vbus_mv"] is not None else "")
                      + (f"  {res['reason']}" if res["reason"] else ""))
+            dropped = mv < LOW_MV and kind != RESET and res["verdict"] in (FAIL, ERROR)
+            if dropped and todo:
+                self.restore(proto, True)
+                if not self.dead and (proto.key not in PD_KEYS or self.hear_offer()):
+                    continue
+                kind = None
             if kind in (ABSENT, BROKEN, RESET, None):
                 if todo:
                     out["note"] = (f"{len(todo)} more set point(s) not tried: "
@@ -574,11 +591,11 @@ class Run:
                 break
             if not asked_range:
                 asked_range = True
-                todo += proto.points(self, seen)
+                todo = sorted(todo + proto.points(self, seen), key=low_last)
         if out["points"]:
             # No verdict at all: the state is unknown, so reboot as well.
             self.legacy_ran |= proto.key not in PD_KEYS
-            error = self.restore(proto, kind in (RESET, None))
+            error = self.restore(proto, dropped or kind in (RESET, None))
         if error:
             out["points"].append({
                 "set_mv": 5000, "command": proto.stop, "verdict": ERROR, "reason": error,
