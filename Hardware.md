@@ -257,7 +257,9 @@ stay **unverified**.
   hooks.
 - **Interrupts**: buttons and FUSB302 INT_N run on EXINT; the ISR latches a line
   bit and wakes the main loop through a signal; the main loop also has a 10 ms
-  fallback tick. PD RX reacts to INT edges.
+  fallback tick. INT_N (r348) wakes only the boot PD listener: the chip's
+  interrupt is opened for received messages while it runs, with a STATUS1/STATUS0
+  look every 10 ms next to it. The sink session and the passthrough sniffer poll.
 - **Host-tested crates** (`cargo test -p …` on the host): `settings-core`
   (record format, calibration, energy store, power history), `ripple-core`
   (capture analysis and FFT), `trigger-core` (sink limits, APDO decoding, AVS

@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r347",
+    None => b"r348",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -965,7 +965,7 @@ async fn main(spawner: Spawner) {
     let mut source_watch = fusb302_pd::pd_sniff::SourceWatch::new();
 
     loop {
-        // Wake on ANY EXTI edge (buttons, FUSB302 INT_N) or every 10 ms
+        // Wake on a button edge (r348: no longer INT_N's) or every 10 ms
         // as the fallback cadence. The ISR latches line bits and rings
         // the doorbell; nothing is lost when several edges coalesce.
         MAIN_STAGE.store(1, Ordering::Relaxed); // stall watch: doorbell

@@ -8,13 +8,14 @@
 //!
 //! Write allowlist: POWER 07/09, SWITCHES0 04/08 (measure CC1/CC2; no Rd, Rp or
 //! VCONN), one CONTROL1 RX_FLUSH, one RESET PD_RESET (fnb58 r322; it sends
-//! nothing and leaves the CC switches alone). SWITCHES1 (AUTO_CRC, TXCC), CONTROL0
-//! (TX_START), CONTROL2 (TOGGLE), CONTROL3 (Hard Reset), MEASURE, the masks
+//! nothing and leaves the CC switches alone), and once CONTROL0 INT_MASK and MASK
+//! (fnb58 r348, `ActiveSniffer::enable_interrupt`; TX_START stays 0). SWITCHES1
+//! (AUTO_CRC, TXCC), CONTROL2 (TOGGLE), CONTROL3 (Hard Reset), MEASURE, MASKA/B
 //! and the FIFO are never written, so the tester never transmits or acknowledges
 //! (no GoodCRC). Errors/cancellation halt without retry or cleanup writes.
 use crate::pd_sniff;
 use crate::register::{
-    self, STATUS0, control1, interrupt, interrupta, interruptb, power, status1, switches0,
+    self, STATUS0, control0, control1, interrupt, interrupta, interruptb, power, status1, switches0,
 };
 use crate::{config as pd_cc, service as pd_service, snapshot as pd};
 use embedded_hal_async::{delay::DelayNs, i2c::I2c};
@@ -335,6 +336,47 @@ impl ActiveSniffer {
         self.stopped = false;
         Ok(status & status1::FIFOS_AND_FAULTS != status1::IDLE)
     }
+    /// fnb58 r348: let INT_N go low for a received message (CRC checked), a full
+    /// RX FIFO and what MASKA/MASKB leave open (a Hard Reset). Level changes and
+    /// BMC activity stay masked: they toggle with every message. [`Self::check`]
+    /// expects the new set from here on; the next start's baseline must be
+    /// written back first, as always. INT_N is released by [`Self::poll`], which
+    /// reads the flags.
+    pub async fn enable_interrupt<B: I2c>(&mut self, bus: &mut B) -> Result<(), Error<B::Error>> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        self.stopped = true;
+        // Indices follow `snapshot::REGISTERS`: 3 is CONTROL0, 8 is MASK. The
+        // mask first: the global one opens onto the right sources.
+        let mask = !(interrupt::I_CRC_CHK | interrupt::I_ALERT);
+        let control0 = self.baseline[3] & !control0::INT_MASK;
+        pd_cc::write_checked(bus, ConfigRegister::Mask, mask)
+            .await
+            .map_err(Error::Config)?;
+        pd_cc::write_checked(bus, ConfigRegister::Control0, control0)
+            .await
+            .map_err(Error::Config)?;
+        self.baseline[3] = control0;
+        self.baseline[8] = mask;
+        self.stopped = false;
+        Ok(())
+    }
+    /// fnb58 r348: the short look between two interrupts: STATUS1, then only a
+    /// STATUS0 sample if nothing is there, else a full [`Self::poll`]. A message
+    /// whose interrupt was missed is found here.
+    pub async fn look<B: I2c>(
+        &mut self,
+        bus: &mut B,
+    ) -> Result<(pd_service::Outcome, u8), Error<B::Error>> {
+        if self.pending(bus).await? {
+            return self.poll(bus).await;
+        }
+        self.stopped = true;
+        let status0 = read(bus, STATUS0).await?;
+        self.stopped = false;
+        Ok((pd_service::Outcome::Idle, status0))
+    }
     /// Read-only re-check of the 11 configuration bytes against the listening set.
     pub async fn check<B: I2c>(&mut self, bus: &mut B) -> Result<(), Error<B::Error>> {
         if self.stopped {
@@ -570,6 +612,37 @@ mod tests {
             run(sniffer.check(&mut phy)),
             Err(Error::Drift { register: register::SWITCHES0, .. })
         ));
+    }
+
+    #[test]
+    fn the_interrupt_opens_for_messages_only_and_is_no_drift() {
+        let (mut phy, mut sniffer) = listener();
+        run(sniffer.enable_interrupt(&mut phy)).unwrap();
+        // INT_MASK off with the host current kept, no TX_START.
+        assert_eq!(phy.writes, [(register::MASK, 0xe7), (register::CONTROL0, 0x04)]);
+        run(sniffer.check(&mut phy)).unwrap();
+        run(sniffer.release_pulldowns(&mut phy)).unwrap();
+        run(sniffer.check(&mut phy)).unwrap();
+    }
+
+    #[test]
+    fn a_look_finds_a_message_and_reads_only_the_level_otherwise() {
+        let (mut phy, mut sniffer) = listener();
+        phy.registers[register::INTERRUPTS[0] as usize] = 0x80;
+        phy.status0.clear();
+        phy.status0.push_back(LOADED);
+        let (outcome, status0) = run(sniffer.look(&mut phy)).unwrap();
+        assert!(matches!(outcome, pd_service::Outcome::Idle));
+        assert_eq!(status0, LOADED);
+        // The read-clear flags are left for the poll.
+        assert_eq!(phy.registers[register::INTERRUPTS[0] as usize], 0x80);
+        phy.registers[register::INTERRUPTS[0] as usize] = 0;
+        phy.receive(0x0041);
+        assert!(matches!(
+            run(sniffer.look(&mut phy)),
+            Ok((pd_service::Outcome::Packet(_), _))
+        ));
+        assert!(phy.writes.is_empty());
     }
 
     #[test]

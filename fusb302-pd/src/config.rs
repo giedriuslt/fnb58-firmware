@@ -17,6 +17,10 @@ pub enum ConfigRegister {
     Control3,
     Control1,
     Control1Flush,
+    /// fnb58 r348: the INT_N output's global mask.
+    Control0,
+    /// fnb58 r348: the INTERRUPT register's mask.
+    Mask,
 }
 impl ConfigRegister {
     pub fn address(self) -> u8 {
@@ -26,6 +30,8 @@ impl ConfigRegister {
             Self::Switches1 => register::SWITCHES1,
             Self::Control3 => register::CONTROL3,
             Self::Control1 | Self::Control1Flush => register::CONTROL1,
+            Self::Control0 => register::CONTROL0,
+            Self::Mask => register::MASK,
         }
     }
 }

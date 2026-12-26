@@ -455,8 +455,15 @@ fn exti_isr(lo: u8, hi: u8) {
             bits |= 1u32 << line;
         }
     }
+    // r348: the FUSB302's line wakes the PD listener alone; the main loop counts
+    // the edge on its next pass (10 ms at most).
+    if bits & (1 << 13) != 0 {
+        crate::pd_task::INT_EDGE.signal(());
+    }
     if bits != 0 {
         EXTI_LATCH.fetch_or(bits, Ordering::AcqRel);
+    }
+    if bits & !(1 << 13) != 0 {
         DOORBELL.signal(());
     }
 }

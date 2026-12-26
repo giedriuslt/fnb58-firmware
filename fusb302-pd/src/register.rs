@@ -56,6 +56,8 @@ pub mod switches1 {
 
 /// DS Table 22.
 pub mod control0 {
+    /// INT_MASK: 1 keeps INT_N released whatever is latched.
+    pub const INT_MASK: u8 = 0x20;
     /// Start the transmitter from the TX FIFO; self-clearing.
     pub const TX_START: u8 = 0x01;
 }
@@ -163,6 +165,8 @@ pub mod interruptb {
 
 /// DS Table 39.
 pub mod interrupt {
+    /// TX FIFO full or RX FIFO full.
+    pub const I_ALERT: u8 = 0x08;
     /// Transmit attempted during CC activity; not sent, the packet is received.
     pub const I_COLLISION: u8 = 0x02;
     /// ACTIVITY changed: BMC transitions started or stopped on the measured CC.

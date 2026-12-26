@@ -48,6 +48,9 @@ impl Bus {
 pub static BUS: Bus = Bus::new();
 /// OK on the PD screen asks the task to run a scan + sink session.
 pub static START: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// r348: the FUSB302 pulled INT_N (PC13) low; rung by the EXINT ISR. Only the
+/// boot listener opens the chip's interrupt and waits on this.
+pub static INT_EDGE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// r171: the user-selected request target, cycled with LEFT/RIGHT on the
 /// PPS screen. The boot session arms it as-is, so
@@ -2188,6 +2191,19 @@ const WAKE_RELEASE_MS: u64 = 400;
 /// Rp gone (quiet BC_LVL 0 on the listened CC) for this long = unplugged.
 const DETACH_MS: u64 = 300;
 
+/// r348: the listener sleeps until INT_N, at most this long. The level watch and
+/// the unplug check need a STATUS0 sample this often.
+const LOOK_MS: u64 = 10;
+/// r348: a full poll at least this often, also without an interrupt: it reads
+/// the Hard Reset flag.
+const FULL_POLL_MS: u64 = 100;
+
+/// r348: INT_N is low: flags are latched that no poll has read yet.
+fn int_low() -> bool {
+    let gpioc = unsafe { embassy_at32::pac::at32f403a::GPIOC::steal() };
+    gpioc.idt().read().bits() & (1 << 13) == 0
+}
+
 enum Listen {
     Started(fusb302_pd::sniffer::ActiveSniffer),
     /// No Rp on either CC (or an ambiguous pair): keep waiting.
@@ -2459,6 +2475,24 @@ async fn listen() {
         .then_some(attach_at);
         let mut next_check = attach_at + embassy_time::Duration::from_secs(1);
         let mut next_poll = attach_at;
+        // r348: from here on the chip's interrupt ends the wait below. Without it
+        // the short look every LOOK_MS still finds everything, only later.
+        INT_EDGE.reset();
+        let mut int_logged = false;
+        {
+            let mut guard = BUS.lock().await;
+            if let Some(bus) = guard.0.as_mut()
+                && sniffer.enable_interrupt(bus).await.is_err()
+            {
+                drop(guard);
+                crate::pd_log(b"[pd] listen: INT enable FAIL\r\n");
+                Timer::after_millis(100).await;
+                continue 'attach;
+            }
+        }
+        let mut next_full = attach_at;
+        // More may follow at once (the GoodCRC after an offer): look again soon.
+        let mut soon = true;
         loop {
             // r319/r320: a device may be on the line: get out of its way.
             if let Some((why, before, since)) = probe.take() {
@@ -2485,7 +2519,24 @@ async fn listen() {
                     }
                 }
             }
-            Timer::after_millis(1).await;
+            // r348: INT_N still low = its falling edge is over, none will come.
+            // Then, as before, 1 ms (never no wait: a stuck line must not take
+            // the executor).
+            let edge = if soon || int_low() {
+                Timer::after_millis(1).await;
+                INT_EDGE.try_take().is_some()
+            } else {
+                embassy_time::with_timeout(
+                    embassy_time::Duration::from_millis(LOOK_MS),
+                    INT_EDGE.wait(),
+                )
+                .await
+                .is_ok()
+            };
+            if edge && !int_logged {
+                int_logged = true;
+                crate::pd_log(b"[pd] listen: INT ok\r\n");
+            }
             if restart_requested() {
                 break 'attach;
             }
@@ -2563,21 +2614,16 @@ async fn listen() {
                 next_check += embassy_time::Duration::from_secs(1);
                 sniffer.check(bus).await.map(|()| None)
             } else {
-                let due = if now >= next_poll {
-                    Ok(true)
+                next_poll = now + embassy_time::Duration::from_millis(LOOK_MS);
+                if edge || int_low() || now >= next_full {
+                    next_full = now + embassy_time::Duration::from_millis(FULL_POLL_MS);
+                    sniffer.poll(bus).await.map(Some)
                 } else {
-                    sniffer.pending(bus).await
-                };
-                match due {
-                    Ok(true) => {
-                        next_poll = now + embassy_time::Duration::from_millis(10);
-                        sniffer.poll(bus).await.map(Some)
-                    }
-                    Ok(false) => Ok(None),
-                    Err(error) => Err(error),
+                    sniffer.look(bus).await.map(Some)
                 }
             };
             drop(guard);
+            soon = !matches!(&result, Ok(Some((fusb302_pd::service::Outcome::Idle, _))));
             let polled = cortex_m::peripheral::DWT::cycle_count();
             match result {
                 Ok(Some((outcome, status0))) => {
