@@ -343,7 +343,7 @@ pub mod lcd {
         let src = include_str!("../../../firmware/src/lcd.rs");
         let head = "const FONT_CHARS: &[u8] = b\"";
         let a = src.find(head).expect("FONT_CHARS") + head.len();
-        let b = a + src[a..].find("\";\n").expect("FONT_CHARS end");
+        let b = a + src[a..].find("\";").expect("FONT_CHARS end");
         // The literal's escapes: \", \\ and \xNN.
         let mut chars = Vec::new();
         let mut raw = src[a..b].bytes();
