@@ -20,6 +20,7 @@
 pub mod calibration;
 pub mod energy;
 pub mod energy_store;
+pub mod flow;
 pub mod power_history;
 
 use calibration::Found;

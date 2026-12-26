@@ -122,7 +122,7 @@ impl Calibration {
     }
 
     /// Current in mA from the two's complement Current register (INA
-    /// Table 7-1); negative when it flows from plug to receptacle.
+    /// Table 7-1). Which way each sign flows: [`crate::flow`].
     pub fn milliamps(self, raw: u16) -> i32 {
         let ua = i64::from(raw as i16) * CURRENT_LSB_UA - i64::from(self.zero_ua);
         scaled_milli(ua, self.current_ppm) as i32

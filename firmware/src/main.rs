@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r340",
+    None => b"r341",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -744,6 +744,7 @@ async fn main(spawner: Spawner) {
     let boot_flipped = accel_ok && gravity0.upside_down() == Some(true);
     if boot_flipped {
         lcd.set_inverted(true).await;
+        ui.rotated = true;
     }
     match boot_screen {
         Some((screen, mv)) => {
@@ -2218,6 +2219,7 @@ async fn main(spawner: Spawner) {
                 if flip_hold >= 5 && flipped != now_flipped {
                     flipped = now_flipped;
                     lcd.set_inverted(flipped).await;
+                    ui.rotated = flipped;
                     // Force a full screen refresh (the chrome moved).
                     ui.enter(&mut lcd, ui.screen).await;
                 }

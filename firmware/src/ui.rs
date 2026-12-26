@@ -9,6 +9,7 @@ use crate::buttons;
 use crate::lcd::Lcd;
 use crate::pd_task::View;
 use settings_core::calibration::{Calibration, Quantity, Step, Wizard};
+use settings_core::flow::Arrow;
 use trigger_core::avs::AvsRange;
 use trigger_core::menu::{Protocol, Status};
 
@@ -592,6 +593,12 @@ pub struct Ui {
     /// (they follow the voltage's first digit, see draw_power); 0 = not
     /// drawn since the chrome.
     power_x: u16,
+    /// r341: the panel is turned 180 degrees (main.rs sets it with
+    /// `Lcd::set_inverted`): the current's arrow turns with it.
+    pub rotated: bool,
+    /// r341: the arrow beside the CURRENT value as last drawn; the outer
+    /// None = not drawn since the screen was cleared.
+    flow_drawn: Option<Option<Arrow>>,
     /// r242: the energy screen's structural gate (the cards + labels are
     /// static; the totals redraw live in place).
     energy_struct: u16,
@@ -616,6 +623,32 @@ const OV_P_Y: u16 = 138;
 const OV_S_Y: u16 = 194;
 /// r278: the peaks' column in the VOLTAGE/CURRENT cards.
 const OV_PEAK_X: u16 = 226;
+/// r341: the current's arrow, in the gap between the value (its last glyph
+/// ends at x 175) and the peaks: x 184..215, centred on the value's row.
+const OV_FLOW_X: u16 = 184;
+const OV_FLOW_W: u16 = 32;
+const OV_FLOW_H: u16 = 19;
+
+/// r341: `arrow` (None = nothing) in its box at (x, y). Every column is
+/// written once with its final colours, so it erases the one before it and
+/// cannot blink.
+async fn flow_arrow(lcd: &mut Lcd, x: u16, y: u16, arrow: Option<Arrow>, color: u16) {
+    const MID: u16 = OV_FLOW_H / 2;
+    for i in 0..OV_FLOW_W {
+        // The half height `from_tip` columns behind the tip: the head
+        // widens by one per column, then the 5 px shaft.
+        let from_tip = match arrow {
+            Some(Arrow::Left) => i,
+            _ => OV_FLOW_W - 1 - i,
+        };
+        let half = if from_tip <= MID { from_tip } else { 2 };
+        let mut column = [BLACK; OV_FLOW_H as usize];
+        if arrow.is_some() {
+            column[usize::from(MID - half)..=usize::from(MID + half)].fill(color);
+        }
+        lcd.write_column(x + i, y, &column).await;
+    }
+}
 
 /// r278: a meter reading in the r222 format, `v` thousandths with 3
 /// decimals and the unit glued on ("20.000V").
@@ -988,6 +1021,8 @@ impl Ui {
             power_struct: u16::MAX,
             power_badge: None,
             power_x: 0,
+            rotated: false,
+            flow_drawn: None,
             energy_struct: u16::MAX,
             energy_note: (u16::MAX, false),
         }
@@ -1529,6 +1564,7 @@ impl Ui {
         self.power_struct = u16::MAX;
         self.power_badge = None;
         self.power_x = 0;
+        self.flow_drawn = None;
         self.energy_struct = u16::MAX;
         self.energy_note = (u16::MAX, false);
     }
@@ -4311,8 +4347,14 @@ impl Ui {
         // The voltage: scale 4, x 12..180 (7 x 24 px).
         field(lcd, 12, OV_V_Y + 10, reading(mv, b"V").bytes(), 7, true, 4, YELLOW).await;
         // The meter works in either direction, so the current is shown
-        // as a magnitude (kws-x1's note).
+        // as a magnitude (kws-x1's note); r341: the arrow beside it gives
+        // the direction, from the same number (none at "0.000A").
         field(lcd, 12, OV_I_Y + 10, reading(ua.unsigned_abs(), b"A").bytes(), 7, true, 4, CYAN).await;
+        let flow = settings_core::flow::arrow(ua, self.rotated);
+        if self.flow_drawn != Some(flow) {
+            flow_arrow(lcd, OV_FLOW_X, OV_I_Y + 24 - OV_FLOW_H / 2, flow, CYAN).await;
+            self.flow_drawn = Some(flow);
+        }
         // The peaks: scale 2, x 226..310 (7 x 12 px), under their MAX.
         field(lcd, OV_PEAK_X, OV_V_Y + 21, reading(peak_mv, b"V").bytes(), 7, true, 2, YELLOW).await;
         field(lcd, OV_PEAK_X, OV_I_Y + 21, reading(peak_ua, b"A").bytes(), 7, true, 2, CYAN).await;

@@ -349,4 +349,23 @@ fn main() {
     shoot(&out, "14-device-trigger", &mut ui, Screen::Trigger, lock);
     device(None);
     shoot(&out, "15-device-unknown", &mut ui, Screen::Power, power);
+
+    // 16. The current's arrow: each sign, the panel upright and rotated,
+    // the widest reading, and none at 0.000 A.
+    let signed = |ma: i32| {
+        meter(19_902, 0);
+        qc::METER_CUR_RAW.store((ma * 4) as i16 as u16, Relaxed);
+    };
+    for (name, ma, rotated) in [
+        ("16-flow-positive", 1_244, false),
+        ("17-flow-negative", -1_244, false),
+        ("18-flow-positive-rotated", 1_244, true),
+        ("19-flow-negative-rotated", -1_244, true),
+        ("20-flow-zero", 0, false),
+    ] {
+        signed(ma);
+        ui.rotated = rotated;
+        shoot(&out, name, &mut ui, Screen::Power, power);
+    }
+    ui.rotated = false;
 }
