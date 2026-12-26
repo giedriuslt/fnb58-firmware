@@ -3,7 +3,7 @@
 
 /// Which way positive current (the sign of [`crate::calibration::Calibration::milliamps`])
 /// runs on the panel in its normal, not rotated position: `true` = left to
-/// right. If the arrow points the wrong way on the bench, change this one.
+/// right. Bench-verified (r341, by the user).
 ///
 /// - The board's silkscreen puts V_IN at the USB-A plug and V_OUT at the
 ///   USB-A receptacle; seen from the screen side with the buttons at the

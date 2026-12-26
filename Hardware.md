@@ -628,8 +628,8 @@ from the calibrated V × I; the meter works in both directions and shows current
 as a magnitude, with an arrow beside it on OVERVIEW (r341) for the direction
 through the tester: right = from the plug (V_IN) to the receptacle (V_OUT) with
 the screen upright, turned with the screen when it rotates, none at `0.000A`.
-Positive readings are taken as V_IN to V_OUT (`POSITIVE_IS_RIGHT` in
-`settings-core/src/flow.rs`). The meter is polled on a 200 ms clock (not per loop pass) so
+Positive readings run V_IN to V_OUT (`POSITIVE_IS_RIGHT` in
+`settings-core/src/flow.rs`; bench-verified). The meter is polled on a 200 ms clock (not per loop pass) so
 heavy screens cannot starve it.
 
 **Calibration (CAL screen)**: the landing card shows the applied offsets and
