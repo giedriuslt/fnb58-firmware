@@ -361,6 +361,10 @@ A legacy trigger (QC2/QC3/AFC/FCP/SCP/UFCS) while a PD session owns the lines sh
 a **PD ACTIVE / REBOOT?** window instead of failing: OK stores the trigger page
 and row the same way, resets, and the next boot opens that page in listen mode
 (nothing fires on its own); BACK closes the window.
+The window also shows when the session has ended but the charger may still hold
+its contract (r347): until a Hard Reset either way, or until the charger is gone.
+Up to r346 holding **LEFT** for 1 s in a contract silently ended the session, and
+the trigger was refused at the kept voltage. No button does that any more.
 
 Before that reset the tester detaches (r345, bench-tested from 15 V with one
 charger): it stops

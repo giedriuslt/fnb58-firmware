@@ -42,6 +42,13 @@ pub fn detached(elapsed_ms: u64, vbus_mv: Option<u32>) -> Detach {
     }
 }
 
+/// fnb58 r347: whether the charger may still hold our contract (`held`: it had
+/// one) when a session ends. Only a Hard Reset, whoever sent it, ends it there;
+/// a session that just stops leaves the voltage up.
+pub fn still_held(held: bool, reset_sent: bool, reset_received: bool) -> bool {
+    held && !reset_sent && !reset_received
+}
+
 /// fnb58 r330: least time a charger gets to leave its D+/D- mode once the lines
 /// are released, and the most it gets to bring VBUS back to 5 V.
 pub const LEGACY_LEAVE_MIN_MS: u64 = 300;
@@ -283,6 +290,16 @@ mod tests {
             assert_eq!(detached(DETACH_MIN_MS, mv), Detach::Wait);
             assert_eq!(detached(DETACH_MAX_MS - 1, mv), Detach::Wait);
             assert_eq!(detached(DETACH_MAX_MS, mv), Detach::Held);
+        }
+    }
+    #[test]
+    fn a_contract_outlives_its_session_unless_reset() {
+        assert!(still_held(true, false, false));
+        for (sent, received) in [(true, false), (false, true), (true, true)] {
+            assert!(!still_held(true, sent, received));
+        }
+        for sent in [false, true] {
+            assert!(!still_held(false, sent, false)); // never had one
         }
     }
     #[test]

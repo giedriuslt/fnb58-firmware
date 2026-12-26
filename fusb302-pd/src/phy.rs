@@ -90,8 +90,8 @@ pub static LAST_GATE_STATUS0: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 pub static PRE_TX_MS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
-/// Existing user stop gesture, in ms: hold Back for one second. A navigation
-/// tap must not start an EPR exit or stop servicing an SPR contract.
+/// How long the caller must keep asking for a stop, in ms (fnb58 r347: a restart
+/// or a charger that left, no button any more).
 const STOP_HOLD_MS: u64 = 1_000;
 
 fn stop_hold_elapsed(since: &mut Option<u64>, requested: bool, now: u64) -> bool {

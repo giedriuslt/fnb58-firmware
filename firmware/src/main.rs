@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r346",
+    None => b"r347",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -2141,7 +2141,6 @@ async fn main(spawner: Spawner) {
                 ui.draw_hint(&mut lcd).await;
             }
         }
-        pd_task::BTN.store(held, Ordering::Relaxed);
         // r283: the listener's hand-over asks for its boot target in
         // flash (before the session's Hard Reset); a contract made with a
         // target still stored (PC power: no reboot happened) clears it.

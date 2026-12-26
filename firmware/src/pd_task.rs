@@ -48,8 +48,6 @@ impl Bus {
 pub static BUS: Bus = Bus::new();
 /// OK on the PD screen asks the task to run a scan + sink session.
 pub static START: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-/// Pressed-button bitmask from the main loop (bit 0 = BACK held).
-pub static BTN: AtomicU8 = AtomicU8::new(0);
 
 /// r171: the user-selected request target, cycled with LEFT/RIGHT on the
 /// PPS screen. The boot session arms it as-is, so
@@ -330,7 +328,6 @@ pub static BUSY: AtomicBool = AtomicBool::new(false);
 /// the AVS page shows REFUSED until the next arm (the LCD font has no J).
 /// Set by the control closure, which also closes BUSY then (see `armed`).
 pub static REQUEST_DECLINED: AtomicBool = AtomicBool::new(false);
-const BACK_BIT: u8 = 0x01;
 
 /// What the UI renders on the PD screen. Atomics: the task writes, the main
 /// loop reads, no locks.
@@ -479,6 +476,7 @@ fn forget_source() {
     CONTRACT_KIND.store(0xFF, Ordering::Relaxed);
     REQUEST_DECLINED.store(false, Ordering::Relaxed);
     LAST_PSRDY_MV.store(0, Ordering::Relaxed);
+    CONTRACT_HELD.store(false, Ordering::Relaxed);
     OFFER_HEARD.store(false, Ordering::Relaxed);
     CABLE_ASKED.store(false, Ordering::Relaxed);
     CABLE.lock(|cell| *cell.borrow_mut() = CableData::EMPTY);
@@ -560,6 +558,7 @@ async fn parked() -> bool {
 /// r332: the session gives the port back to the listener. The next contract
 /// starts from the 5 V default, not from the last charger's target.
 fn leave_session() {
+    CONTRACT_HELD.store(false, Ordering::Relaxed);
     DESIRED_MV.store(5_000, Ordering::Relaxed);
     DESIRED_PPS.store(false, Ordering::Relaxed);
     DESIRED_AVS.store(false, Ordering::Relaxed);
@@ -605,6 +604,7 @@ fn publish(observation: Observation) {
         VIEW.vbus_mv
             .store(spr.vbus_live_mv.unwrap_or(0), Ordering::Relaxed);
         if spr.psrdy_seen {
+            CONTRACT_HELD.store(true, Ordering::Relaxed);
             // r178 log: the re-contract's PS_RDY left BUSY stuck true (it
             // lived inside the once-per-attempt gate) and froze the PD
             // screen + meter. The exchange window closes on EVERY publish
@@ -681,9 +681,10 @@ fn publish(observation: Observation) {
     });
 }
 
+/// r347: no button in here. The "BACK held" bit was LEFT's: a voltage stepped
+/// down with LEFT held for 1 s ended the session, the charger kept its voltage.
 fn stop_requested() -> bool {
-    BTN.load(Ordering::Relaxed) & BACK_BIT != 0
-        || restart_requested()
+    restart_requested()
         || SOURCE_LEFT.load(Ordering::Relaxed)
 }
 
@@ -951,9 +952,18 @@ pub fn request_reboot() {
 /// flight) — the legacy triggers' entry refusal (qc_task's pd_idle) in
 /// one place, so the UI can offer the reboot instead of a FAIL.
 /// r319: or another device talks PD to the charger ([`external_pd`]).
+/// r347: or the session is over, but not its contract ([`CONTRACT_HELD`]).
 pub fn blocks_legacy() -> bool {
-    SESSION_ACTIVE.load(Ordering::Relaxed) || BUSY.load(Ordering::Relaxed) || external_pd()
+    SESSION_ACTIVE.load(Ordering::Relaxed)
+        || BUSY.load(Ordering::Relaxed)
+        || CONTRACT_HELD.load(Ordering::Relaxed)
+        || external_pd()
 }
+
+/// r347: our contract (its PS_RDY) that nothing has ended yet, also after the
+/// session: the charger may keep the voltage up. Ended by a Hard Reset either
+/// way, by the charger's removal, or by the reboot's detach (RAM: gone too).
+static CONTRACT_HELD: AtomicBool = AtomicBool::new(false);
 
 /// r319: a passthrough sniffer heard a device talk PD to the charger, and the
 /// device is still there. No reboot of the meter ends that contract, so the
@@ -2760,6 +2770,11 @@ async fn session() {
             }
         }
         first = false;
+        // r347: no session runs (any more), but its contract is still held: no
+        // new session for that, it could not start at a raised voltage.
+        if REBOOT.load(Ordering::Relaxed) {
+            leave_contract().await;
+        }
         if restart_requested() && !REBOOT.load(Ordering::Relaxed) {
             leave_legacy(&mut stored).await;
         }
@@ -4052,6 +4067,15 @@ async fn session() {
                 });
             }
         }
+        // After the attempt's last publish, which still shows the PS_RDY.
+        CONTRACT_HELD.store(
+            fusb302_pd::hard_reset::still_held(
+                CONTRACT_HELD.load(Ordering::Relaxed),
+                phy.hard_reset_sent(),
+                phy.hard_reset_received(),
+            ),
+            Ordering::Relaxed,
+        );
         // r332: unplugged (a PPS contract ends by itself then, its refresh
         // unanswered).
         let left = SOURCE_LEFT.load(Ordering::Relaxed) || SOURCE_HIDDEN.load(Ordering::Relaxed);
