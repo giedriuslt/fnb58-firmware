@@ -489,9 +489,9 @@ pub struct Ui {
     pub profiles_sel: usize,
     /// r233: the sniff body's identity (the message count).
     sniff_drawn: u16,
-    /// r343: the MCU's temperature in tenths of a degree C (SETTINGS'
-    /// footer; None = not read yet).
-    temp_deci: Option<i32>,
+    /// r343: the MCU's temperature in whole degrees C (SETTINGS' footer;
+    /// None = not read yet).
+    pub temp_c: Option<i32>,
     /// r325: the flipped-plug tag is in the title bar.
     flip_drawn: bool,
     /// r326: a device holds its own PD contract: the trigger pages show
@@ -993,7 +993,7 @@ impl Ui {
             profiles_boot_mv: 0,
             profiles_sel: 0,
             sniff_drawn: u16::MAX,
-            temp_deci: None,
+            temp_c: None,
             flip_drawn: false,
             locked: false,
             lock_since: None,
@@ -1927,13 +1927,13 @@ impl Ui {
         // in the same field so that leaving Idle erases it.
         if self.screen == Screen::Settings
             && self.set_mode == SetMode::Idle
-            && let Some(deci) = self.temp_deci
+            && let Some(degrees) = self.temp_c
         {
             let mut line = [b' '; 25];
             line[..hint.len()].copy_from_slice(hint);
             let mut t = Line12::new();
-            t.sign(deci < 0);
-            t.num_u32(deci.unsigned_abs(), 1);
+            t.sign(degrees < 0);
+            t.num_u32(degrees.unsigned_abs(), 0);
             t.push(b"\xB0C");
             line[25 - t.len..].copy_from_slice(t.bytes());
             field(lcd, 8, HINT_Y, &line, 26, false, 2, GRAY).await;
@@ -1943,11 +1943,15 @@ impl Ui {
     }
 
     /// r343: a new temperature (tenths of a degree C) for idle SETTINGS'
-    /// footer, redrawn when it changed.
+    /// footer, redrawn when it changed. r344: rounded to whole degrees; the
+    /// shown one stays until the reading is 0.7 C away from it, so a reading
+    /// near a half does not flip back and forth.
     pub async fn set_temperature(&mut self, lcd: &mut Lcd, deci: i32) {
-        if self.temp_deci.replace(deci) != Some(deci) {
-            self.draw_hint(lcd).await;
+        if self.temp_c.is_some_and(|shown| (deci - shown * 10).abs() < 7) {
+            return;
         }
+        self.temp_c = Some((deci + 5).div_euclid(10));
+        self.draw_hint(lcd).await;
     }
 
     /// r289: the PD-ACTIVE child window — a bordered box centred over the

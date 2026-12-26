@@ -69,8 +69,12 @@ fn settings_redraw_in_place() {
     ui.set_mode = SetMode::Idle;
     worst = worst.max(check(&mut ui, &mut lcd, "cursor off"));
     // The footer's temperature: every length, and gone outside Idle.
-    for deci in [314, 9, -4, -105, 1002, 87] {
+    // Rounded, and held until 0.7 C away from the shown degree.
+    let steps =
+        [(314, 31), (316, 31), (317, 32), (314, 32), (313, 31), (9, 1), (-4, 0), (-106, -11), (1002, 100)];
+    for (deci, shown) in steps {
         block_on(ui.set_temperature(&mut lcd, deci));
+        assert_eq!(ui.temp_c, Some(shown), "{deci}");
         worst = worst.max(check(&mut ui, &mut lcd, &format!("temperature {deci}")));
     }
     for mode in [SetMode::Row, SetMode::Edit, SetMode::Idle] {

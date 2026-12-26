@@ -281,7 +281,8 @@ RECORDER, GRAPH, PD SNIFFER, CABLE, RIPPLE, SETTINGS, CALIBRATION); OK opens a
 screen's focus or menu; BACK steps back out. The bottom hint row always shows
 what the buttons do on the current screen. On SETTINGS, while no row is
 selected, its right end shows the MCU's internal die temperature (mean of 8
-readings, once a second). Every press clicks unless BUTTON TONE is off.
+readings, once a second, in whole degrees). Every press clicks unless
+BUTTON TONE is off.
 
 **Screen orientation**: the KXTJ3 decides between the normal and the
 180°-rotated panel from the **sign of its X axis**, absolutely (upright x ≈
