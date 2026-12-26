@@ -12,10 +12,34 @@ const SAMPLES: u8 = 10;
 /// Section 7.31.10.1: without I_HARDSENT by then it counts as sent.
 const COMPLETE_MS: u8 = 5;
 
-/// Leaving a contract: whether the direct Hard Reset is needed after the
-/// session's own attempt (`sent`). An unreadable VBUS counts as raised.
-pub fn needs_direct(sent: bool, vbus_mv: Option<u32>) -> bool {
-    !sent || vbus_mv.is_none_or(|mv| mv > VBUS_DEFAULT_MAX_MV)
+/// fnb58 r345: leaving a contract by a detach (both Rd off): the least time the
+/// charger gets to see it, and the most it gets to take VBUS away.
+pub const DETACH_MIN_MS: u64 = 400;
+pub const DETACH_MAX_MS: u64 = 2_500;
+/// vSafe0V: at or below it the charger has let go.
+pub const SAFE_0V_MV: u32 = 800;
+
+/// fnb58 r345: what the meter does with its Rd off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detach {
+    Wait,
+    /// The charger took VBUS away: it starts over as at a plug-in.
+    Gone,
+    /// VBUS stayed (another supply, or a source that ignores the CC).
+    Held,
+}
+
+/// `elapsed_ms` since both Rd went off. An unreadable VBUS counts as raised.
+pub fn detached(elapsed_ms: u64, vbus_mv: Option<u32>) -> Detach {
+    if elapsed_ms < DETACH_MIN_MS {
+        Detach::Wait
+    } else if vbus_mv.is_some_and(|mv| mv <= SAFE_0V_MV) {
+        Detach::Gone
+    } else if elapsed_ms < DETACH_MAX_MS {
+        Detach::Wait
+    } else {
+        Detach::Held
+    }
 }
 
 /// fnb58 r330: least time a charger gets to leave its D+/D- mode once the lines
@@ -47,7 +71,7 @@ pub fn after_legacy(elapsed_ms: u64, vbus_mv: Option<u32>) -> AfterLegacy {
 
 /// The boot into a legacy trigger page: whether the charger may still hold the
 /// old contract. Only after a pure software reset: a power-up means VBUS was
-/// gone, and a Hard Reset that powers the meter off cannot come here twice.
+/// gone, and a detach that powers the meter off cannot come here twice.
 /// `flags`: CRM CTRLSTS bits 26..=31 (0x02 power-on, 0x04 software).
 pub fn check_at_boot(flags: u8) -> bool {
     flags & 0x04 != 0 && flags & 0x02 == 0
@@ -246,11 +270,20 @@ mod tests {
         assert_eq!(chip.hard_resets(), 1);
     }
     #[test]
-    fn direct_reset_unless_sent_and_back_at_5v() {
-        assert!(!needs_direct(true, Some(5_080)));
-        assert!(needs_direct(true, Some(9_050)));
-        assert!(needs_direct(true, None));
-        assert!(needs_direct(false, Some(5_080))); // a 5 V contract ends too
+    fn a_detach_ends_at_0v_after_the_least_time() {
+        assert_eq!(detached(0, Some(0)), Detach::Wait);
+        assert_eq!(detached(DETACH_MIN_MS - 1, Some(0)), Detach::Wait);
+        assert_eq!(detached(DETACH_MIN_MS, Some(SAFE_0V_MV)), Detach::Gone);
+        assert_eq!(detached(DETACH_MAX_MS, Some(1)), Detach::Gone);
+    }
+    #[test]
+    fn a_vbus_that_stays_is_waited_for_and_given_up_on() {
+        // 5 V too: only a VBUS that fell proves that the contract is over.
+        for mv in [Some(SAFE_0V_MV + 1), Some(5_080), Some(15_000), None] {
+            assert_eq!(detached(DETACH_MIN_MS, mv), Detach::Wait);
+            assert_eq!(detached(DETACH_MAX_MS - 1, mv), Detach::Wait);
+            assert_eq!(detached(DETACH_MAX_MS, mv), Detach::Held);
+        }
     }
     #[test]
     fn pd_after_a_legacy_trigger_waits_for_5v_then_resets() {

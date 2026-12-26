@@ -934,10 +934,9 @@ fn restart_requested() -> bool {
 /// r289: the PD-ACTIVE modal's OK — leave the contract and reboot into
 /// the boot listener (no contract), so a legacy D+/D- trigger can run.
 /// The main task stores the TRIGGER-page boot target first; this rides
-/// the OK restart (engine stop + Hard Reset: the charger drops back to
-/// its 5 V default) and resets the MCU straight after it instead of the
-/// rerun. On charger-only power the Hard Reset's VBUS drop usually
-/// powers the meter off first, which ends in the same boot.
+/// the OK restart's engine stop, then a detach (r345, [`leave_contract`]) and
+/// an MCU reset instead of the rerun. On charger-only power the detach powers
+/// the meter off first, which ends in the same boot.
 static REBOOT: AtomicBool = AtomicBool::new(false);
 
 pub fn request_reboot() {
@@ -994,32 +993,79 @@ fn publish_device(contract: Option<fusb302_pd::pd_sniff::Contract>) {
     DEVICE_REV.store(contract.map_or(0, |contract| contract.revision), Ordering::Relaxed);
 }
 
-/// r328: the PD-ACTIVE reboot's last step: no reset of the MCU before a Hard
-/// Reset went out and VBUS was given time to come back to 5 V. The FUSB302
-/// keeps Rd on through the MCU reset, so the charger would keep the contract.
-/// `sent`: when the session's own Hard Reset went out, if it did. On charger-only
-/// power the meter goes off in here, the trigger page still stored for the next
-/// boot.
-async fn leave_contract(sent: Option<embassy_time::Instant>) -> ! {
-    if let Some(at) = sent {
-        // Mostly over already (transition_to_default), not after a bus error.
-        Timer::at(at + embassy_time::Duration::from_millis(HARD_RESET_SETTLE_MS)).await;
-    }
-    let sent = sent.is_some();
-    let before = bus_vbus_mv().await;
-    let direct = fusb302_pd::hard_reset::needs_direct(sent, before);
-    let mut d = [0u8; 80];
-    let mut n = 0;
-    n = push_bytes(&mut d, n, b"[pd] reboot: session HR=");
-    n = push_byte(&mut d, n, b'0' + u8::from(sent));
-    n = push_bytes(&mut d, n, b" vbus=");
-    n = crate::push_dec(&mut d, n, before.unwrap_or(0));
-    n = push_bytes(&mut d, n, if direct { b"mV, direct HR\r\n" } else { b"mV\r\n" });
-    crate::pd_log(&d[..n]);
-    if direct {
-        direct_hard_reset().await;
-    }
+/// r345: the PD-ACTIVE reboot's last step: a detach, then the MCU reset. r328
+/// sent a Hard Reset here: the charger then offers PD again, gets no answer from
+/// the listener and sends its own Hard Resets ~5 s apart, each one a restart of
+/// a meter on charger-only power. After a detach it starts over as at a plug-in
+/// and may give up on PD without any. On charger-only power the meter goes off in
+/// here, the trigger page still stored for the next boot.
+async fn leave_contract() -> ! {
+    detach().await;
     reboot_now();
+}
+
+/// r345: end the contract the way an unplug does, at any voltage: nothing
+/// answers PD any more, both Rd off until VBUS is gone, then Rd back.
+async fn detach() {
+    use fusb302_pd::hard_reset::{Detach, detached};
+    let before = bus_vbus_mv().await;
+    {
+        let mut guard = BUS.lock().await;
+        let mut ok = false;
+        if let Some(bus) = guard.0.as_mut() {
+            // The power-on set first: auto-GoodCRC and the driver go off.
+            ok = write_config(bus, POWER_ON).await.is_ok()
+                && write_config(bus, PASSIVE).await.is_ok();
+            if !ok {
+                // SAFETY: BUS is held, no transaction can interleave.
+                unsafe { i2c_unwedge() };
+                ok = write_config(bus, PASSIVE).await.is_ok();
+            }
+        }
+        if !ok {
+            crate::pd_log(b"[pd] detach: Rd release FAIL\r\n");
+        }
+    }
+    let since = embassy_time::Instant::now();
+    let mut d = [0u8; 64];
+    let mut n = 0;
+    n = push_bytes(&mut d, n, b"[pd] detach: Rd off, vbus=");
+    n = crate::push_dec(&mut d, n, before.unwrap_or(0));
+    n = push_bytes(&mut d, n, b"mV\r\n");
+    crate::pd_log(&d[..n]);
+    let (end, mv) = loop {
+        Timer::after_millis(10).await;
+        let mv = bus_vbus_mv().await;
+        match detached(since.elapsed().as_millis(), mv) {
+            Detach::Wait => {}
+            end => break (end, mv),
+        }
+    };
+    let took = since.elapsed().as_millis() as u32;
+    {
+        let mut guard = BUS.lock().await;
+        if let Some(bus) = guard.0.as_mut()
+            && restore_baseline(bus).await.is_err()
+        {
+            // SAFETY: BUS is held, no transaction can interleave.
+            unsafe { i2c_unwedge() };
+            if restore_baseline(bus).await.is_err() {
+                crate::pd_log(b"[pd] detach: Rd restore FAIL\r\n");
+            }
+        }
+    }
+    let mut d = [0u8; 64];
+    let mut n = 0;
+    n = push_bytes(&mut d, n, if end == Detach::Gone {
+        b"[pd] detach: charger let go, vbus="
+    } else {
+        b"[pd] detach: VBUS stayed, vbus="
+    });
+    n = crate::push_dec(&mut d, n, mv.unwrap_or(0));
+    n = push_bytes(&mut d, n, b"mV t=");
+    n = crate::push_dec(&mut d, n, took);
+    n = push_bytes(&mut d, n, b"ms\r\n");
+    crate::pd_log(&d[..n]);
 }
 
 /// r328: one Hard Reset without a session, then [`HARD_RESET_SETTLE_MS`].
@@ -1076,26 +1122,35 @@ async fn bus_vbus_mv() -> Option<u32> {
 
 /// r328: the boot into a legacy trigger page after an MCU-only reset. main sets
 /// [`BOOT_CHECK_DUE`] and keeps the page stored until [`BOOT_CHECK_DONE`]: if
-/// the Hard Reset powers the meter off, the next boot (a power-up, which never
+/// the detach powers the meter off, the next boot (a power-up, which never
 /// checks) still opens it.
 pub static BOOT_CHECK: AtomicU8 = AtomicU8::new(0);
 pub const BOOT_CHECK_DUE: u8 = 1;
 pub const BOOT_CHECK_DONE: u8 = 2;
 
-/// A charger still above 5 V gets one Hard Reset before the page is usable.
-/// Rd found off is a device's passthrough, whose contract is not ours.
-async fn boot_check() {
+/// A charger still above 5 V gets one detach (r345) before the page is usable.
+/// If VBUS stays even then, the page refuses. Rd found off is our own detach, cut
+/// short by a reset, never a passthrough: this page is stored under our own
+/// session only. Returns whether the check was due.
+async fn boot_check() -> bool {
     if BOOT_CHECK.load(Ordering::Relaxed) != BOOT_CHECK_DUE {
-        return;
+        return false;
     }
-    let mv = bus_vbus_mv().await;
-    if mv.is_some_and(|mv| mv > VBUS_DEFAULT_MAX_MV) && rd_on().await == Some(true) {
-        crate::pd_log(b"[pd] boot: contract still held, HR\r\n");
+    if rd_on().await == Some(false) {
+        crate::pd_log(b"[pd] boot: Rd back on\r\n");
+        let mut guard = BUS.lock().await;
+        if let Some(bus) = guard.0.as_mut() {
+            let _ = restore_baseline(bus).await;
+        }
+    }
+    if bus_vbus_mv().await.is_some_and(|mv| mv > VBUS_DEFAULT_MAX_MV) {
+        crate::pd_log(b"[pd] boot: contract still held\r\n");
         BUSY.store(true, Ordering::Relaxed);
-        direct_hard_reset().await;
+        detach().await;
         BUSY.store(false, Ordering::Relaxed);
     }
     BOOT_CHECK.store(BOOT_CHECK_DONE, Ordering::Relaxed);
+    true
 }
 
 /// Whether the FUSB302 has an Rd on (SWITCHES0); `None`: bus error.
@@ -2262,10 +2317,11 @@ async fn listen() {
     BUSY.store(false, Ordering::Relaxed);
     LISTENING.store(true, Ordering::Relaxed);
     VIEW.phase.store(phase_code(Phase::Waiting), Ordering::Relaxed);
-    boot_check().await;
+    let checked = boot_check().await;
     // The dead-line wake is for a source that was already on the cable
-    // when listening began: never after a wait for a source.
-    let mut wake_candidate = true;
+    // when listening began: never after a wait for a source. r345: nor right
+    // after the PD-ACTIVE reboot, whose detach was one already.
+    let mut wake_candidate = !checked;
     let mut last_wait: Option<[u8; 2]> = None;
     // r325: held over receiver restarts and the wait for a source.
     let mut flip = Flip(fusb302_pd::pd_sniff::FlipHint::new());
@@ -3561,8 +3617,6 @@ async fn session() {
         let mut engine_code = 0u16;
         // r329: this pass only sends our own Hard Reset.
         let mut reset_pass = false;
-        // r328: when the reboot's Hard Reset went out.
-        let mut reset_at: Option<embassy_time::Instant> = None;
         // r154/r159: fresh refusal + DPM debug markers per attempt.
         fusb302_pd::phy::LAST_TX_REFUSAL.store(0, Ordering::Relaxed);
         pd_protocol::pd_spr::DEBUG_LAST_FAIL.store(0, Ordering::Relaxed);
@@ -3581,14 +3635,17 @@ async fn session() {
                 CABLE_AFTER_5V.store(false, Ordering::Relaxed);
                 CABLE_5V_MS.store(0, Ordering::Relaxed);
                 CABLE_WINDOW.store(false, Ordering::Relaxed);
-        if restart_requested() && error.is_none() {
+        if REBOOT.load(Ordering::Relaxed) {
+            // r345: the PD-ACTIVE reboot came before the engine ran: no Hard
+            // Reset and no contract, leave_contract below detaches.
+        } else if restart_requested() && error.is_none() {
             // r147: a restart press never runs the engine — kws-x1's
             // restart shape (Session::start, then the Hard Reset at once).
             // r172: a LIVE contract (or any heard source) needs the full
             // phy.restart() — restart_unheard REFUSES once anything was
             // received (rx_packets != 0), which made every OK press during
             // the boot contract a silent no-op ("HR NOT sent").
-            if !stored && !REBOOT.load(Ordering::Relaxed) {
+            if !stored {
                 store_boot_target().await;
             }
             reset_pass = true;
@@ -3662,24 +3719,6 @@ async fn session() {
                 Err(failure) => {
                     engine_code = engine_error_code(&failure);
                     error = phy.take_error();
-                    // r328: the PD-ACTIVE reboot ends the contract here, on
-                    // the session that holds it. The stop arrives as an error
-                    // (StopRequested), which skipped the Hard Reset: the MCU
-                    // was reset under a live contract.
-                    if REBOOT.load(Ordering::Relaxed)
-                        && matches!(error, Some(pd_phy::Error::StopRequested))
-                    {
-                        crate::pd_log(b"[pd] reboot: HR now\r\n");
-                        error = phy.restart().await.err();
-                        // SAFETY: SharedBus transfers never yield mid-way.
-                        unsafe { i2c_unwedge() };
-                        if phy.hard_reset_sent() {
-                            reset_at = Some(embassy_time::Instant::now());
-                            // PC power holds VBUS up, so vSafe0V may never
-                            // show: leave_contract looks at VBUS itself.
-                            let _ = phy.transition_to_default().await;
-                        }
-                    }
                     if error.is_none() && matches!(failure, pd_spr::Error::Stopped) {
                         // A requested stop: BACK finishes the contract
                         // cleanly; an OK restart continues below with the
@@ -3934,7 +3973,9 @@ async fn session() {
         // the exact equivalent of the user pressing OK on a dead line).
         // r329: not after our own Hard Reset, and never on charger-only power
         // (it switches the meter off): there it listens again instead.
-        if restart_requested() && error.is_some() && boot_wake {
+        if REBOOT.load(Ordering::Relaxed) {
+            // r345: leave_contract below ends this pass.
+        } else if restart_requested() && error.is_some() && boot_wake {
             // The requested restart could not start (e.g. traffic during the CC
             // measurement): once more.
             boot_wake = false;
@@ -3976,12 +4017,10 @@ async fn session() {
         stored = false;
 
         // r289: the PD-ACTIVE modal's reboot: boot into the listener now, not a
-        // rerun that would contract again. r328: whatever ended the session,
-        // never without a Hard Reset.
+        // rerun that would contract again. r345: whatever ended the session,
+        // never without a detach.
         if REBOOT.load(Ordering::Relaxed) {
-            let sent = phy.hard_reset_sent();
-            leave_contract(sent.then(|| reset_at.unwrap_or_else(embassy_time::Instant::now)))
-                .await;
+            leave_contract().await;
         }
 
         // r145/r147: a failed restart must not chain (a still-set RESTART

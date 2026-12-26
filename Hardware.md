@@ -362,13 +362,17 @@ a **PD ACTIVE / REBOOT?** window instead of failing: OK stores the trigger page
 and row the same way, resets, and the next boot opens that page in listen mode
 (nothing fires on its own); BACK closes the window.
 
-Before that reset the session that holds the contract sends the Hard Reset
-(bench-verified with many chargers). The FUSB302 keeps Rd on through an MCU
-reset, so without one the charger keeps the PD voltage. If VBUS is still above 5.5 V 1 s later, or the session could not send, one Hard Reset goes
-out directly on the charger's CC. The next boot looks once more, only after an
-MCU-only reset, and the page stays stored until then: a Hard Reset that powers
-the meter off still ends on the chosen page, and the power-up after it never
-sends another. Log: `[pd] reboot: session HR=<0|1> vbus=`, `[pd] direct HR:`.
+Before that reset the tester detaches (r345, not bench-tested yet): it stops
+answering PD and takes both Rd off until VBUS is below 0.8 V (at least 400 ms, at
+most 2.5 s), which the charger sees as an unplug. That ends a contract at any
+voltage. On charger-only power the tester goes off with VBUS; the page is stored
+by then and the power-up opens it. r328-r344 sent a Hard Reset instead: a charger
+may then offer PD again, get no answer and send its own Hard Resets, about 5 s
+apart, each one a restart. r289-r327 sent nothing, and the charger kept the PD
+voltage: the FUSB302 keeps Rd on through an MCU reset.
+After an MCU-only reset the next boot looks once more and detaches once if VBUS is
+above 5.5 V; a power-up never does. Log: `[pd] detach: Rd off, vbus=`,
+`[pd] detach: charger let go, vbus=`, `[pd] detach: VBUS stayed, vbus=`.
 
 ### PD pages
 

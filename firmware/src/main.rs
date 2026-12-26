@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r344",
+    None => b"r345",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -1455,8 +1455,7 @@ async fn main(spawner: Spawner) {
                         }
                         sender.push(b"[ui] pd active: reboot accepted\r\n");
                         pd_task::request_reboot();
-                        // r328: past the 1 s stop hold and two Hard Resets
-                        // with their VBUS waits.
+                        // r328: past the 1 s stop hold and the detach (r345).
                         pd_reboot_at = Some(now_ms.wrapping_add(8000));
                     }
                     buttons::BACK => {
