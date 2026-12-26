@@ -596,9 +596,11 @@ pub struct Ui {
     /// r341: the panel is turned 180 degrees (main.rs sets it with
     /// `Lcd::set_inverted`): the current's arrow turns with it.
     pub rotated: bool,
-    /// r341: the arrow beside the CURRENT value as last drawn; the outer
-    /// None = not drawn since the screen was cleared.
-    flow_drawn: Option<Option<Arrow>>,
+    /// r341: the current's arrow and its glint's step as last drawn; the
+    /// outer None = not drawn since the screen was cleared.
+    flow_drawn: Option<Flow>,
+    /// r342: the glint's step, 0..FLOW_STEPS.
+    flow_step: u8,
     /// r242: the energy screen's structural gate (the cards + labels are
     /// static; the totals redraw live in place).
     energy_struct: u16,
@@ -623,31 +625,44 @@ const OV_P_Y: u16 = 138;
 const OV_S_Y: u16 = 194;
 /// r278: the peaks' column in the VOLTAGE/CURRENT cards.
 const OV_PEAK_X: u16 = 226;
-/// r341: the current's arrow, in the gap between the value (its last glyph
-/// ends at x 175) and the peaks: x 184..215, centred on the value's row.
-const OV_FLOW_X: u16 = 184;
-const OV_FLOW_W: u16 = 32;
-const OV_FLOW_H: u16 = 19;
+/// r342: the current's arrow at the right of the PROTOCOL strip, between the
+/// badge text (..150) and the heartbeat square (300..): x 246..289, y 197..213.
+const OV_FLOW_X: u16 = 246;
+const OV_FLOW_W: u16 = 44;
+const OV_FLOW_H: u16 = 17;
+/// r342: the glint runs through in 8 steps of 7 px, a step every 250 ms;
+/// the last one is past the tip.
+const FLOW_STEPS: u32 = 8;
+const FLOW_STEP_MS: u32 = 250;
+const FLOW_GLINT: u16 = 7;
 
-/// r341: `arrow` (None = nothing) in its box at (x, y). Every column is
-/// written once with its final colours, so it erases the one before it and
-/// cannot blink.
-async fn flow_arrow(lcd: &mut Lcd, x: u16, y: u16, arrow: Option<Arrow>, color: u16) {
+/// r342: the arrow and its glint's step, None = no arrow.
+type Flow = Option<(Arrow, u8)>;
+
+/// r341: column `i` of the arrow's box; r342: with a white glint that moves
+/// from the tail to the tip by step.
+fn flow_column(flow: Flow, i: u16) -> [u16; OV_FLOW_H as usize] {
     const MID: u16 = OV_FLOW_H / 2;
-    for i in 0..OV_FLOW_W {
-        // The half height `from_tip` columns behind the tip: the head
-        // widens by one per column, then the 5 px shaft.
-        let from_tip = match arrow {
-            Some(Arrow::Left) => i,
-            _ => OV_FLOW_W - 1 - i,
-        };
-        let half = if from_tip <= MID { from_tip } else { 2 };
-        let mut column = [BLACK; OV_FLOW_H as usize];
-        if arrow.is_some() {
-            column[usize::from(MID - half)..=usize::from(MID + half)].fill(color);
-        }
-        lcd.write_column(x + i, y, &column).await;
+    let mut column = [BLACK; OV_FLOW_H as usize];
+    let Some((arrow, step)) = flow else {
+        return column;
+    };
+    let from_tip = match arrow {
+        Arrow::Left => i,
+        Arrow::Right => OV_FLOW_W - 1 - i,
+    };
+    // The head widens by one per column behind the tip, then the 5 px shaft.
+    let half = if from_tip <= MID { from_tip } else { 2 };
+    let glint = u16::from(step) * FLOW_GLINT;
+    for off in 0..=half {
+        // Slanted like the head, so it leaves along the head's edge.
+        let along = OV_FLOW_W - 1 - from_tip + off;
+        let lit = (glint..glint + FLOW_GLINT).contains(&along);
+        let color = if lit { WHITE } else { CYAN };
+        column[usize::from(MID - off)] = color;
+        column[usize::from(MID + off)] = color;
     }
+    column
 }
 
 /// r278: a meter reading in the r222 format, `v` thousandths with 3
@@ -1023,6 +1038,7 @@ impl Ui {
             power_x: 0,
             rotated: false,
             flow_drawn: None,
+            flow_step: 0,
             energy_struct: u16::MAX,
             energy_note: (u16::MAX, false),
         }
@@ -4347,14 +4363,9 @@ impl Ui {
         // The voltage: scale 4, x 12..180 (7 x 24 px).
         field(lcd, 12, OV_V_Y + 10, reading(mv, b"V").bytes(), 7, true, 4, YELLOW).await;
         // The meter works in either direction, so the current is shown
-        // as a magnitude (kws-x1's note); r341: the arrow beside it gives
-        // the direction, from the same number (none at "0.000A").
+        // as a magnitude (kws-x1's note); the arrow in the PROTOCOL strip
+        // gives the direction (below).
         field(lcd, 12, OV_I_Y + 10, reading(ua.unsigned_abs(), b"A").bytes(), 7, true, 4, CYAN).await;
-        let flow = settings_core::flow::arrow(ua, self.rotated);
-        if self.flow_drawn != Some(flow) {
-            flow_arrow(lcd, OV_FLOW_X, OV_I_Y + 24 - OV_FLOW_H / 2, flow, CYAN).await;
-            self.flow_drawn = Some(flow);
-        }
         // The peaks: scale 2, x 226..310 (7 x 12 px), under their MAX.
         field(lcd, OV_PEAK_X, OV_V_Y + 21, reading(peak_mv, b"V").bytes(), 7, true, 2, YELLOW).await;
         field(lcd, OV_PEAK_X, OV_I_Y + 21, reading(peak_ua, b"A").bytes(), 7, true, 2, CYAN).await;
@@ -4393,6 +4404,34 @@ impl Ui {
             field(lcd, 12, OV_S_Y + 8, &badge, 23, false, 1, color).await;
             lcd.rounded_fill(300, OV_S_Y + 7, 308, OV_S_Y + 15, 2, color).await;
             self.power_badge = Some((badge, color));
+        }
+        // r341: which way the current flows, from the number printed above
+        // (no arrow at "0.000A"). r342: in the strip.
+        let arrow = settings_core::flow::arrow(ua, self.rotated);
+        self.draw_flow(lcd, arrow.map(|a| (a, self.flow_step))).await;
+    }
+
+    /// r342: the arrow's columns that differ from the last drawn ones, each
+    /// written once with its final colours (it cannot blink).
+    async fn draw_flow(&mut self, lcd: &mut Lcd, flow: Flow) {
+        for i in 0..OV_FLOW_W {
+            let column = flow_column(flow, i);
+            if self.flow_drawn.is_none_or(|old| flow_column(old, i) != column) {
+                lcd.write_column(OV_FLOW_X + i, OV_S_Y + 11 - OV_FLOW_H / 2, &column).await;
+            }
+        }
+        self.flow_drawn = Some(flow);
+    }
+
+    /// r342: the glint by the clock: main.rs calls it every pass while the
+    /// overview is up. Draws only when the step changes, and only an arrow
+    /// that draw_power put there.
+    pub async fn animate_flow(&mut self, lcd: &mut Lcd, now_ms: u32) {
+        self.flow_step = (now_ms / FLOW_STEP_MS % FLOW_STEPS) as u8;
+        if let Some(Some((arrow, step))) = self.flow_drawn
+            && step != self.flow_step
+        {
+            self.draw_flow(lcd, Some((arrow, self.flow_step))).await;
         }
     }
 

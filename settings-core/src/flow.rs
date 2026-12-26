@@ -1,5 +1,5 @@
-//! r341: which way the current flows, as the arrow beside OVERVIEW's
-//! CURRENT value. Pure logic; ui.rs draws the arrow.
+//! r341: which way the current flows, as the arrow in OVERVIEW's
+//! PROTOCOL strip. Pure logic; ui.rs draws the arrow.
 
 /// Which way positive current (the sign of [`crate::calibration::Calibration::milliamps`])
 /// runs on the panel in its normal, not rotated position: `true` = left to

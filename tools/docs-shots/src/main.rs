@@ -368,4 +368,18 @@ fn main() {
         shoot(&out, name, &mut ui, Screen::Power, power);
     }
     ui.rotated = false;
+
+    // One run of the arrow's glint in each direction, 250 ms a frame, beside
+    // the longest PROTOCOL text.
+    device(Some((20_000, 12_000)));
+    for (name, ma) in [("right", 1_244), ("left", -1_244)] {
+        signed(ma);
+        let mut lcd = Lcd::new();
+        block_on(ui.enter(&mut lcd, Screen::Power));
+        power(&mut ui, &mut lcd);
+        for frame in 0..8 {
+            block_on(ui.animate_flow(&mut lcd, frame * 250));
+            save(&lcd, &format!("{out}/flow-{name}-{frame}.png"));
+        }
+    }
 }

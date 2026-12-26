@@ -625,8 +625,8 @@ The TPA626 runs with CAL = 2048 on the 10 mΩ shunt: 250 µA per current count,
 a **±8.19 A** span (0–7 A with margin), 1.25 mV bus LSB, AVG = 64 in console
 mode (AVG = 4 in PC-link mode, for a 10 ms poll). Power is computed in firmware
 from the calibrated V × I; the meter works in both directions and shows current
-as a magnitude, with an arrow beside it on OVERVIEW (r341) for the direction
-through the tester: right = from the plug (V_IN) to the receptacle (V_OUT) with
+as a magnitude. The arrow at the right of OVERVIEW's PROTOCOL strip (r342; a
+glint runs along it) gives the direction through the tester: right = from the plug (V_IN) to the receptacle (V_OUT) with
 the screen upright, turned with the screen when it rotates, none at `0.000A`.
 Positive readings run V_IN to V_OUT (`POSITIVE_IS_RIGHT` in
 `settings-core/src/flow.rs`; bench-verified). The meter is polled on a 200 ms clock (not per loop pass) so
