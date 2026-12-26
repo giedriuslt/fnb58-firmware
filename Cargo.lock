@@ -909,6 +909,7 @@ name = "trigger-core"
 version = "0.1.0"
 dependencies = [
  "pd-protocol",
+ "settings-core",
  "single-wire-protocols",
  "usbpd",
 ]

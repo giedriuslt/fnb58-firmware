@@ -187,13 +187,23 @@ pub fn boot_from_record(word: u32) -> Option<(u8, u16)> {
 /// r289: the boot field's fourth kind: "open a TRIGGER protocol page" —
 /// stored by the PD-ACTIVE modal's OK before the reboot that drops the
 /// PD contract, so the meter comes back listening (no contract) on the
-/// legacy page the user was on. Bits 19..21 the picker row, bits 22..29
-/// the page's target in 100 mV units (every legacy target is a 100 mV
-/// multiple <= 20 V). Bits 30..31 stay clear (no calibration tag).
+/// legacy page the user was on. Bits 19..21 the picker row's low three bits
+/// (r346: [`BOOT_TRIGGER_ROWS`]), bits 22..29 the page's target in 100 mV units
+/// (every legacy target is a 100 mV multiple <= 25.5 V). Bits 30..31 stay clear
+/// (no calibration tag).
 pub const BOOT_KIND_TRIGGER: u32 = 3;
 
-/// r289: pack a TRIGGER-page boot (`row` = the picker row 0..7).
+/// r346: the picker rows a TRIGGER-page boot can hold, eight for three bits. The
+/// PD rows 0..2 are never stored, so their codes stand for rows 8..10; UFCS is
+/// row 8 and used to come back as row 0. Rows 3..7 are stored as ever.
+pub const BOOT_TRIGGER_ROWS: core::ops::RangeInclusive<u8> = 3..=10;
+
+/// r289: pack a TRIGGER-page boot. A row outside [`BOOT_TRIGGER_ROWS`] stores
+/// nothing (0): the next boot opens the start screen.
 pub fn boot_trigger_bits(row: u8, mv: u16) -> u32 {
+    if !BOOT_TRIGGER_ROWS.contains(&row) {
+        return 0;
+    }
     BOOT_ARMED
         | (BOOT_KIND_TRIGGER << 17)
         | (u32::from(row & 0b111) << 19)
@@ -205,7 +215,9 @@ pub fn boot_trigger_from_record(word: u32) -> Option<(u8, u16)> {
     if word & BOOT_ARMED == 0 || word >> 17 & 0b11 != BOOT_KIND_TRIGGER {
         return None;
     }
-    Some(((word >> 19 & 0b111) as u8, ((word >> 22 & 0xFF) * 100) as u16))
+    let code = (word >> 19 & 0b111) as u8;
+    let row = if code < *BOOT_TRIGGER_ROWS.start() { code + 8 } else { code };
+    Some((row, ((word >> 22 & 0xFF) * 100) as u16))
 }
 
 /// r333: bit 30 = the screen does NOT wake on motion (the SET screen's
@@ -330,7 +342,7 @@ mod tests {
 
     #[test]
     fn trigger_boot_roundtrips_and_is_never_a_pd_target() {
-        for (row, mv) in [(3u8, 9_000u16), (4, 20_000), (5, 12_000), (7, 3_000), (0, 5_000)] {
+        for (row, mv) in [(3u8, 9_000u16), (4, 20_000), (5, 12_000), (7, 3_000), (8, 21_000), (10, 25_500)] {
             let word = settings_word(5, 2, true, 1, true) | boot_trigger_bits(row, mv);
             assert_eq!(boot_trigger_from_record(word), Some((row, mv)));
             assert_eq!(boot_from_record(word), None);
@@ -340,6 +352,12 @@ mod tests {
         }
         let pd = settings_word(1, 0, false, 0, false) | boot_bits(1, 9_000);
         assert_eq!(boot_trigger_from_record(pd), None);
+        // Rows 3..7 keep the r289 word.
+        assert_eq!(boot_trigger_bits(7, 9_000), BOOT_ARMED | 3 << 17 | 7 << 19 | 90 << 22);
+        // The PD rows and a row that does not fit store nothing.
+        for row in [0, 1, 2, 11, 255] {
+            assert_eq!(boot_trigger_bits(row, 9_000), 0);
+        }
     }
 
     #[test]

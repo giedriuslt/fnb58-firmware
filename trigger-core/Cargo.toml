@@ -12,4 +12,6 @@ pd-protocol.workspace = true
 single-wire-protocols.workspace = true
 
 [dev-dependencies]
+# r346: every legacy row must fit the stored trigger page.
+settings-core.workspace = true
 usbpd.workspace = true

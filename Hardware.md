@@ -357,12 +357,13 @@ at 4.5-5.5 V. If VBUS stays up, one Hard Reset goes out directly. Then it goes
 on as above, so on charger-only power the tester restarts into the chosen PD
 page. Log: `[pd] request: vbus <before> -> <after>mV`.
 
-A legacy trigger (QC2/QC3/AFC/FCP/SCP) while a PD session owns the lines shows
+A legacy trigger (QC2/QC3/AFC/FCP/SCP/UFCS) while a PD session owns the lines shows
 a **PD ACTIVE / REBOOT?** window instead of failing: OK stores the trigger page
 and row the same way, resets, and the next boot opens that page in listen mode
 (nothing fires on its own); BACK closes the window.
 
-Before that reset the tester detaches (r345, not bench-tested yet): it stops
+Before that reset the tester detaches (r345, bench-tested from 15 V with one
+charger): it stops
 answering PD and takes both Rd off until VBUS is below 0.8 V (at least 400 ms, at
 most 2.5 s), which the charger sees as an unplug. That ends a contract at any
 voltage. On charger-only power the tester goes off with VBUS; the page is stored

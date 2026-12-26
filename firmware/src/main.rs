@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r345",
+    None => b"r346",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -3402,7 +3402,8 @@ fn legacy_target_mv(protocol: trigger_core::menu::Protocol) -> u16 {
         Protocol::Afc => qc_task::AFC_TARGET.load(Ordering::Relaxed),
         Protocol::Fcp => qc_task::FCP_TARGET.load(Ordering::Relaxed),
         Protocol::Scp => qc_task::SCP_TARGET.load(Ordering::Relaxed),
-        _ => 0,
+        Protocol::Ufcs => qc_task::UFCS_TARGET.load(Ordering::Relaxed),
+        Protocol::PdFixed | Protocol::Pps | Protocol::Avs => 0,
     }
 }
 
@@ -3438,6 +3439,12 @@ fn restore_legacy_target(protocol: trigger_core::menu::Protocol, mv: u16) {
                 qc_task::SCP_TARGET.store(mv, Ordering::Relaxed);
             }
         }
-        _ => {}
+        Protocol::Ufcs => {
+            let (lo, hi) = qc_task::ufcs_ui_range();
+            if (lo..=hi).contains(&mv) {
+                qc_task::UFCS_TARGET.store(mv, Ordering::Relaxed);
+            }
+        }
+        Protocol::PdFixed | Protocol::Pps | Protocol::Avs => {}
     }
 }
