@@ -21,9 +21,10 @@ Protocol (per bootloader/src/main.rs):
   RESET                 -> [bl] OK reset
 
 Usage:
+  python fnb58-flash.py fnb58-app-r180.bin          (port found by USB id)
   python fnb58-flash.py COM7 fnb58-app-r180.bin
-  python fnb58-flash.py COM7 --adopt fnb58-app-r180.bin
-  python fnb58-flash.py COM7 --info-only
+  python fnb58-flash.py --adopt fnb58-app-r180.bin
+  python fnb58-flash.py --info-only
 
 --adopt writes no data: it sends COMMIT for an app that is ALREADY in
 flash (e.g. installed via the BOOT0 DFU, whose install image
@@ -44,6 +45,8 @@ try:
     import serial.tools.list_ports
 except ImportError:
     sys.exit("pyserial missing: pip install pyserial")
+
+from fnb58_port import PortError, find_port, split_port
 
 BLOCK = 2048
 WIRE = 8 + BLOCK
@@ -134,17 +137,30 @@ def wait_for_port(port, timeout_s):
     sys.exit(f"FATAL: {port} never came back after the reboot")
 
 
-def main():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("port", help="COM port of the device (bootloader or console)")
+    ap.add_argument("port", nargs="?", help="serial port, e.g. COM6 (default: found by USB id)")
     ap.add_argument("image", nargs="?", help="application raw binary (linked at the bootloader's base: "
                          "0x08004000 for bl9+, 0x08010000 for bl8 and older)")
     ap.add_argument("--adopt", action="store_true",
                     help="no upload: COMMIT the app already in flash (size/CRC taken "
                          "from the local image) and reset")
     ap.add_argument("--info-only", action="store_true", help="just query and print INFO")
-    args = ap.parse_args()
+    args = ap.parse_intermixed_args(argv)
+    args.port, args.image = split_port(args.port, args.image)
+    if args.image is None and not args.info_only:
+        ap.error("image path required (or use --info-only)")
+    if args.port is None:
+        try:
+            args.port = find_port()
+        except PortError as e:
+            sys.exit(f"FATAL: {e}")
+        print(f"tester on {args.port}")
+    return args
 
+
+def main():
+    args = parse_args()
     ser = serial.Serial(args.port, 115200, timeout=0.1)
 
     # Identify FIRST. The app console will not answer with [bl].
@@ -182,9 +198,6 @@ def main():
 
     if args.info_only:
         return
-
-    if args.image is None:
-        sys.exit("FATAL: image path required (or use --info-only)")
 
     data = open(args.image, "rb").read()
     size = len(data)

@@ -175,10 +175,12 @@ so nothing else is needed.
 Plug the tester into the PC normally and run:
 
 ```sh
-python tools/fnb58-flash.py COM6 fnb58-app-<version>.bin
+python tools/fnb58-flash.py fnb58-app-<version>.bin
 ```
 
-Use your tester's COM port (a USB serial device, `2E3C:5740`). The running
+The script finds the tester's COM port by its USB id (`2E3C:5740`). With more than
+one tester connected, give the port first: `fnb58-flash.py COM6 <file>`. The
+other scripts in `tools` that talk to the running tester do the same. The running
 firmware jumps into the bootloader by itself; if it ever doesn't, hold **OK**
 while plugging in. The flasher checks that the image fits the device's layout
 before writing, and the bootloader only starts an app whose CRC matches, so an
@@ -215,7 +217,7 @@ see [Hardware.md](Hardware.md#build). The pure-logic crates have host tests:
 
 ## Screenshots
 
-`python tools/fnb58-shot.py COM6 out.png` captures the tester's current screen
+`python tools/fnb58-shot.py out.png` captures the tester's current screen
 over the console. The images in this README come from `tools/docs-shots`,
 which compiles the firmware's real `ui.rs` on the PC against a recording fake
 of the display and a simulated bench state:

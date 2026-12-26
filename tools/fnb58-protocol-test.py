@@ -56,7 +56,6 @@ from pathlib import Path
 
 PASS, FAIL, UNSUPPORTED, ERROR = "PASS", "FAIL", "NOT SUPPORTED", "ERROR"
 
-USB_ID = (0x2E3C, 0x5740)
 SAMPLE_S = 0.25          # the meter refreshes every ~200 ms
 SETTLE_S = 2.0           # verdict line -> VBUS in tolerance
 STOP_S = 8.0             # stop command -> lines released
@@ -137,13 +136,12 @@ class SerialLink:
 
 
 def find_port():
-    from serial.tools import list_ports
+    import fnb58_port
 
-    ports = [p.device for p in list_ports.comports() if (p.vid, p.pid) == USB_ID]
-    if len(ports) != 1:
-        found = ", ".join(ports) or "none"
-        raise Abort(f"expected one FNB58 (USB 2E3C:5740), found: {found}. Give the port, e.g. COM6")
-    return ports[0]
+    try:
+        return fnb58_port.find_port()
+    except fnb58_port.PortError as e:
+        raise Abort(str(e)) from e
 
 
 CAL_RE = re.compile(

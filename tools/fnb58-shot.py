@@ -16,8 +16,9 @@ Primitive lines (lcd.rs capture_fill / capture_char):
                           glyph cell is painted opaque fg/bg)
 
 Usage:
+  python fnb58-shot.py out.png                      (port found by USB id)
   python fnb58-shot.py COM6 out.png
-  python fnb58-shot.py COM6 out.png --timeout 20
+  python fnb58-shot.py out.png --timeout 20
 
 Navigate the device to the screen you want FIRST, then run the tool.
 A PD exchange in flight refuses the shot ("[shot] refused: pd busy").
@@ -31,6 +32,8 @@ import time
 import zlib
 
 import serial
+
+from fnb58_port import PortError, find_port, split_port
 
 W, H = 320, 240
 
@@ -215,13 +218,26 @@ def write_png(path, px):
         f.write(chunk(b"IEND", b""))
 
 
-def main():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("port")
-    ap.add_argument("out")
+    ap.add_argument("port", nargs="?", help="serial port, e.g. COM6 (default: found by USB id)")
+    ap.add_argument("out", nargs="?", help="output .png path")
     ap.add_argument("--timeout", type=float, default=20.0)
-    args = ap.parse_args()
+    args = ap.parse_intermixed_args(argv)
+    args.port, args.out = split_port(args.port, args.out)
+    if args.out is None:
+        ap.error("output .png path required")
+    if args.port is None:
+        try:
+            args.port = find_port()
+        except PortError as e:
+            sys.exit(f"FATAL: {e}")
+        print(f"tester on {args.port}")
+    return args
 
+
+def main():
+    args = parse_args()
     ser = serial.Serial(args.port, 115200, timeout=0.2)
     time.sleep(0.3)
     ser.reset_input_buffer()

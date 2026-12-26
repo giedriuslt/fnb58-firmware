@@ -712,7 +712,7 @@ interrupted by power loss (no `FEND` mark in the meta) resumes automatically at
 boot; the write position is recovered by a binary search over sector
 blankness. CLEAR erases one used sector per main-loop tick (UI stays live).
 Export: console `ri` / `rd <first> <count>`, or
-`python tools/fnb58-rec-export.py COMx out.csv` (columns t_s, v_v, a_a, w_w).
+`python tools/fnb58-rec-export.py out.csv` (columns t_s, v_v, a_a, w_w).
 
 **GRAPH** history is RAM only: one-second averages for 10 minutes (1/2/5/10 min
 windows; power, voltage or current trace; auto-scaled full scale). An empty
@@ -801,7 +801,7 @@ glyphs), ending with `[shot] done`. `tools/fnb58-shot.py` replays the stream
 into a 320×240 PNG:
 
 ```sh
-python tools/fnb58-shot.py COM6 out.png    # pip install pyserial
+python tools/fnb58-shot.py out.png    # pip install pyserial
 ```
 
 Navigate first (buttons, or console `x` / `T<n>`). A PD exchange in flight
@@ -858,7 +858,7 @@ soft-resetting; holding OK at power-on enters it by hand.
 ### App update (USB bootloader)
 
 ```sh
-python tools/fnb58-flash.py COM6 fnb58-app-rNNN.bin   # pip install pyserial
+python tools/fnb58-flash.py fnb58-app-rNNN.bin   # pip install pyserial
 ```
 
 The flasher sends `run-bootloader` itself if the app is running, waits for the

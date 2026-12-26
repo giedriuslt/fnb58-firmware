@@ -9,9 +9,10 @@ console commands `ri` (log info) and `rd <first> <count>` (hex dump,
 6 records per 64-byte line) are the wire interface.
 
 Usage:
+  python fnb58-rec-export.py recording.csv          (port found by USB id)
   python fnb58-rec-export.py COM7 recording.csv
-  python fnb58-rec-export.py COM7 recording.csv --start 100 --count 5000
-  python fnb58-rec-export.py COM7 --info-only
+  python fnb58-rec-export.py recording.csv --start 100 --count 5000
+  python fnb58-rec-export.py --info-only
 
 CSV columns: t_s (sample index x the log's interval), v_v, a_a, w_w
 (power derives from the record, mv x ma / 1e6). A gap slot (no reading
@@ -28,6 +29,8 @@ try:
     import serial  # pyserial; pip install pyserial
 except ImportError:
     sys.exit("pyserial missing: pip install pyserial")
+
+from fnb58_port import PortError, find_port, split_port
 
 RECORDS_PER_LINE = 6
 CHUNK = 600  # records per `rd` command (100 lines)
@@ -113,15 +116,28 @@ def dump(port, first, total, emit):
             sys.exit(f"FATAL: dump stalled at record {first + got}")
 
 
-def main():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("port", help="CDC COM port (e.g. COM7)")
+    ap.add_argument("port", nargs="?", help="serial port, e.g. COM6 (default: found by USB id)")
     ap.add_argument("csv", nargs="?", help="output .csv path")
     ap.add_argument("--start", type=int, default=0, help="first record to export")
     ap.add_argument("--count", type=int, default=None, help="records to export")
     ap.add_argument("--info-only", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_intermixed_args(argv)
+    args.port, args.csv = split_port(args.port, args.csv)
+    if args.csv is None and not args.info_only:
+        ap.error("csv path required (or use --info-only)")
+    if args.port is None:
+        try:
+            args.port = find_port()
+        except PortError as e:
+            sys.exit(f"FATAL: {e}")
+        print(f"tester on {args.port}")
+    return args
 
+
+def main():
+    args = parse_args()
     port = Port(args.port)
     state, count, interval = info(port) or (None, None, None)
     if state is None:
@@ -130,7 +146,7 @@ def main():
     if args.info_only:
         return
     if state == "idle" or count == 0:
-        sys.exit("FATAL: no samples recorded (the REC screen: OK -> START)")
+        sys.exit("FATAL: no samples recorded (the RECORDER screen: OK -> START)")
     first = max(0, min(args.start, count - 1))
     total = min(args.count if args.count is not None else count, count - first)
     print(f"exporting {total} records from {first} ({total * interval} s span)")
