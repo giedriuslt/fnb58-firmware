@@ -489,6 +489,9 @@ pub struct Ui {
     pub profiles_sel: usize,
     /// r233: the sniff body's identity (the message count).
     sniff_drawn: u16,
+    /// r343: the MCU's temperature in tenths of a degree C (SETTINGS'
+    /// footer; None = not read yet).
+    temp_deci: Option<i32>,
     /// r325: the flipped-plug tag is in the title bar.
     flip_drawn: bool,
     /// r326: a device holds its own PD contract: the trigger pages show
@@ -676,8 +679,9 @@ fn reading(v: u32, unit: &[u8]) -> Line12 {
 
 /// Draw a NUL-terminated copy of `s` (truncated to fit the buffer).
 async fn text(lcd: &mut Lcd, x: u16, y: u16, s: &[u8], scale: u8, color: u16) {
-    let mut buf = [0u8; 24];
-    let n = s.len().min(23);
+    // The panel holds 53 scale-1 cells (r343: 23 cut the CALIBRATION notes).
+    let mut buf = [0u8; 54];
+    let n = s.len().min(53);
     buf[..n].copy_from_slice(&s[..n]);
     lcd.draw_text(x, y, &buf, scale, color, BLACK).await;
 }
@@ -840,7 +844,7 @@ fn passthrough_note() -> &'static [u8] {
     if crate::pd_task::auto_passthrough() {
         b"UNPLUG THE DEVICE FIRST"
     } else {
-        b"SET: PD PASS OFF"
+        b"SETTINGS: PD PASSTHROUGH OFF"
     }
 }
 
@@ -989,6 +993,7 @@ impl Ui {
             profiles_boot_mv: 0,
             profiles_sel: 0,
             sniff_drawn: u16::MAX,
+            temp_deci: None,
             flip_drawn: false,
             locked: false,
             lock_since: None,
@@ -1596,9 +1601,9 @@ impl Ui {
             Screen::Power => (b"OVERVIEW", CYAN),
             Screen::Graph => (b"GRAPH", ORANGE),
             Screen::Energy => (b"ENERGY", GREEN),
-            Screen::Rec => (b"REC", GREEN),
+            Screen::Rec => (b"RECORDER", GREEN),
             Screen::Pd => (b"PPS", CYAN),
-            Screen::Sniff => (b"PD SNIFF", GREEN),
+            Screen::Sniff => (b"PD SNIFFER", GREEN),
             Screen::Profiles => (b"PD PROFILES", GREEN),
             Screen::Cable => (b"CABLE", GREEN),
             Screen::Qc => (b"QC 2.0", ORANGE),
@@ -1610,8 +1615,8 @@ impl Ui {
             Screen::Trigger => (b"TRIGGER", YELLOW),
             Screen::Avs => (b"AVS", CYAN),
             Screen::Ripple => (b"RIPPLE", MAGENTA),
-            Screen::Settings => (b"SET", CYAN),
-            Screen::Cal => (b"CAL", MAGENTA),
+            Screen::Settings => (b"SETTINGS", CYAN),
+            Screen::Cal => (b"CALIBRATION", MAGENTA),
         };
         text(lcd, 8, 2, title, 3, accent).await;
         self.flip_drawn = false;
@@ -1621,8 +1626,8 @@ impl Ui {
         // request). SETTINGS uses that top-right slot for the firmware
         // build tag (main.rs BUILD), right-aligned to the rule's end;
         // every other screen leaves it empty.
-        // The font has no lowercase r, so the tag is shown upper-cased
-        // ("FW R288", or "FW V1.0.0" on a release build).
+        // The tag is shown upper-cased like every other label ("FW R288",
+        // or "FW V1.0.0" on a release build).
         if screen == Screen::Settings {
             Self::draw_build(lcd).await;
         }
@@ -1918,7 +1923,31 @@ impl Ui {
         // are 14 rows tall, so y 225..238 leaves only row 239 empty
         // (r224..r277: y 216, 10 empty rows below). Every body ends by
         // y 216 (the ENERGY TIME card, the lowest), so nothing meets it.
+        // r343: idle SETTINGS shows the temperature at the row's right end,
+        // in the same field so that leaving Idle erases it.
+        if self.screen == Screen::Settings
+            && self.set_mode == SetMode::Idle
+            && let Some(deci) = self.temp_deci
+        {
+            let mut line = [b' '; 25];
+            line[..hint.len()].copy_from_slice(hint);
+            let mut t = Line12::new();
+            t.sign(deci < 0);
+            t.num_u32(deci.unsigned_abs(), 1);
+            t.push(b"\xB0C");
+            line[25 - t.len..].copy_from_slice(t.bytes());
+            field(lcd, 8, HINT_Y, &line, 26, false, 2, GRAY).await;
+            return;
+        }
         field(lcd, 8, HINT_Y, hint, 26, false, 2, GRAY).await;
+    }
+
+    /// r343: a new temperature (tenths of a degree C) for idle SETTINGS'
+    /// footer, redrawn when it changed.
+    pub async fn set_temperature(&mut self, lcd: &mut Lcd, deci: i32) {
+        if self.temp_deci.replace(deci) != Some(deci) {
+            self.draw_hint(lcd).await;
+        }
     }
 
     /// r289: the PD-ACTIVE child window — a bordered box centred over the
@@ -3338,8 +3367,8 @@ impl Ui {
         rows[SET_WAKE] = (b"MOTION WAKE", wake_value);
         rows[SET_TONE] = (b"BUTTON TONE", tone_value);
         rows[SET_ENERGY] = (b"ENERGY SAVE", energy_value);
-        rows[SET_REC] = (b"REC INT", rec_value);
-        rows[SET_PASS] = (b"PD PASS", pass_value);
+        rows[SET_REC] = (b"RECORD INTERVAL", rec_value);
+        rows[SET_PASS] = (b"PD PASSTHROUGH", pass_value);
         for (i, (label, value)) in rows.iter().enumerate() {
             let was = old.map(|old| old[1 + i]);
             if was == Some(keys[1 + i]) {
@@ -3394,10 +3423,10 @@ impl Ui {
                     let (label, zero_label, zero, gain): (&[u8], &[u8], i32, i32) =
                         match quantity {
                             Quantity::Voltage => {
-                                (b"VOLTAGE", b"OFFS MV", cal.zero_uv, cal.voltage_ppm)
+                                (b"VOLTAGE", b"OFFSET MV", cal.zero_uv, cal.voltage_ppm)
                             }
                             Quantity::Current => {
-                                (b"CURRENT", b"OFFS MA", cal.zero_ua, cal.current_ppm)
+                                (b"CURRENT", b"OFFSET MA", cal.zero_ua, cal.current_ppm)
                             }
                         };
                     card(lcd, 4, y0, 315, y0 + 82, label, color).await;
@@ -3444,22 +3473,22 @@ impl Ui {
             // through the shunt/traces drops the sensed bus voltage.
             let (title, detail, note): (&[u8], &[u8], &[u8]) = match (voltage, zero) {
                 (true, true) => (
-                    b"V 1/2 OFFSET",
+                    b"VOLTAGE 1/2 OFFSET",
                     b"SHORT INPUT  EXT PWR",
                     b"POWER THE METER FROM ITS OWN USB-C PORT",
                 ),
                 (true, false) => (
-                    b"V 2/2 GAIN",
+                    b"VOLTAGE 2/2 GAIN",
                     b"ENTER METER VOLTS",
                     b"4V OR MORE  LOAD UNDER 0.1A",
                 ),
                 (false, true) => (
-                    b"A 1/2 OFFSET",
+                    b"CURRENT 1/2 OFFSET",
                     b"UNPLUG LOAD KEEP PWR",
                     b"INPUT AT ITS USUAL VOLTAGE  NO LOAD",
                 ),
                 (false, false) => (
-                    b"A 2/2 GAIN",
+                    b"CURRENT 2/2 GAIN",
                     b"STEADY LOAD: METER A",
                     b"0.5A OR MORE",
                 ),
@@ -3940,7 +3969,8 @@ impl Ui {
             // kws-x1 HIDES the sink pages in passthrough (the meter never
             // negotiates); fnb58's flat screen list shows the notice.
             text(lcd, 35, 100, b"PASSTHROUGH: SINK OFF", 2, GRAY).await;
-            text(lcd, 100, 130, passthrough_note(), 1, GRAY).await;
+            let note = passthrough_note();
+            text(lcd, 160 - note.len() as u16 * 3, 130, note, 1, GRAY).await;
             self.draw_hint(lcd).await;
             return;
         }
@@ -4155,7 +4185,8 @@ impl Ui {
                 self.cable_ident = None;
                 lcd.fill_window(0, 32, 319, 210, BLACK).await;
                 text(lcd, 35, 100, b"PASSTHROUGH: SINK OFF", 2, GRAY).await;
-                text(lcd, 100, 130, passthrough_note(), 1, GRAY).await;
+                let note = passthrough_note();
+                text(lcd, 160 - note.len() as u16 * 3, 130, note, 1, GRAY).await;
                 self.draw_hint(lcd).await;
             }
             return;
@@ -4261,7 +4292,7 @@ impl Ui {
                     text(lcd, 76, 122, b"REBOOT: CHARGER+DEVICE", 1, GRAY).await;
                 } else {
                     text(lcd, 84, 92, b"PASSTHROUGH OFF", 2, GRAY).await;
-                    text(lcd, 76, 122, b"SET: PD PASS ON", 1, GRAY).await;
+                    text(lcd, 79, 122, b"SETTINGS: PD PASSTHROUGH ON", 1, GRAY).await;
                 }
                 self.draw_hint(lcd).await;
             }

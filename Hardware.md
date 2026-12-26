@@ -276,10 +276,12 @@ stay **unverified**.
 The bootloader shows a banner and beeps once; the app's boot beeps differ by
 mode (console 500 Hz, PC link 700 Hz).
 
-Navigation: LEFT/RIGHT walk the screen cycle (OVERVIEW, TRIGGER, ENERGY, REC,
-GRAPH, PD SNIFF, CABLE, RIPPLE, SET, CAL); OK opens a screen's focus or menu;
-BACK steps back out. The bottom hint row always shows what the buttons do on
-the current screen. Every press clicks unless BUTTON TONE is off.
+Navigation: LEFT/RIGHT walk the screen cycle (OVERVIEW, TRIGGER, ENERGY,
+RECORDER, GRAPH, PD SNIFFER, CABLE, RIPPLE, SETTINGS, CALIBRATION); OK opens a
+screen's focus or menu; BACK steps back out. The bottom hint row always shows
+what the buttons do on the current screen. On SETTINGS, while no row is
+selected, its right end shows the MCU's internal die temperature (mean of 8
+readings, once a second). Every press clicks unless BUTTON TONE is off.
 
 **Screen orientation**: the KXTJ3 decides between the normal and the
 180°-rotated panel from the **sign of its X axis**, absolutely (upright x ≈
@@ -288,14 +290,14 @@ current orientation; the boot orientation is applied before the first frame.
 
 **Backlight**: PB3 runs as TMR2 CH2 PWM at 20 kHz. After the DIM IDLE time
 without a button press (default 1 min) the backlight dims to 20 %, or turns fully
-off with SET: IDLE SCREEN = OFF (default 20%). A press on a dimmed screen
+off with SETTINGS: IDLE SCREEN = OFF (default 20%). A press on a dimmed screen
 restores it and acts as usual; on a dark screen the first press only wakes it.
 Only the backlight stops: the meter, the recorder, PD and the triggers keep
 running, so **the output can still carry up to 20 V while the screen is dark**.
 PC-link mode dims the same way. Log: `[bl] dim 20%`, `[bl] off`, `[bl] wake`,
 `[bl] wake (button)` (from dark).
 
-**Wake on motion** (SET: MOTION WAKE, default ON): moving or knocking the tester
+**Wake on motion** (SETTINGS: MOTION WAKE, default ON): moving or knocking the tester
 also restores a dimmed or dark screen and restarts the DIM IDLE time. The 200 ms
 accelerometer poll checks two things while the screen is dimmed: the KXTJ3's
 wake-up engine (100 Hz, a change of ~0.5 g between samples, latched in
@@ -443,7 +445,7 @@ PD:
   the release) was gone within a second. With r323 Rd stayed on
   and VBUS went all the same, four of four, 210-390 ms after the detection: the
   charger cuts it, no firmware can keep it. Two Rd cannot
-  read that low, so now Rd stays on without a probe, PD SNIFF shows **FLIP
+  read that low, so now Rd stays on without a probe, PD SNIFFER shows **FLIP
   PLUG**, and the log says `low load, Rd stays st0=`, then `VBUS lost|stays
   <mv> t=<ms>`.
 - **Started with a flipped plug, no PC** (r324): the charger is off, so only a
@@ -472,7 +474,7 @@ PD:
   with traffic on the line; the r320 bench log shows 4.7-5.5 ms). No device
   Rd: Rd goes back on and the listener continues. Only after a device's message, an open CC with VBUS above 5.5 V
   keeps Rd off for 400 ms, so the charger ends the old contract.
-- **PD SNIFF** shows the messages, the offer heard before the switch included.
+- **PD SNIFFER** shows the messages, the offer heard before the switch included.
   PROFILES and CABLE show **PASSTHROUGH: SINK OFF**. PD requests (pages and
   console) are refused, never queued. Once the device talks PD (or VBUS was
   already raised) the D+/D- triggers answer **PD BUSY**, and one already running
@@ -507,11 +509,11 @@ PD:
   the receiver, e.g. `Hard Reset on the line`.
 
 **Forced at boot.** Some chargers may not attach with the meter's Rd in
-parallel with the device's; for those the SET screen's **PD PASS** row selects
+parallel with the device's; for those the SETTINGS screen's **PD PASSTHROUGH** row selects
 kws-x1's receive-only passthrough sniffer for the next boot: the meter releases
 its CC pull-downs (Rd), listens
 on the CC line it shares with the downstream device without ever transmitting
-or acknowledging, and the **PD SNIFF** screen shows the last seven messages
+or acknowledging, and the **PD SNIFFER** screen shows the last seven messages
 (head `SNIFF CC<n> RP<level> M:<count>`). Bench-verified with a charger and a
 downstream PD sink (9/15/20 V contracts heard).
 
@@ -528,7 +530,7 @@ downstream PD sink (9/15/20 V contracts heard).
 - Holding **BACK** at plug-in skips passthrough for that boot.
 - A runtime error parks the sniffer with Rd still off: **SNIFFER STOPPED -
   REBOOT**. The meter and accelerometer keep running.
-- Console `pp` toggles PD PASS.
+- Console `pp` toggles PD PASSTHROUGH.
 - **Known limit:** on external power with the charger attached at boot and no
   device, the FUSB302's power-on Rd has already made the charger turn VBUS on,
   which looks exactly like charger-only power, so the boot falls back to the
@@ -632,7 +634,7 @@ Positive readings run V_IN to V_OUT (`POSITIVE_IS_RIGHT` in
 `settings-core/src/flow.rs`; bench-verified). The meter is polled on a 200 ms clock (not per loop pass) so
 heavy screens cannot starve it.
 
-**Calibration (CAL screen)**: the landing card shows the applied offsets and
+**Calibration (CALIBRATION screen)**: the landing card shows the applied offsets and
 gains with the live reading. OK picks a page:
 
 - **VOLTAGE**: short the input, OK takes the offset (RIGHT skips it and keeps
@@ -689,7 +691,7 @@ has room (an erase happens once per ~10,240 records, never during a save). The
 settings word: idle-dim minutes in bits 6..0 (0/1/2/5/10), the idle screen
 **off** flag in bit 7 (zero = 20 %; firmware before r340 skips the dim time of a
 record with it set and keeps an earlier one), energy-save index in bits 10..8,
-PD PASS in bit 11, REC interval index in bits 14..12, the
+PD PASSTHROUGH in bit 11, REC interval index in bits 14..12, the
 button-click **mute** flag in bit 15 (zero = click on, so old records keep the
 click), the one-shot boot target in bits 16..29, and the motion-wake **off**
 flag in bit 30 (zero = on). Calibration fields ride
@@ -701,9 +703,9 @@ records). The ENERGY SAVE setting picks the checkpoint interval: OFF (RAM only)
 or 5/10/30/60 s. The ENERGY screen shows CHARGE (Ah), ENERGY (Wh) and TIME; OK
 resets them.
 
-**Offline recorder (REC screen)**: calibrated V/I samples, 4 bytes each (u16
+**Offline recorder (RECORDER screen)**: calibrated V/I samples, 4 bytes each (u16
 mV, u16 mA, little-endian), 1024 per sector: ~4.17 M samples (~48 days at
-1 s). The interval (SET: REC INT, 1-2-3-5-10-20-30-60 s) is captured at START;
+1 s). The interval (SETTINGS: RECORD INTERVAL, 1-2-3-5-10-20-30-60 s) is captured at START;
 RESUME keeps the log's own interval, so a log is single-interval. A log
 interrupted by power loss (no `FEND` mark in the meta) resumes automatically at
 boot; the write position is recovered by a binary search over sector
@@ -755,7 +757,7 @@ panic.
 | `Fd` | toggle the FCP/SCP D+ level (0.6 V / 2.8 V) |
 | `af` `ad` `ap` | AFC diagnostics: handshake commit, direct entry, ping-width sweep |
 | `c` | applied calibration and raw meter registers |
-| `pp` | toggle PD PASS (saved) |
+| `pp` | toggle PD PASSTHROUGH (saved) |
 | `bt` | toggle the button click (saved) |
 | `b` | toggle the idle screen now (20 % or off, as IDLE SCREEN is set) |
 | `a`, `rs`, `r2`, `m` | ADC pin scan, ripple DMA burst checks, DMA engine test |
@@ -803,7 +805,8 @@ python tools/fnb58-shot.py COM6 out.png    # pip install pyserial
 
 Navigate first (buttons, or console `x` / `T<n>`). A PD exchange in flight
 refuses the shot (`[shot] refused: pd busy`). The tool carries its own copy of
-the 5×7 font; keep it in sync with `lcd.rs` when glyphs are added.
+the 5×7 font (printable ASCII and the degree sign); keep it in sync with
+`lcd.rs` when glyphs are added.
 
 The README's screenshots are rendered without hardware by `tools/docs-shots`,
 which compiles the firmware's real `ui.rs` against a recording fake of the LCD
@@ -823,7 +826,7 @@ python tools/make-bin-dev.py  # Windows-native twin for test builds: fnb58-{bl,a
 `build.rs` needs the Arm GNU toolchain and the ArteryTek AT32F403A/407
 firmware library for the vendor C USB stack (`ARM_GCC_BIN`, `AT32_FW_LIB`;
 fallbacks `../armgcc` and a sibling `AT32F403A_407_Firmware_Library`). The HAL
-is a git dependency pinned to a revision. The build tag shown on the SET screen
+is a git dependency pinned to a revision. The build tag shown on the SETTINGS screen
 is `BUILD` in `firmware/src/main.rs`. GitHub Actions builds every push and
 uploads the bins and ELFs as an artifact.
 

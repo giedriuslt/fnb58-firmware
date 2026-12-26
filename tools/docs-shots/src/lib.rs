@@ -343,8 +343,22 @@ pub mod lcd {
         let src = include_str!("../../../firmware/src/lcd.rs");
         let head = "const FONT_CHARS: &[u8] = b\"";
         let a = src.find(head).expect("FONT_CHARS") + head.len();
-        let b = a + src[a..].find("\";").expect("FONT_CHARS end");
-        let chars: Vec<u8> = src[a..b].bytes().collect();
+        let b = a + src[a..].find("\";\n").expect("FONT_CHARS end");
+        // The literal's escapes: \", \\ and \xNN.
+        let mut chars = Vec::new();
+        let mut raw = src[a..b].bytes();
+        while let Some(c) = raw.next() {
+            chars.push(match c {
+                b'\\' => match raw.next().expect("escape") {
+                    b'x' => {
+                        let mut digit = || (raw.next().expect("hex") as char).to_digit(16).unwrap() as u8;
+                        digit() << 4 | digit()
+                    }
+                    plain => plain,
+                },
+                _ => c,
+            });
+        }
 
         // Skip the type ([[u8; 5]; N]) up to the initializer's "= ["; the
         // rows follow, one per line, each "[0x.., 0x.., 0x.., 0x.., 0x..]".

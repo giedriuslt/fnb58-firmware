@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r342",
+    None => b"r343",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -954,6 +954,8 @@ async fn main(spawner: Spawner) {
     // r333: the pose when the screen dimmed (None = bright, or motion wake
     // off); the accelerometer poll wakes the screen when it changes.
     let mut dim_pose: Option<kxtj3::Gravity> = None;
+    // r343: when idle SETTINGS last read its temperature (None = elsewhere).
+    let mut temp_read_ms: Option<u32> = None;
     // Held-button bitmask for the PD session's stop gate (persists across
     // loop iterations; r114 reset it every pass, breaking BACK-stop).
     let mut held: u8 = 0;
@@ -1149,6 +1151,18 @@ async fn main(spawner: Spawner) {
         // blocks; the save on OK does its own bounded blocking).
         if ui.screen == Screen::Settings && !pd_task::BUSY.load(Ordering::Relaxed) {
             ui.draw_settings(&mut lcd).await;
+        }
+        // r343: its footer's temperature, at once on entry, then every second.
+        if ui.screen != Screen::Settings || ui.set_mode != ui::SetMode::Idle {
+            temp_read_ms = None;
+        } else if !pc_link
+            && !pd_task::BUSY.load(Ordering::Relaxed)
+            && temp_read_ms.is_none_or(|at| now_ms.wrapping_sub(at) >= 1_000)
+        {
+            temp_read_ms = Some(now_ms);
+            if let Some(deci) = adc::read_temp_deci_mean() {
+                ui.set_temperature(&mut lcd, deci).await;
+            }
         }
 
         // r221: the calibration screen — same gate (the body redraws on

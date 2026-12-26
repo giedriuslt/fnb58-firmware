@@ -324,10 +324,16 @@ fn main() {
         });
     }
 
-    // 11. SET: the stored settings, with the firmware's build tag.
-    shoot(&out, "11-settings", &mut ui, Screen::Settings, |ui, lcd| block_on(ui.draw_settings(lcd)));
+    // 11. SETTINGS: the stored settings, with the firmware's build tag and the
+    // temperature.
+    shoot(&out, "11-settings", &mut ui, Screen::Settings, |ui, lcd| {
+        block_on(async {
+            ui.draw_settings(lcd).await;
+            ui.set_temperature(lcd, 314).await;
+        })
+    });
 
-    // 12. CAL: the calibration landing page.
+    // 12. CALIBRATION: the calibration landing page.
     meter(5_103, 0);
     shoot(&out, "12-cal", &mut ui, Screen::Cal, |ui, lcd| block_on(ui.draw_cal(lcd)));
 

@@ -1,4 +1,4 @@
-//! r335: the SET screen redraws in place (the trigger pages' rule, see
+//! r335: the SETTINGS screen redraws in place (the trigger pages' rule, see
 //! flicker.rs): after any press the panel shows exactly what a fresh paint
 //! shows, and nothing is cleared and drawn again on the way.
 use docs_shots::block_on;
@@ -31,11 +31,7 @@ fn check(ui: &mut Ui, lcd: &mut Lcd, what: &str) -> usize {
     if let Some(i) = (30 * 320..lcd.fb.len()).find(|&i| lcd.fb[i] != fresh.fb[i]) {
         panic!("{what}: stale pixel at {},{}", i % 320, i / 320);
     }
-    // The body's glyphs only: the font has no J for the hint's "LR:ADJ".
-    let mut body = Lcd::new();
-    ui.force_repaint();
-    block_on(ui.draw_settings(&mut body));
-    let stats = body.reset_stats();
+    let stats = fresh.reset_stats();
     assert!(stats.unknown_glyphs.is_empty(), "{what}: {:?}", stats.unknown_glyphs);
     assert_eq!(stats.oob_pixels, 0, "{what}: {:?}", stats.first_oob);
     blink
@@ -72,5 +68,14 @@ fn settings_redraw_in_place() {
     }
     ui.set_mode = SetMode::Idle;
     worst = worst.max(check(&mut ui, &mut lcd, "cursor off"));
+    // The footer's temperature: every length, and gone outside Idle.
+    for deci in [314, 9, -4, -105, 1002, 87] {
+        block_on(ui.set_temperature(&mut lcd, deci));
+        worst = worst.max(check(&mut ui, &mut lcd, &format!("temperature {deci}")));
+    }
+    for mode in [SetMode::Row, SetMode::Edit, SetMode::Idle] {
+        ui.set_mode = mode;
+        worst = worst.max(check(&mut ui, &mut lcd, "temperature, mode"));
+    }
     println!("SET: at most {worst} px blink");
 }

@@ -42,8 +42,9 @@ scriptable USB console.
 
 - **PD passthrough sniffer**: sits between a charger and a device without
   transmitting and shows their negotiation live. Switches on by itself when a
-  device talks PD to the charger (SET > PD PASS forces it at boot). OVERVIEW then shows
-  the device's contract, and TRIGGER is disabled until it is unplugged.
+  device talks PD to the charger (SETTINGS > PD PASSTHROUGH forces it at boot).
+  OVERVIEW then shows the device's contract, and TRIGGER is disabled until it is
+  unplugged.
 - **Cable e-marker read** (identity, speed, current rating, alt modes).
   The read needs the cable plugged in so it talks on the tester's CC1. If
   it doesn't, the CABLE screen shows TURN CABLE OVER: flip the plug at the
@@ -126,8 +127,8 @@ Rendered from the firmware's real UI code with realistic bench data (see
 | BACK | step back out |
 
 The bottom row of every screen shows what the buttons do there. Main screens:
-OVERVIEW → TRIGGER → ENERGY → REC → GRAPH → PD SNIFF → CABLE → RIPPLE → SET →
-CAL. Each trigger protocol's page opens from TRIGGER.
+OVERVIEW → TRIGGER → ENERGY → RECORDER → GRAPH → PD SNIFFER → CABLE → RIPPLE →
+SETTINGS → CALIBRATION. Each trigger protocol's page opens from TRIGGER.
 
 | Hold while plugging in | Starts |
 |---|---|

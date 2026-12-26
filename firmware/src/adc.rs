@@ -346,3 +346,13 @@ pub fn read_temp_deci() -> Option<i32> {
     let t_milli: i64 = (vsense_uv as i64 - 1_280_000) * 1000 / 4260 + 25_000;
     Some((t_milli / 100) as i32)
 }
+
+/// r343: the mean of eight readings, for the screen: one count is about
+/// 0.2 C, so single readings jitter. About 0.4 ms. None = a read failed.
+pub fn read_temp_deci_mean() -> Option<i32> {
+    let mut sum = 0;
+    for _ in 0..8 {
+        sum += read_temp_deci()?;
+    }
+    Some(sum / 8)
+}

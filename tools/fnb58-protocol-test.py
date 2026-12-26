@@ -332,7 +332,7 @@ RESET = "reset"              # the tester restarted or left the USB
 COMMON = [
     (r"\[qc\] blocked vbus=.*pd_idle=0", BROKEN, "a PD contract or a PD device blocks the D+/D- triggers"),
     (r"\[qc\] blocked vbus=", BROKEN, "VBUS was not at 5 V"),
-    (r"\[pd\] refused: passthrough", BROKEN, "PD passthrough is on (SET > PD PASS)"),
+    (r"\[pd\] refused: passthrough", BROKEN, "PD passthrough is on (SETTINGS > PD PASSTHROUGH)"),
     (r"\[qc\] .*fail (NODCP|NOENTRY)", ABSENT, "no Quick Charge entry: D- never answered"),
 ]
 FOLLOW = r"follow: output followed( late)?$"
