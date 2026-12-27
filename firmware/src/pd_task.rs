@@ -1189,13 +1189,16 @@ fn reboot_now() -> ! {
 
 // r233: the passthrough publish — the SNIFF screen's head line ("SNIFF
 // CC1 RP3.0A M:9") and the message rows (pd_protocol's describe() renders
-// each entry to 24 chars), plus the message count the screen's redraw
-// gate watches. All behind embassy mutexes (the pd_task writes, the UI
-// reads).
+// each entry to 24 chars). The pd_task writes, the UI reads.
 pub static SNIFF_HEAD: Mutex<CriticalSectionRawMutex, [u8; 24]> = Mutex::new([0u8; 24]);
-pub static SNIFF_ROWS: Mutex<CriticalSectionRawMutex, [[u8; 24]; 7]> =
-    Mutex::new([[0u8; 24]; 7]);
-pub static SNIFF_MESSAGES: AtomicU16 = AtomicU16::new(0);
+/// r349: the rows of the newest 64 messages and their count (seven rows and a
+/// u16 before), for the screen's scrolling.
+pub static SNIFF_HISTORY: embassy_sync::blocking_mutex::Mutex<
+    CriticalSectionRawMutex,
+    RefCell<trigger_core::sniff_history::History>,
+> = embassy_sync::blocking_mutex::Mutex::new(RefCell::new(
+    trigger_core::sniff_history::History::new(),
+));
 
 /// The Rp label bytes (kws-x1's pd.rs head).
 fn rp_label(rp: Option<pd_protocol::pd_sniff::Rp>) -> &'static [u8] {
@@ -1209,11 +1212,8 @@ fn rp_label(rp: Option<pd_protocol::pd_sniff::Rp>) -> &'static [u8] {
 
 /// Render + publish the sniff state (the head and the message rows,
 /// oldest first).
-async fn publish_sniff(
-    log: &pd_protocol::pd_sniff::Log,
-    cc: Option<u8>,
-    rp: Option<pd_protocol::pd_sniff::Rp>,
-) {
+async fn publish_sniff(state: &SniffState, cc: Option<u8>) {
+    let log = &state.log;
     let mut head = [0u8; 24];
     let mut n = 0;
     n = push_bytes(&mut head, n, b"SNIFF CC");
@@ -1225,22 +1225,19 @@ async fn publish_sniff(
             n = push_byte(&mut head, n, b'-');
         }
     }
-    n = push_bytes(&mut head, n, rp_label(rp));
+    n = push_bytes(&mut head, n, rp_label(state.rp));
     n = push_bytes(&mut head, n, b" M:");
     n = crate::push_dec(&mut head, n, log.messages.min(9999));
     head[n] = 0;
-    let mut rows = [[0u8; 24]; 7];
+    let mut rows = [[0u8; 24]; pd_protocol::pd_sniff::LOG_LEN];
     let len = log.entries().len();
-    let skip = len.saturating_sub(7);
-    for (i, entry) in log.entries().enumerate() {
-        if i < skip {
-            continue;
-        }
-        rows[i - skip] = pd_protocol::pd_sniff::describe(entry);
+    for (row, entry) in rows.iter_mut().zip(log.entries()) {
+        *row = pd_protocol::pd_sniff::describe(entry);
     }
     *SNIFF_HEAD.lock().await = head;
-    *SNIFF_ROWS.lock().await = rows;
-    SNIFF_MESSAGES.store(log.messages.min(u16::MAX as u32) as u16, Ordering::Relaxed);
+    SNIFF_HISTORY.lock(|history| {
+        history.borrow_mut().publish(state.id, log.messages, &rows[..len]);
+    });
 }
 
 /// The PPS heuristic (kws-x1's uncaptured_request): a Request seen before
@@ -1469,6 +1466,8 @@ fn log_start_failure<E>(failure: &fusb302_pd::sniffer::StartFailure<E>) {
 /// r319: what the sniffer heard, for the SNIFF screen (split out of sniff()
 /// so the boot listener records into it before it hands over).
 struct SniffState {
+    /// r349: tells the screen's history one log from the next.
+    id: u32,
     log: pd_protocol::pd_sniff::Log,
     /// The newest offer: Requests decode against it.
     caps: [u32; 7],
@@ -1482,8 +1481,10 @@ struct SniffState {
 }
 
 impl SniffState {
-    const fn new() -> Self {
+    fn new() -> Self {
+        static LOGS: AtomicU32 = AtomicU32::new(0);
         Self {
+            id: LOGS.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
             log: pd_protocol::pd_sniff::Log::new(),
             caps: [0; 7],
             caps_n: 0,
@@ -1584,7 +1585,7 @@ async fn sniff_loop(
     const SNIFF_FULL_POLL: embassy_time::Duration = embassy_time::Duration::from_millis(10);
     let cc = Some(sniffer.selected());
     publish_device(state.contract.current());
-    publish_sniff(&state.log, cc, state.rp).await;
+    publish_sniff(state, cc).await;
     let mut departure = fusb302_pd::pd_sniff::Departure::new();
     let mut next_check =
         embassy_time::Instant::now() + embassy_time::Duration::from_secs(1);
@@ -1682,7 +1683,7 @@ async fn sniff_loop(
             return SniffEnd::NoPower;
         }
         if changed {
-            publish_sniff(&state.log, cc, state.rp).await;
+            publish_sniff(state, cc).await;
         }
     }
 }

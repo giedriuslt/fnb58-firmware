@@ -487,6 +487,11 @@ PD:
   Rd: Rd goes back on and the listener continues. Only after a device's message, an open CC with VBUS above 5.5 V
   keeps Rd off for 400 ms, so the charger ends the old contract.
 - **PD SNIFFER** shows the messages, the offer heard before the switch included.
+  The newest seven are on screen, the newest 64 are kept (r349): with more than
+  seven, OK starts scrolling, LEFT goes to older and RIGHT to newer messages (held:
+  ten a second), OK or BACK returns to the live list. New messages do not move a
+  scrolled view; its place is shown as `12-18/27`. The device or the charger
+  leaving ends the scrolling.
   PROFILES and CABLE show **PASSTHROUGH: SINK OFF**. PD requests (pages and
   console) are refused, never queued. Once the device talks PD (or VBUS was
   already raised) the D+/D- triggers answer **PD BUSY**, and one already running
@@ -525,7 +530,8 @@ parallel with the device's; for those the SETTINGS screen's **PD PASSTHROUGH** r
 kws-x1's receive-only passthrough sniffer for the next boot: the meter releases
 its CC pull-downs (Rd), listens
 on the CC line it shares with the downstream device without ever transmitting
-or acknowledging, and the **PD SNIFFER** screen shows the last seven messages
+or acknowledging, and the **PD SNIFFER** screen shows the messages (the last
+seven, OK scrolls back)
 (head `SNIFF CC<n> RP<level> M:<count>`). Bench-verified with a charger and a
 downstream PD sink (9/15/20 V contracts heard).
 

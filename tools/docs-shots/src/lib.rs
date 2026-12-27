@@ -666,9 +666,9 @@ pub mod pd_task {
         SNIFFING.load(Ordering::Relaxed) || SNIFF_WAITING.load(Ordering::Relaxed) != 0
     }
 
-    pub static SNIFF_MESSAGES: AtomicU16 = AtomicU16::new(0);
     pub static SNIFF_HEAD: AMutex<CriticalSectionRawMutex, [u8; 24]> = AMutex::new([0; 24]);
-    pub static SNIFF_ROWS: AMutex<CriticalSectionRawMutex, [[u8; 24]; 7]> = AMutex::new([[0; 24]; 7]);
+    pub static SNIFF_HISTORY: BMutex<CriticalSectionRawMutex, RefCell<trigger_core::sniff_history::History>> =
+        BMutex::new(RefCell::new(trigger_core::sniff_history::History::new()));
 
     pub static CABLE_SECTION: AtomicU8 = AtomicU8::new(0);
 

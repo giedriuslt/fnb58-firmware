@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r348",
+    None => b"r349",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -1352,6 +1352,7 @@ async fn main(spawner: Spawner) {
                     Screen::Ufcs => {
                         qc_task::cycle_ufcs_target(dir);
                     }
+                    Screen::Sniff => ui.sniff_step(dir),
                     _ => {
                         qc_task::cycle_scp_target(dir);
                     }
@@ -1794,6 +1795,16 @@ async fn main(spawner: Spawner) {
                         n2 = push_byte(&mut d, n2, b);
                     }
                     sender.push(&d[..n2]);
+                }
+                Press::SniffScroll(dir) => {
+                    // r349: one message per press, ten a second while held.
+                    ui.sniff_step(dir);
+                    step_repeat = Some((
+                        if dir > 0 { 1u8 << buttons::RIGHT } else { 1u8 << buttons::LEFT },
+                        dir,
+                        ui.screen,
+                        now_ms.wrapping_add(500),
+                    ));
                 }
                 Press::CablePage(dir) => {
                     // r238: the cable page's section flip. The

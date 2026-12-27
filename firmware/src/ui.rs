@@ -246,6 +246,8 @@ pub enum Press {
     RecRun(usize),
     /// r261: the AVS page's voltage editor (one press = 100 mV).
     AvsVolts(i16),
+    /// r349: the sniffer's messages, one row older (-1) or newer (1).
+    SniffScroll(i16),
 }
 
 /// r199: what LEFT/RIGHT adjust on the open ripple screen, in OK's order
@@ -487,8 +489,13 @@ pub struct Ui {
     /// the PROFILES preview on its row (0 = none).
     pub profiles_boot_mv: u16,
     pub profiles_sel: usize,
-    /// r233: the sniff body's identity (the message count).
-    sniff_drawn: u16,
+    /// r233: the sniff body's identity (the message count; r349: u32, and the
+    /// view's top row).
+    sniff_drawn: (u32, Option<u32>),
+    /// r349: scrolling through the sniffer's messages: the top row's message
+    /// (None = the newest ones), and the log it was opened on.
+    sniff_top: Option<u32>,
+    sniff_log: u32,
     /// r343: the MCU's temperature in whole degrees C (SETTINGS' footer;
     /// None = not read yet).
     pub temp_c: Option<i32>,
@@ -724,6 +731,17 @@ async fn card(lcd: &mut Lcd, x0: u16, y0: u16, x1: u16, y1: u16, label: &[u8], c
     let lx = x0 + 8;
     lcd.fill_window(lx - 3, y0, lx + lw + 2, y0, BLACK).await;
     text(lcd, lx, y0 - 3, label, 1, color).await;
+}
+
+/// r349: the sniff body's identities: the message count with this bit when the
+/// sniffer stopped, the notices from `NOTICE` on.
+const STOPPED: u32 = 1 << 30;
+const NOTICE: u32 = 1 << 31;
+
+/// r349: the running sniffer heard more messages than one screen shows.
+fn sniff_scrollable() -> bool {
+    crate::pd_task::SNIFFING.load(core::sync::atomic::Ordering::Relaxed)
+        && crate::pd_task::SNIFF_HISTORY.lock(|history| history.borrow().scrollable())
 }
 
 /// r331: one word per field of a trigger page; word 0 is the page and its
@@ -992,7 +1010,9 @@ impl Ui {
             profiles_edit: false,
             profiles_boot_mv: 0,
             profiles_sel: 0,
-            sniff_drawn: u16::MAX,
+            sniff_drawn: (u32::MAX, None),
+            sniff_top: None,
+            sniff_log: 0,
             temp_c: None,
             flip_drawn: false,
             locked: false,
@@ -1311,6 +1331,29 @@ impl Ui {
                 _ => {}
             }
         }
+        // r349: the sniffer's messages: OK opens the scrolling at the newest
+        // ones (only when there are more than one screen of them), LEFT goes to
+        // older and RIGHT to newer ones, OK or BACK returns to the live list.
+        if self.screen == Screen::Sniff {
+            match i {
+                buttons::OK | buttons::BACK if self.sniff_top.is_some() => {
+                    self.sniff_top = None;
+                    return Press::Hint;
+                }
+                buttons::OK if sniff_scrollable() => {
+                    (self.sniff_top, self.sniff_log) =
+                        crate::pd_task::SNIFF_HISTORY.lock(|history| {
+                            let history = history.borrow();
+                            (Some(history.newest()), history.log())
+                        });
+                    return Press::Hint;
+                }
+                buttons::LEFT | buttons::RIGHT if self.sniff_top.is_some() => {
+                    return Press::SniffScroll(if i == buttons::RIGHT { 1 } else { -1 });
+                }
+                _ => {}
+            }
+        }
         // r239: the REC screen (kws-x1's OK-gated rows): OK opens the
         // action menu (START / STOP / RESUME / CLEAR by state), inside
         // it LEFT/RIGHT move the cursor, OK executes, BACK steps out.
@@ -1573,7 +1616,7 @@ impl Ui {
         self.graph_drawn = (None, self.graph_trace, self.graph_window, self.graph_focus);
         // r233: the sniff body too (the message list re-arms on a forced
         // repaint).
-        self.sniff_drawn = u16::MAX;
+        self.sniff_drawn = (u32::MAX, None);
         // r238: the cable page's two gates too.
         self.cable_notice = false;
         self.cable_ident = None;
@@ -1751,6 +1794,10 @@ impl Ui {
             self.cable_browse = false;
             crate::pd_task::CABLE_SECTION.store(0, core::sync::atomic::Ordering::Relaxed);
         }
+        // r349: the sniffer opens on its newest messages.
+        if screen != Screen::Sniff {
+            self.sniff_top = None;
+        }
         // r239: the REC action menu closes on leaving too.
         if screen != Screen::Rec {
             self.rec_menu = false;
@@ -1883,8 +1930,11 @@ impl Ui {
             // energy-reset precedent).
             Screen::Cable if self.cable_browse => b"LR:PAGE OK:ASK BK:X",
             Screen::Cable => b"OK:SECTIONS",
-            // r233: the sniff screen's scroll hint.
-            Screen::Sniff => b"OK:SCROLL",
+            // r233: the sniff screen's scroll hint. r349: it scrolls now, and
+            // the hint shows only when there is something to scroll.
+            Screen::Sniff if self.sniff_top.is_some() => b"LR:SCROLL OK:LIVE BK:X",
+            Screen::Sniff if sniff_scrollable() => b"OK:SCROLL",
+            Screen::Sniff => b"< > SCRN",
             // r227: the graph's focus model (kws-x1's hints; no hold-OK
             // reset — the history is RAM-only and clears on reboot).
             Screen::Graph => match self.graph_focus {
@@ -4245,39 +4295,55 @@ impl Ui {
         self.draw_hint(lcd).await;
     }
 
+    /// r349: scroll the sniffer's messages by one row (1 = newer).
+    pub fn sniff_step(&mut self, dir: i16) {
+        self.sniff_top = self.sniff_top.map(|top| {
+            crate::pd_task::SNIFF_HISTORY
+                .lock(|history| history.borrow().step(top, i32::from(dir)))
+        });
+    }
+
     /// r233: the PD SNIFF screen — kws-x1's PD Sniff: the head line
     /// (the CC pin, the charger's Rp advertisement and the message
     /// count) and the heard messages, oldest first, via the vendored
     /// describe(). Without the passthrough setting: the notice.
-    /// Redraws on the published message count.
+    /// Redraws on the published message count. r349: while scrolling, the rows
+    /// stay on the chosen messages and are drawn over in place.
     pub async fn draw_sniff(&mut self, lcd: &mut Lcd) {
         use core::sync::atomic::Ordering;
+        // One consistent copy; the lock is not held across the draw (r268).
+        let view = crate::pd_task::SNIFF_HISTORY
+            .lock(|history| history.borrow().view(self.sniff_top));
+        // The device left, or another one's log began.
+        if !crate::pd_task::SNIFFING.load(Ordering::Relaxed) || view.log != self.sniff_log {
+            self.sniff_top = None;
+        }
         if !crate::pd_task::SNIFFING.load(Ordering::Relaxed) {
             // The notice is static: draw it once (the r230b flicker
             // class — an ungated redraw per tick strobes the screen).
             // r264: gated on the running sniffer; the notice tags sit
-            // above the message tags (<= 999) so a sniffer that starts
+            // above the message tags so a sniffer that starts
             // while this screen is up still redraws. Stored ON but not
             // running: a pending reboot or the sink fallback (no
             // downstream device at boot, or BACK held).
             let stored = crate::settings::passthrough();
-            // r267: waiting for a source/device with Rd off (0xFFFB/C).
+            // r267: waiting for a source/device with Rd off (NOTICE + 2/3).
             let waiting = crate::pd_task::SNIFF_WAITING.load(Ordering::Relaxed);
-            // r319: the boot listener switches over by itself (0xFFFA).
+            // r319: the boot listener switches over by itself (NOTICE + 1).
             let auto = waiting == 0
                 && crate::pd_task::LISTENING.load(Ordering::Relaxed);
-            // r323: the device's plug is the other way round (0xFFF9).
+            // r323: the device's plug is the other way round (NOTICE).
             let flip = auto && crate::pd_task::FLIP_PLUG.load(Ordering::Relaxed);
             let tag = match waiting {
-                0 if flip => 0xFFF9,
-                0 if auto => 0xFFFA,
-                0 if stored => 0xFFFD,
-                0 => 0xFFFE,
-                crate::pd_task::WAIT_NO_SOURCE => 0xFFFC,
-                _ => 0xFFFB,
+                0 if flip => NOTICE,
+                0 if auto => NOTICE + 1,
+                0 if stored => NOTICE + 4,
+                0 => NOTICE + 5,
+                crate::pd_task::WAIT_NO_SOURCE => NOTICE + 3,
+                _ => NOTICE + 2,
             };
-            if self.sniff_drawn != tag {
-                self.sniff_drawn = tag;
+            if self.sniff_drawn != (tag, None) {
+                self.sniff_drawn = (tag, None);
                 lcd.fill_window(0, 32, 319, 210, BLACK).await;
                 if waiting == crate::pd_task::WAIT_NO_SOURCE {
                     text(lcd, 60, 92, b"SNIFF WAIT SOURCE", 2, YELLOW).await;
@@ -4302,16 +4368,30 @@ impl Ui {
             }
             return;
         }
-        let m = crate::pd_task::SNIFF_MESSAGES.load(Ordering::Relaxed);
+        // The log ended under a scrolled view: show the newest instead.
+        let view = if self.sniff_top.is_none() {
+            crate::pd_task::SNIFF_HISTORY.lock(|history| history.borrow().view(None))
+        } else {
+            view
+        };
+        let m = view.messages;
         // r265: a sniffer that stopped on an error keeps its log but says
-        // so (bit 15 of the tag: still below the notice tags).
+        // so (its bit in the tag: still below the notice tags). r349: up to
+        // r348 the count stopped at 999, and the list with it.
         let stopped = crate::pd_task::SNIFF_STOPPED.load(Ordering::Relaxed);
-        let tag = m.min(999) | if stopped { 0x8000 } else { 0 };
-        if tag == self.sniff_drawn {
+        let tag = m.min(STOPPED - 1) | if stopped { STOPPED } else { 0 };
+        // Its oldest messages may have fallen out: the view has moved.
+        self.sniff_top = self.sniff_top.map(|_| view.top);
+        let drawn = (tag, self.sniff_top);
+        if drawn == self.sniff_drawn {
             return;
         }
-        self.sniff_drawn = tag;
-        lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        // Scrolling draws seven full rows over a list already there.
+        let list_there = self.sniff_drawn.0 < NOTICE && self.sniff_drawn.0 & !STOPPED != 0;
+        self.sniff_drawn = drawn;
+        if self.sniff_top.is_none() || !list_there {
+            lcd.fill_window(0, 32, 319, 210, BLACK).await;
+        }
         // The head: "SNIFF CC1 RP3.0A M:9" (kws-x1's SNIFF line).
         // r268: the published head/rows are 24 bytes and a full one has
         // no NUL — the old 24-byte copy then wrote h[24] / buf[24] (a
@@ -4326,7 +4406,16 @@ impl Ui {
         // "WAITING FOR PD TRAFFIC" — a source only transmits to a sink's
         // Rd, so without a device sharing the CC line there is nothing
         // to hear).
-        if stopped {
+        if self.sniff_top.is_some() {
+            // r349: which messages are on view, e.g. "12-18/27".
+            let mut l = [0u8; 32];
+            let n = crate::push_dec(&mut l, 0, view.top + 1);
+            let n = crate::console::push_byte(&mut l, n, b'-');
+            let n = crate::push_dec(&mut l, n, view.top + view.rows.len() as u32);
+            let n = crate::console::push_byte(&mut l, n, b'/');
+            let n = crate::push_dec(&mut l, n, m);
+            field(lcd, 8, 62, &l[..n], 32, false, 1, YELLOW).await;
+        } else if stopped {
             // 24 characters: past text()'s 23-character cut.
             lcd.draw_text(8, 62, b"SNIFFER STOPPED - REBOOT", 1, ORANGE, BLACK).await;
         } else {
@@ -4336,12 +4425,8 @@ impl Ui {
             text(lcd, 84, 92, b"WAITING FOR PD", 2, GRAY).await;
             text(lcd, 68, 122, b"TRAFFIC", 2, GRAY).await;
         }
-        // The messages, oldest first, from the published rows.
-        // r268: copied out first — the lock is not held across the draw
-        // (the PD task publishes while holding the I2C BUS lease, so a
-        // held lock stalled the sniffer's FIFO service for a whole draw).
-        let rows = *crate::pd_task::SNIFF_ROWS.lock().await;
-        for (i, row) in rows.iter().enumerate() {
+        // The messages, oldest first.
+        for (i, row) in view.rows.iter().enumerate() {
             lcd.draw_text(8, 86 + i as u16 * 17, row, 1, WHITE, BLACK).await;
         }
         self.draw_hint(lcd).await;

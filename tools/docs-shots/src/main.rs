@@ -266,7 +266,6 @@ fn main() {
 
     // 9. PD SNIFF: a charger and a laptop negotiating through the meter.
     pd::SNIFFING.store(true, Relaxed);
-    pd::SNIFF_MESSAGES.store(27, Relaxed);
     {
         let mut head = [0u8; 24];
         head[..21].copy_from_slice(b"SNIFF CC1 RP3.0A M:27");
@@ -292,7 +291,7 @@ fn main() {
             let entry = pd_sniff::Entry::classify(*header, data, &CAPS);
             *row = pd_sniff::describe(&entry);
         }
-        *block_on(pd::SNIFF_ROWS.lock()) = rows;
+        pd::SNIFF_HISTORY.lock(|history| history.borrow_mut().publish(1, 27, &rows));
     }
     shoot(&out, "09-sniff", &mut ui, Screen::Sniff, |ui, lcd| block_on(ui.draw_sniff(lcd)));
     pd::SNIFFING.store(false, Relaxed);
