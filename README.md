@@ -54,8 +54,8 @@ scriptable USB console.
 
 - USB serial console: every trigger, screenshots and the recorder export are
   scriptable.
-- **PC-link mode** speaks the stock FNB58 HID protocol, so
-  [OpenFNB58](https://github.com/yeckel/OpenFNB58) works unchanged.
+- **PC link**, at the same time as the console: speaks the stock FNB58 HID
+  protocol, so [OpenFNB58](https://github.com/yeckel/OpenFNB58) works unchanged.
 - Updates over USB through a CRC-checked bootloader: an interrupted update
   cannot brick the tester.
 
@@ -132,8 +132,8 @@ SETTINGS → CALIBRATION. Each trigger protocol's page opens from TRIGGER.
 
 | Hold while plugging in | Starts |
 |---|---|
-| nothing | normal mode with the USB serial console |
-| **BACK** | PC-link mode (OpenFNB58 HID protocol) |
+| nothing | normal mode: USB serial console and PC link |
+| **BACK** | normal mode, PD passthrough skipped for this start |
 | **OK** | the USB update bootloader |
 
 The FNB58's PD switch disconnects the CC lines: if PD shows nothing, check it
@@ -178,14 +178,14 @@ Plug the tester into the PC normally and run:
 python tools/fnb58-flash.py fnb58-app-<version>.bin
 ```
 
-The script finds the tester's COM port by its USB id (`2E3C:5740`). With more than
-one tester connected, give the port first: `fnb58-flash.py COM6 <file>`. The
-other scripts in `tools` that talk to the running tester do the same. The running
-firmware jumps into the bootloader by itself; if it ever doesn't, hold **OK**
-while plugging in. The flasher checks that the image fits the device's layout
-before writing, and the bootloader only starts an app whose CRC matches, so an
-interrupted update just leaves the tester in update mode: run the command
-again.
+The script finds the tester's COM port by its USB id (`2E3C:5558`, in update
+mode `2E3C:5740`). With more than one tester connected, give the port first:
+`fnb58-flash.py COM6 <file>`. The other scripts in `tools` that talk to the
+running tester do the same. The running firmware jumps into the bootloader by
+itself; if it ever doesn't, hold **OK** while plugging in. The flasher checks
+that the image fits the device's layout before writing, and the bootloader only
+starts an app whose CRC matches, so an interrupted update just leaves the
+tester in update mode: run the command again.
 
 ### 3. Bootloader updates and recovery: BOOT0 DFU
 

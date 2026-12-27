@@ -2,9 +2,9 @@
 """FNB58 CDC bootloader flasher.
 
 Talks to fnb58-bootloader over the CDC virtual COM port (VID 0x2E3C
-PID 0x5740 — the same VID/PID as the app console, so Windows reuses the
-existing COM port). The device enters this mode on reset with OK held,
-or automatically when the app image is empty/invalid.
+PID 0x5740; the app console is 0x2E3C:0x5558 on another COM port). The
+device enters this mode on reset with OK held, or automatically when the
+app image is empty/invalid.
 
 Safety rule, mirroring the bootloader's own: nothing is written until
 the device has answered INFO with a `[bl]` line. If the port belongs to
@@ -46,7 +46,7 @@ try:
 except ImportError:
     sys.exit("pyserial missing: pip install pyserial")
 
-from fnb58_port import PortError, find_port, split_port
+from fnb58_port import BOOTLOADER_ID, PortError, find_port, split_port
 
 BLOCK = 2048
 WIRE = 8 + BLOCK
@@ -116,9 +116,9 @@ def flush_input(ser):
 
 
 def wait_for_port(port, timeout_s):
-    """Wait for the CDC port to (re)appear after a reboot. Returns an open
-    handle; prefers the original COM name, falls back to any 2E3C:5740
-    device if the OS renumbered it."""
+    """Wait for the bootloader's port after the app's reboot. Returns an open
+    handle; prefers the original COM name (firmware up to v0.9.8 shares the
+    bootloader's), else the port with the bootloader's USB id."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         time.sleep(0.5)
@@ -126,15 +126,14 @@ def wait_for_port(port, timeout_s):
             return serial.Serial(port, 115200, timeout=0.1)
         except serial.SerialException:
             pass
-        # The reboot may have renumbered the port: scan for the device.
         try:
             for p in serial.tools.list_ports.comports():
-                if p.vid == 0x2E3C and p.pid == 0x5740 and p.device != port:
-                    print(f"port renumbered: {port} -> {p.device}")
+                if (p.vid, p.pid) == BOOTLOADER_ID and p.device != port:
+                    print(f"bootloader on {p.device}")
                     return serial.Serial(p.device, 115200, timeout=0.1)
         except Exception:
             pass
-    sys.exit(f"FATAL: {port} never came back after the reboot")
+    sys.exit("FATAL: the bootloader's port never appeared after the reboot")
 
 
 def parse_args(argv=None):
@@ -185,8 +184,6 @@ def main():
             # The port may already have detached mid-read; that also counts.
             print("no ack seen (port may have detached) - continuing")
         ser.close()
-        # Wait for the CDC to come back (same VID/PID; the OS may renumber
-        # the COM port, so re-scan if the original does not return).
         ser = wait_for_port(args.port, 20.0)
         line = query_info(ser, 5.0)
     if line is None:

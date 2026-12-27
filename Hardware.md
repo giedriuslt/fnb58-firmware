@@ -270,13 +270,13 @@ stay **unverified**.
 
 | At power-on | Result |
 |---|---|
-| nothing held | Normal boot: USB **CDC console** (2E3C:5740) |
-| **BACK** held | **PC-link mode**: USB HID (2E3C:5558, OpenFNB58 protocol); also skips the PD passthrough sniffer for this boot |
+| nothing held | Normal boot: USB **console and PC link** (2E3C:5558) |
+| **BACK** held | Normal boot without the PD passthrough sniffer |
 | **OK** held | Stays in the **USB bootloader** (update mode) |
 | **BOOT0** high | AT32 **mask-ROM DFU** (2E3C:DF11) |
 
-The bootloader shows a banner and beeps once; the app's boot beeps differ by
-mode (console 500 Hz, PC link 700 Hz).
+The bootloader shows a banner and beeps once; the app beeps once at boot
+(500 Hz).
 
 Navigation: LEFT/RIGHT walk the screen cycle (OVERVIEW, TRIGGER, ENERGY,
 RECORDER, GRAPH, PD SNIFFER, CABLE, RIPPLE, SETTINGS, CALIBRATION); OK opens a
@@ -297,7 +297,7 @@ off with SETTINGS: IDLE SCREEN = OFF (default 20%). A press on a dimmed screen
 restores it and acts as usual; on a dark screen the first press only wakes it.
 Only the backlight stops: the meter, the recorder, PD and the triggers keep
 running, so **the output can still carry up to 20 V while the screen is dark**.
-PC-link mode dims the same way. Log: `[bl] dim 20%`, `[bl] off`, `[bl] wake`,
+Log: `[bl] dim 20%`, `[bl] off`, `[bl] wake`,
 `[bl] wake (button)` (from dark).
 
 **Wake on motion** (SETTINGS: MOTION WAKE, default ON): moving or knocking the tester
@@ -480,9 +480,8 @@ PD:
   cable between charger and meter puts its own Ra on that CC, which hides the
   device's Rd (`ra`). For that case PD SNIFFER, while it waits for a device, says
   **DEVICE PLUGGED IN? TRY FLIPPING THE PLUG** (r352).
-- **FLIP PLUG** (r325) is in the title bar of every screen (not in PC-link mode)
-  and stays until the CC has read otherwise for 250 ms or the meter lets a
-  device's PD through. The phone's own messages on the other CC do not end it.
+- **FLIP PLUG** (r325) is in the title bar of every screen and stays until the
+  CC has read otherwise for 250 ms or the meter lets a device's PD through. The phone's own messages on the other CC do not end it.
 - **The device's contract** (r326): its Request, the source's Accept and PS_RDY.
   OVERVIEW's PROTOCOL strip shows it like the meter's own (`PD 3.0 9.000V
   3.000A`), a PPS device's every step included; `PD DEVICE` when the Request was
@@ -656,9 +655,8 @@ missing write reply is retried, a NACK is not). The trigger logic is
 ## Meter and calibration
 
 The TPA626 runs with CAL = 2048 on the 10 mΩ shunt: 250 µA per current count,
-a **±8.19 A** span (0–7 A with margin), 1.25 mV bus LSB, AVG = 64 in console
-mode (AVG = 4 in PC-link mode, for a 10 ms poll). Power is computed in firmware
-from the calibrated V × I; the meter works in both directions and shows current
+a **±8.19 A** span (0–7 A with margin), 1.25 mV bus LSB, AVG = 64
+(AVG = 4 while the PC link streams, for a 10 ms poll). Power is computed in firmware from the calibrated V × I; the meter works in both directions and shows current
 as a magnitude. The arrow at the right of OVERVIEW's PROTOCOL strip (r342; a
 glint runs along it) gives the direction through the tester: right = from the plug (V_IN) to the receptacle (V_OUT) with
 the screen upright, turned with the screen when it rotates, none at `0.000A`.
@@ -801,24 +799,31 @@ panic.
 
 ## PC link (OpenFNB58 protocol)
 
-**Hold BACK while plugging in** and the tester enumerates as the stock FNB58
-measurement interface instead of the console: VID `2E3C`, PID `5558`, one HID
-interface, interrupt endpoints `0x83`/`0x03`, 64-byte reports. Everything else
-boots exactly as in normal mode (all screens, buttons, PD/QC/ripple and
-triggers work); only USB differs, so there is no console, no COM port and no
-screenshots in this mode, and flashing needs a normal boot.
+The running tester is one USB device, `2E3C:5558` (the stock FNB58's id), with
+two functions that work at the same time (r353, `firmware/c/fnb58_composite.c`):
+
+| Interface | Function | Endpoints |
+|---|---|---|
+| 0, 1 | CDC console (a COM port) | `0x82`, `0x81`/`0x01` |
+| 2 | HID, the stock FNB58's PC link | `0x83`/`0x03`, 64-byte reports |
+
+So the console, screenshots and flashing work while OpenFNB58 shows live data.
+The bootloader is a separate device (`2E3C:5740`), so it has its own COM port.
+Up to v0.9.8 the console also had that id, and the PC link needed BACK held at
+plug-in and had no console.
 
 The wire protocol is the one [OpenFNB58](https://github.com/yeckel/OpenFNB58)
 implements (its `fnb58.py` and Qt app work unmodified): host commands are
 64-byte reports `AA <cmd> … CRC8` (CRC-8 poly 0x39 init 0x42 over bytes 1–62,
-in byte 63): `81` INIT1, `82` INIT2, `83` POLL. The device streams from
-enumeration, 25 reports/s of `AA 04` + 4 × 15-byte samples: voltage
-u32/100 000 V, current u32/100 000 A, D+ u16/1000 V, D− u16/1000 V, an unknown
-byte (0), temperature u16/10 °C. In this mode the meter is polled every 10 ms
-with AVG = 4 (so the on-screen readings are a little noisier). Voltage and
-current are calibrated; temperature is the MCU's internal die sensor (VREFINT
-corrected); D+/D− come from the ADC3 taps. Trigger commands (`85`/`86`) are
-accepted and ignored.
+in byte 63): `81` INIT1, `82` INIT2, `83` POLL. The stream starts at the first
+of these and stops 5 s after the last one (OpenFNB58 polls about once a second;
+log `[pclink] stream on` / `off`): 25 reports/s of `AA 04` + 4 × 15-byte
+samples: voltage u32/100 000 V, current u32/100 000 A, D+ u16/1000 V, D−
+u16/1000 V, an unknown byte (0), temperature u16/10 °C. While it streams the
+meter is polled every 10 ms with AVG = 4 (so the on-screen readings are a
+little noisier). Voltage and current are calibrated; temperature is the MCU's
+internal die sensor (VREFINT corrected); D+/D− come from the ADC3 taps. Trigger
+commands (`85`/`86`) are accepted and ignored.
 
 Windows pitfall: if WinUSB/libusb was ever bound to `2E3C:5558`, hidapi sees
 nothing; uninstall the device and driver, then replug.
@@ -879,8 +884,8 @@ flash driver, and the trailer is written only after the device's CRC of the
 written region matches the host's, so an interrupted upload always leaves
 update mode reachable.
 
-The bootloader runs the vendor CDC stack (2E3C:5740, same IDs as the app
-console) and serves a text protocol: `INFO` / `BEGIN <size>` / back-to-back
+The bootloader runs the vendor CDC stack (2E3C:5740; the app is 2E3C:5558)
+and serves a text protocol: `INFO` / `BEGIN <size>` / back-to-back
 2056-byte CRC-checked blocks, one per 2 KiB sector / `COMMIT <size> <crc8>` /
 `RESET`; every failure is a `[bl] ERR` / `[bl] NAK` line. The app enters it on
 `run-bootloader` by setting a battery-domain cookie (BPR DT2 = 0xB007) and
@@ -893,7 +898,7 @@ python tools/fnb58-flash.py fnb58-app-rNNN.bin   # pip install pyserial
 ```
 
 The flasher sends `run-bootloader` itself if the app is running, waits for the
-re-enumeration (rescanning if Windows renumbers the port), and writes nothing
+bootloader's own COM port, and writes nothing
 until the device answers `INFO` with a `[bl]` line. It reads the app base from
 that line and refuses an image whose reset vector is not within 4 KiB past it:
 an app linked for another layout would pass every CRC and never boot.
@@ -950,10 +955,9 @@ is also why SWD is not needed and both images disable SWJ.
 3. Ripple at the stock rate: ADC1+ADC2 short-shift interleave on PA6/PA7
    (≈3.4 MSPS at the current clocks — pin note 2).
 4. RTC on the 32 kHz crystal.
-5. Composite USB (CDC + HID) so the PC link no longer needs BACK at plug-in.
-6. Pin follow-ups: meter VBAT (pin 1); what PA1 (pin 11) is connected to; read
+5. Pin follow-ups: meter VBAT (pin 1); what PA1 (pin 11) is connected to; read
    a Dash cable on PB0; an OTG adapter on PB1; where the RS2228's OE goes; a
    continuity check on PA14. The USART1 (PA9/PA10) Bluetooth link needs a
    BT-equipped unit.
-7. USB over the main plug: a MICRO / MAIN / AUTO setting for the RS2228 (pin
+6. USB over the main plug: a MICRO / MAIN / AUTO setting for the RS2228 (pin
    note 3).

@@ -48,22 +48,22 @@ fn main() {
 
     let sources = [
         c_dir.join("fnb58_usb.c"),
+        c_dir.join("fnb58_composite.c"),
         c_dir.join("fnb58_hid.c"),
         vendor.join("libraries/drivers/src/at32f403a_407_usb.c"),
         vendor.join("libraries/drivers/src/at32f403a_407_crm.c"),
         vendor.join("libraries/drivers/src/at32f403a_407_acc.c"),
         vendor.join("libraries/drivers/src/at32f403a_407_gpio.c"),
         vendor.join("middlewares/usbd_class/cdc/cdc_class.c"),
-        vendor.join("middlewares/usbd_class/cdc/cdc_desc.c"),
         c_dir.join("fnb58_lcd.c"),
         c_dir.join("fnb58_pin.c"),
         vendor.join("libraries/drivers/src/at32f403a_407_spi.c"),
         vendor.join("middlewares/usbd_drivers/src/usbd_core.c"),
         vendor.join("middlewares/usbd_drivers/src/usbd_int.c"),
         vendor.join("middlewares/usbd_drivers/src/usbd_sdr.c"),
-        vendor.join("middlewares/usbd_class/cdc/cdc_class.c"),
-        vendor.join("middlewares/usbd_class/cdc/cdc_desc.c"),
     ];
+
+    println!("cargo:rerun-if-changed=c");
 
     let mut objects = Vec::new();
     for source in &sources {

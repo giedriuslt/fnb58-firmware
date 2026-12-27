@@ -26,7 +26,8 @@ def connected(*ports):
     return mock.patch("serial.tools.list_ports.comports", return_value=found)
 
 
-TESTER = ("COM6", 0x2E3C, 0x5740)
+TESTER = ("COM6", 0x2E3C, 0x5558)
+BOOTLOADER = ("COM8", 0x2E3C, 0x5740)
 OTHER = ("COM3", 0x1A86, 0x7523)
 
 
@@ -35,10 +36,40 @@ class FindPort(unittest.TestCase):
         with connected(OTHER, TESTER):
             self.assertEqual(fnb58_port.find_port(), "COM6")
 
+    def test_the_bootloader(self):
+        with connected(OTHER, BOOTLOADER):
+            self.assertEqual(fnb58_port.find_port(), "COM8")
+
     def test_none_or_two_is_refused(self):
         for ports, text in (((OTHER,), "no FNB58"), ((TESTER, ("COM9", 0x2E3C, 0x5740)), "COM6, COM9")):
             with connected(*ports), self.assertRaisesRegex(fnb58_port.PortError, text):
                 fnb58_port.find_port()
+
+
+class WaitForBootloader(unittest.TestCase):
+    def wait(self, *ports):
+        """The port wait_for_port opens after the app on COM6 rebooted."""
+        flash = script("fnb58-flash")
+        present = [p[0] for p in ports]
+
+        def open_port(port, *_, **__):
+            if port not in present:
+                raise flash.serial.SerialException(port)
+            return port
+
+        with connected(*ports), mock.patch.object(flash.time, "sleep"), \
+                mock.patch.object(flash.serial, "Serial", open_port):
+            return flash.wait_for_port("COM6", 0.2)
+
+    def test_on_its_own_port(self):
+        self.assertEqual(self.wait(OTHER, BOOTLOADER), "COM8")
+
+    def test_on_the_old_firmwares_port(self):
+        self.assertEqual(self.wait(OTHER, ("COM6", 0x2E3C, 0x5740)), "COM6")
+
+    def test_missing(self):
+        with self.assertRaises(SystemExit):
+            self.wait(OTHER)
 
 
 class Arguments(unittest.TestCase):

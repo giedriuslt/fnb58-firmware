@@ -79,11 +79,13 @@ extern "C" {
 #define EPT1_TX_ADDR                     0xC0    /*!< usb endpoint 1 tx buffer address offset */
 #define EPT1_RX_ADDR                     0x100   /*!< usb endpoint 1 rx buffer address offset */
 
-#define EPT2_TX_ADDR                     0x140   /*!< usb endpoint 2 tx buffer address offset */
-#define EPT2_RX_ADDR                     0x180   /*!< usb endpoint 2 rx buffer address offset */
+/* endpoint 2 is the console's 8-byte notification endpoint, IN only;
+   endpoint 3 is the PC link. 0x1C8..0x1FF is free: the buffer has 512 bytes. */
+#define EPT2_TX_ADDR                     0x1C0   /*!< usb endpoint 2 tx buffer address offset */
+#define EPT2_RX_ADDR                     0x00    /*!< usb endpoint 2 rx buffer address offset */
 
-#define EPT3_TX_ADDR                     0x00    /*!< usb endpoint 3 tx buffer address offset */
-#define EPT3_RX_ADDR                     0x00    /*!< usb endpoint 3 rx buffer address offset */
+#define EPT3_TX_ADDR                     0x140   /*!< usb endpoint 3 tx buffer address offset */
+#define EPT3_RX_ADDR                     0x180   /*!< usb endpoint 3 rx buffer address offset */
 
 #define EPT4_TX_ADDR                     0x00    /*!< usb endpoint 4 tx buffer address offset */
 #define EPT4_RX_ADDR                     0x00    /*!< usb endpoint 4 rx buffer address offset */

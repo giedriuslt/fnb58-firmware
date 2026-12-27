@@ -2,7 +2,7 @@
 """FNB58 offline-recording exporter.
 
 Reads the meter's recorded samples out of the device over the CDC
-console (VID 0x2E3C PID 0x5740) and writes a CSV. The recorder
+console (VID 0x2E3C PID 0x5558) and writes a CSV. The recorder
 (firmware/src/rec.rs) stores calibrated samples as 4-byte records
 (u16 mV LE, u16 mA LE — magnitudes) in the W25Q128's free area; the
 console commands `ri` (log info) and `rd <first> <count>` (hex dump,

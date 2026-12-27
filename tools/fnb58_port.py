@@ -1,12 +1,14 @@
 """The tester's serial port, shared by the fnb58-*.py scripts.
 
-The app console and the bootloader enumerate with the same USB id, so the port
-is found the same way in both.
+The app (console and PC link in one USB device) and the bootloader have
+different USB ids, so Windows gives them different COM ports. Firmware up to
+v0.9.8 has the bootloader's id.
 """
 
 import re
 
-USB_ID = (0x2E3C, 0x5740)
+APP_ID = (0x2E3C, 0x5558)
+BOOTLOADER_ID = (0x2E3C, 0x5740)
 PORT_NAME = re.compile(r"(\\\\\.\\)?COM\d+|/dev/.+", re.IGNORECASE)
 
 
@@ -19,10 +21,9 @@ def find_port():
     exactly one."""
     from serial.tools import list_ports
 
-    ports = [p.device for p in list_ports.comports() if (p.vid, p.pid) == USB_ID]
+    ports = [p.device for p in list_ports.comports() if (p.vid, p.pid) in (APP_ID, BOOTLOADER_ID)]
     if not ports:
-        raise PortError("no FNB58 found (USB 2E3C:5740). Is its PC port connected, and "
-                        "is it not in PC-link mode (BACK held at plug-in)?")
+        raise PortError("no FNB58 found (USB 2E3C:5558 or 2E3C:5740). Is its PC port connected?")
     if len(ports) > 1:
         raise PortError(f"more than one FNB58 found: {', '.join(ports)}. "
                         f"Give the port first, e.g. {ports[0]}")
