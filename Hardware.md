@@ -821,9 +821,10 @@ log `[pclink] stream on` / `off`): 25 reports/s of `AA 04` + 4 × 15-byte
 samples: voltage u32/100 000 V, current u32/100 000 A, D+ u16/1000 V, D−
 u16/1000 V, an unknown byte (0), temperature u16/10 °C. While it streams the
 meter is polled every 10 ms with AVG = 4 (so the on-screen readings are a
-little noisier). Voltage and current are calibrated; temperature is the MCU's
-internal die sensor (VREFINT corrected); D+/D− come from the ADC3 taps. Trigger
-commands (`85`/`86`) are accepted and ignored.
+little noisier). Voltage and current are calibrated; current has no sign (r354),
+so both directions read as on the screen; temperature is the MCU's internal die
+sensor (VREFINT corrected); D+/D− come from the ADC3 taps. Trigger commands
+(`85`/`86`) are accepted and ignored.
 
 Windows pitfall: if WinUSB/libusb was ever bound to `2E3C:5558`, hidapi sees
 nothing; uninstall the device and driver, then replug.

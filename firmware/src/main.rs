@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r353",
+    None => b"r354",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -228,7 +228,8 @@ async fn pc_link_stream() {
         }
         let off = 2 + slot * 15;
         report[off..off + 4].copy_from_slice(&((uv.max(0) / 10) as u32).to_le_bytes()); // V * 100000
-        let amps_100k = if ua > 0 { (ua / 10) as u32 } else { 0 };
+        // The size only, as on the screen: the protocol has no sign.
+        let amps_100k = (ua.unsigned_abs() / 10) as u32;
         report[off + 4..off + 8].copy_from_slice(&amps_100k.to_le_bytes()); // A * 100000
         let dp = qc_task::DP_MV.load(Ordering::Relaxed);
         let dm = qc_task::DM_MV.load(Ordering::Relaxed);
