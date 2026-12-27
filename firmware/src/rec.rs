@@ -3,9 +3,19 @@
 //!
 //! Layout (user directive: the settings area keeps its first 20 sectors;
 //! everything here is beyond it):
-//!   sector 20           meta: magic "FNRL", version, interval seconds,
-//!                       and an "FEND" word programmed ONLY by an explicit
-//!                       stop (blank = still recording / interrupted).
+//!   sector 20           meta (format version 2, r360):
+//!                         0..3   magic "FNRL"
+//!                         4      version the log was started with
+//!                         5      interval seconds
+//!                         6..7   0
+//!                         8..11  "FEND", programmed ONLY by an explicit
+//!                                stop (blank = recording / interrupted)
+//!                         12     2 = the marks below are valid; blank in
+//!                                a version 1 log
+//!                         13..15 blank
+//!                         16..   the marks: one bit per 128 samples,
+//!                                lowest bit first, cleared once those
+//!                                samples are written (no erase needed)
 //!   sectors 21..4096    samples, 4 bytes each (u16 mV LE, u16 mA LE —
 //!                       magnitudes, the overview's own display units),
 //!                       1024 per 4 KiB sector; sample n lives at a fixed
@@ -22,9 +32,13 @@
 //! from the meta.
 //!
 //! Interrupted sessions (a VBUS dip kills the meter mid-log) recover:
-//! the meta has no FEND, so the next boot auto-resumes at the scanned
-//! cursor. The scan is a binary search over sector blankness (the log
-//! is a non-blank prefix) plus one word-scan of the cursor sector.
+//! the meta has no FEND, so the next boot auto-resumes at the recovered
+//! cursor. r360: the marks give the count to 128 samples, a scan of the
+//! next 128 gives the rest. That scan must never meet old data, so the
+//! next sample sector is erased BEFORE the mark that completes a sector
+//! (and the first one before a new log's meta). Before r360 the cursor
+//! was a binary search over the whole area, which took old data past the
+//! log for samples. A version 1 log is migrated at boot, see [`migrate`].
 //!
 //! Every long flash operation runs from the MAIN task only while
 //! `pd_task::BUSY` is false (the r160 draw-starvation rule: a 60-400 ms
@@ -33,7 +47,7 @@
 //! stays live.
 
 use crate::console::{push_bytes};
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use crate::flash::Flash;
 
@@ -54,6 +68,20 @@ const SECTOR_COUNT: u32 = 4096;
 /// Total sample capacity.
 const CAPACITY: u32 = (SECTOR_COUNT - REC_FIRST) * SAMPLES_PER_SECTOR;
 
+/// The log format (see the module head).
+const VERSION: u8 = 2;
+/// Meta offset of the version byte that makes the marks valid. It lies in
+/// an area version 1 left blank, so a migration needs no erase.
+const MARKS_VERSION: u32 = 12;
+/// Meta offset of the marks.
+const MARKS: u32 = 16;
+/// Samples per mark.
+const SAMPLES_PER_MARK: u32 = 128;
+// A full log's marks must fit the meta sector.
+const _: () = assert!(
+    MARKS + (CAPACITY / SAMPLES_PER_MARK).div_ceil(8) <= crate::flash::SECTOR_SIZE as u32
+);
+
 /// The recorder's state (the UI and the console read these).
 pub const NO_LOG: u8 = 0;
 pub const RUNNING: u8 = 1;
@@ -66,6 +94,9 @@ pub static COUNT: AtomicU32 = AtomicU32::new(0);
 /// The active log's interval in seconds (the log's own meta value, not
 /// the setting — they differ between a resume and a fresh start).
 pub static INTERVAL: AtomicU8 = AtomicU8::new(1);
+/// COUNT reached a multiple of 128 whose mark is not written yet (and at
+/// a sector's end, the next sector is not erased yet).
+static UNSAVED: AtomicBool = AtomicBool::new(false);
 /// Clear progress (sectors erased / to erase), live while CLEARING.
 pub static CLEAR_DONE: AtomicU16 = AtomicU16::new(0);
 pub static CLEAR_TOTAL: AtomicU16 = AtomicU16::new(0);
@@ -113,90 +144,160 @@ fn addr(n: u32) -> u32 {
         + (n % SAMPLES_PER_SECTOR) * 4
 }
 
-/// Write the meta sector: erase, program the header, optionally the
-/// FEND marker. `interval` rides byte 5.
-fn write_meta(flash: &mut Flash, interval: u8, fend: bool) -> Result<(), ()> {
+/// Byte address of `offset` in the meta sector.
+fn meta(offset: u32) -> u32 {
+    META_SECTOR * crate::flash::SECTOR_SIZE as u32 + offset
+}
+
+/// Write a running log's meta sector: erase, program the first `marks`
+/// marks and the header. The magic goes last, so a power cut on the way
+/// never leaves a log with too few marks.
+fn write_meta(flash: &mut Flash, interval: u8, marks: u32) -> Result<(), ()> {
     flash.erase_sector(META_SECTOR)?;
-    let mut header = [0u8; 8];
-    header[..4].copy_from_slice(&META_MAGIC.to_le_bytes());
-    header[4] = 1;
-    header[5] = interval;
-    flash.page_program(META_SECTOR * crate::flash::SECTOR_SIZE as u32, &header)?;
-    if fend {
-        flash.page_program(
-            META_SECTOR * crate::flash::SECTOR_SIZE as u32 + 8,
-            &FEND.to_le_bytes(),
-        )?;
+    write_marks(flash, marks)?;
+    flash.page_program(meta(4), &[VERSION, interval, 0, 0])?;
+    flash.page_program(meta(0), &META_MAGIC.to_le_bytes())
+}
+
+/// Program the first `marks` marks, then the version byte that makes
+/// them valid.
+fn write_marks(flash: &mut Flash, marks: u32) -> Result<(), ()> {
+    const PAGE: u32 = crate::flash::PAGE_SIZE as u32;
+    let mut done = 0;
+    while done < marks {
+        let offset = MARKS + done / 8;
+        let room = (PAGE - offset % PAGE) * 8;
+        let now = room.min(marks - done);
+        let mut bytes = [0u8; crate::flash::PAGE_SIZE];
+        let len = now.div_ceil(8) as usize;
+        if !now.is_multiple_of(8) {
+            bytes[len - 1] = 0xFF << (now % 8);
+        }
+        flash.page_program(meta(offset), &bytes[..len])?;
+        done += now;
     }
+    flash.page_program(meta(MARKS_VERSION), &[VERSION])
+}
+
+/// Count the marks: the cleared bits up to the first blank one.
+fn read_marks(flash: &mut Flash) -> Result<u32, ()> {
+    let total = CAPACITY / SAMPLES_PER_MARK;
+    let mut marks = 0;
+    while marks < total {
+        let word = flash.read_u32le(meta(MARKS + marks / 8))?;
+        marks += word.trailing_zeros();
+        if word != 0 {
+            break;
+        }
+    }
+    Ok(marks.min(total))
+}
+
+/// The marks COUNT stands for, without the one still [`UNSAVED`].
+fn saved_marks() -> u32 {
+    let marks = count() / SAMPLES_PER_MARK;
+    if UNSAVED.load(Ordering::Relaxed) {
+        marks.saturating_sub(1)
+    } else {
+        marks
+    }
+}
+
+/// Save the count at a multiple of 128: at a sector's end erase the next
+/// sector first, then clear the mark's bit. Safe to repeat after a
+/// failure; until it succeeds no further sample is written.
+fn save_count(flash: &mut Flash) -> Result<(), ()> {
+    let count = count();
+    if count.is_multiple_of(SAMPLES_PER_SECTOR) && count < CAPACITY {
+        flash.erase_sector(REC_FIRST + count / SAMPLES_PER_SECTOR)?;
+    }
+    if let Some(mark) = (count / SAMPLES_PER_MARK).checked_sub(1) {
+        flash.page_program(meta(MARKS + mark / 8), &[!(1 << (mark % 8))])?;
+    }
+    UNSAVED.store(false, Ordering::Relaxed);
     Ok(())
 }
 
-/// Read the meta sector, if one is present: `Some((interval, stopped))`.
-fn read_meta(flash: &mut Flash) -> Option<(u8, bool)> {
-    let magic = flash.read_u32le(META_SECTOR * crate::flash::SECTOR_SIZE as u32).ok()?;
-    if magic != META_MAGIC {
-        return None;
+/// Written samples from `first` on, up to `limit` (one sector at most).
+fn scan(flash: &mut Flash, first: u32, limit: u32) -> Result<u32, ()> {
+    let mut n = 0;
+    while n < limit && flash.read_u32le(addr(first + n))? != 0xFFFF_FFFF {
+        n += 1;
     }
-    let rest = flash
-        .read_u32le(META_SECTOR * crate::flash::SECTOR_SIZE as u32 + 4)
-        .ok()?;
-    let interval = (rest >> 8) as u8;
-    let fend = flash
-        .read_u32le(META_SECTOR * crate::flash::SECTOR_SIZE as u32 + 8) == Ok(FEND);
-    Some((interval, fend))
+    Ok(n)
 }
 
-/// Boot recovery: read the meta, binary-search the write cursor, set the
-/// statics. A log without FEND auto-resumes (the offline recorder
-/// survives the VBUS dip that killed it); one with FEND stays stopped.
-/// Loud either way — the boot ring must show what happened to the log.
-pub fn recover(flash: &mut Flash) {
-    let Some((interval, fend)) = read_meta(flash) else {
-        STATE.store(NO_LOG, Ordering::Relaxed);
-        return;
-    };
-    // Binary search: sample sectors form a non-blank prefix; find the
-    // first blank one (12 probes over 4075 sectors).
-    let mut lo = REC_FIRST;
-    let mut hi = SECTOR_COUNT;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let last = flash
-            .read_u32le(mid * crate::flash::SECTOR_SIZE as u32 + 4092)
-            .unwrap_or(0xFFFF_FFFF);
-        if last == 0xFFFF_FFFF {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
+/// Bring a version 1 log (no saved count) to version 2 and return its
+/// count: walk the sectors from the first one to the first that is not
+/// full (its last word is blank), then scan that one. Unlike the old
+/// binary search this never looks past the log's end.
+///
+/// Nothing is erased, so a power cut here cannot lose the log: the marks
+/// go into bytes version 1 left blank, and their version byte is last; a
+/// cut before it just repeats the migration at the next boot. The header
+/// keeps its version 1 byte until RESUME rewrites the meta.
+fn migrate(flash: &mut Flash) -> Result<u32, ()> {
+    let mut full = 0;
+    while full < CAPACITY && scan(flash, full + SAMPLES_PER_SECTOR - 1, 1)? == 1 {
+        full += SAMPLES_PER_SECTOR;
     }
-    // r239 FIX: `lo` is the first sector whose LAST word is blank — a
-    // partially-filled cursor sector's last word IS blank (20 samples
-    // in a 1024-slot sector), so lo lands ON the cursor sector, and the
-    // old `lo == REC_FIRST -> count 0` branch threw away every sample
-    // in it: the auto-resume then restarted at sample 0 and the first
-    // write erased the sector, wiping the log on every power cycle
-    // (user-reported: samples lost across a reconnect). The cursor
-    // sector is `lo` itself; the full prefix is lo - REC_FIRST.
-    let count = if lo == SECTOR_COUNT {
-        // No blank sector: the area is full.
-        CAPACITY
+    let count = if full < CAPACITY {
+        full + scan(flash, full, SAMPLES_PER_SECTOR)?
     } else {
-        // Word-scan the cursor sector for its first blank word.
-        let mut k = 0u32;
-        while k < SAMPLES_PER_SECTOR {
-            let word = flash
-                .read_u32le(lo * crate::flash::SECTOR_SIZE as u32 + k * 4)
-                .unwrap_or(0xFFFF_FFFF);
-            if word == 0xFFFF_FFFF {
-                break;
-            }
-            k += 1;
+        full
+    };
+    // Version 1 erased a sector only on entering it. With the log ending
+    // exactly at a sector's end, leave the last mark to the next sample's
+    // save_count, which erases the next sector first.
+    let mut marks = count / SAMPLES_PER_MARK;
+    if count.is_multiple_of(SAMPLES_PER_SECTOR) {
+        marks = marks.saturating_sub(1);
+    }
+    write_marks(flash, marks)?;
+    crate::pd_log(b"[rec] log format 1 -> 2\r\n");
+    Ok(count)
+}
+
+/// Read the log's meta and count: `Some((interval, stopped, count))`, or
+/// None without a log.
+fn read_log(flash: &mut Flash) -> Result<Option<(u8, bool, u32)>, ()> {
+    if flash.read_u32le(meta(0))? != META_MAGIC {
+        return Ok(None);
+    }
+    let interval = (flash.read_u32le(meta(4))? >> 8) as u8;
+    let fend = flash.read_u32le(meta(8))? == FEND;
+    let count = if flash.read_u32le(meta(MARKS_VERSION))? as u8 == VERSION {
+        let saved = read_marks(flash)? * SAMPLES_PER_MARK;
+        saved + scan(flash, saved, SAMPLES_PER_MARK.min(CAPACITY - saved))?
+    } else {
+        migrate(flash)?
+    };
+    Ok(Some((interval, fend, count)))
+}
+
+/// Boot recovery: read the meta and the count, set the statics. A log
+/// without FEND auto-resumes (the offline recorder survives the VBUS dip
+/// that killed it); one with FEND stays stopped. Loud either way — the
+/// boot ring must show what happened to the log.
+pub fn recover(flash: &mut Flash) {
+    let (interval, fend, count) = match read_log(flash) {
+        Ok(Some(log)) => log,
+        Ok(None) => {
+            STATE.store(NO_LOG, Ordering::Relaxed);
+            return;
         }
-        (lo - REC_FIRST) * SAMPLES_PER_SECTOR + k
+        Err(()) => {
+            STATE.store(NO_LOG, Ordering::Relaxed);
+            crate::pd_log(b"[rec] boot read FAIL\r\n");
+            return;
+        }
     };
     INTERVAL.store(interval, Ordering::Relaxed);
     COUNT.store(count, Ordering::Relaxed);
+    // At a multiple of 128 the mark may be missing (a power cut before
+    // it), and at a sector's end the next sector may not be erased. The
+    // next sample saves the count again; no erase during boot.
+    UNSAVED.store(count.is_multiple_of(SAMPLES_PER_MARK), Ordering::Relaxed);
     let (state, label): (u8, &[u8]) = if fend {
         (STOPPED, b"stop")
     } else {
@@ -217,9 +318,12 @@ pub fn recover(flash: &mut Flash) {
 
 /// Start a FRESH log with the setting's interval (a fresh log discards
 /// the old one — the UI only offers START with no log present, CLEAR is
-/// the explicit destructive path).
+/// the explicit destructive path). The first sample sector is erased
+/// before the meta makes the log exist.
 pub fn start(flash: &mut Flash, interval: u8) -> Result<(), ()> {
-    write_meta(flash, interval, false)?;
+    flash.erase_sector(REC_FIRST)?;
+    write_meta(flash, interval, 0)?;
+    UNSAVED.store(false, Ordering::Relaxed);
     INTERVAL.store(interval, Ordering::Relaxed);
     COUNT.store(0, Ordering::Relaxed);
     STATE.store(RUNNING, Ordering::Relaxed);
@@ -234,7 +338,7 @@ pub fn stop(flash: &mut Flash) -> Result<(), ()> {
         return Ok(());
     }
     flash.page_program(
-        META_SECTOR * crate::flash::SECTOR_SIZE as u32 + 8,
+        meta(8),
         &FEND.to_le_bytes(),
     )?;
     STATE.store(STOPPED, Ordering::Relaxed);
@@ -242,21 +346,23 @@ pub fn stop(flash: &mut Flash) -> Result<(), ()> {
 }
 
 /// Resume a stopped log: erase + re-program the meta WITHOUT the FEND
-/// marker, keeping the log's own interval and its samples. The cursor
-/// (COUNT) is already recovered.
+/// marker, keeping the log's own interval, its samples and its marks. The
+/// cursor (COUNT) is already recovered.
 pub fn resume(flash: &mut Flash) -> Result<(), ()> {
     if state() != STOPPED {
         return Ok(());
     }
     let interval = INTERVAL.load(Ordering::Relaxed);
-    write_meta(flash, interval, false)?;
+    write_meta(flash, interval, saved_marks())?;
     STATE.store(RUNNING, Ordering::Relaxed);
     Ok(())
 }
 
 /// Begin a CLEAR: bound the erases by the scanned cursor and hand the
 /// work to [`clear_step`] (one sector per main-loop tick). A count of
-/// zero is just the meta sector, done inline.
+/// zero is just the meta sector, done inline. r360: the meta goes FIRST:
+/// a power cut mid-clear then leaves no log, instead of the old count
+/// over erased samples.
 pub fn clear_begin(flash: &mut Flash) {
     let count = count();
     if state() == CLEARING {
@@ -272,16 +378,16 @@ pub fn clear_begin(flash: &mut Flash) {
         return;
     }
     let last = REC_FIRST + (count - 1) / SAMPLES_PER_SECTOR;
-    CLEAR_NEXT.store(REC_FIRST as u16, Ordering::Relaxed);
+    CLEAR_NEXT.store(META_SECTOR as u16, Ordering::Relaxed);
     CLEAR_LAST.store(last as u16, Ordering::Relaxed);
     CLEAR_DONE.store(0, Ordering::Relaxed);
     CLEAR_TOTAL.store((last - REC_FIRST + 1 + 1) as u16, Ordering::Relaxed);
     STATE.store(CLEARING, Ordering::Relaxed);
 }
 
-/// One CLEAR step: erase one used sector (call only while CLEARING and
+/// One CLEAR step: erase the meta or one used sector (call only while CLEARING and
 /// only from the main loop with `pd_task::BUSY` false). Returns true
-/// when the clear is finished (the meta erased, state back to NO_LOG).
+/// when the clear is finished (state back to NO_LOG).
 pub fn clear_step(flash: &mut Flash) -> bool {
     if state() != CLEARING {
         return true;
@@ -294,7 +400,6 @@ pub fn clear_step(flash: &mut Flash) -> bool {
         CLEAR_DONE.store(CLEAR_DONE.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         false
     } else {
-        let _ = flash.erase_sector(META_SECTOR);
         STATE.store(NO_LOG, Ordering::Relaxed);
         COUNT.store(0, Ordering::Relaxed);
         crate::pd_log(b"[rec] clear done\r\n");
@@ -303,11 +408,17 @@ pub fn clear_step(flash: &mut Flash) -> bool {
 }
 
 /// Record one sample (calibrated mV and the mA magnitude, the overview's
-/// display units). Erases the sector under the cursor when a fresh one
-/// starts (once per 1024 samples); stops loudly when the area is full.
+/// display units). Saves the count every 128 samples, which also erases the
+/// next sector once per 1024; stops loudly when the area is full.
 /// Called from the meter block's cadence — never inside a PD exchange.
 pub fn sample(flash: &mut Flash, mv: u16, ma: u16) {
     if state() != RUNNING {
+        return;
+    }
+    // A save that failed, or that a power cut prevented: the sector under
+    // the cursor may not be erased, so no sample before it succeeds.
+    if UNSAVED.load(Ordering::Relaxed) && save_count(flash).is_err() {
+        crate::pd_log(b"[rec] save FAIL\r\n");
         return;
     }
     let n = count();
@@ -315,10 +426,6 @@ pub fn sample(flash: &mut Flash, mv: u16, ma: u16) {
         let _ = stop(flash);
         crate::pd_log(b"[rec] FLASH FULL - stopped\r\n");
         return;
-    }
-    let sector = REC_FIRST + n / SAMPLES_PER_SECTOR;
-    if n.is_multiple_of(SAMPLES_PER_SECTOR) {
-        let _ = flash.erase_sector(sector);
     }
     let word = (u32::from(ma) << 16) | u32::from(mv);
     if flash
@@ -329,6 +436,12 @@ pub fn sample(flash: &mut Flash, mv: u16, ma: u16) {
         return;
     }
     COUNT.store(n + 1, Ordering::Relaxed);
+    if (n + 1).is_multiple_of(SAMPLES_PER_MARK) {
+        UNSAVED.store(true, Ordering::Relaxed);
+        if save_count(flash).is_err() {
+            crate::pd_log(b"[rec] save FAIL\r\n");
+        }
+    }
 }
 
 /// r306: the mV value of a GAP record — a slot of the timeline with no

@@ -739,8 +739,30 @@ mV, u16 mA, little-endian), 1024 per sector: ~4.17 M samples (~48 days at
 1 s). The interval (SETTINGS: RECORD INTERVAL, 1-2-3-5-10-20-30-60 s) is captured at START;
 RESUME keeps the log's own interval, so a log is single-interval. A log
 interrupted by power loss (no `FEND` mark in the meta) resumes automatically at
-boot; the write position is recovered by a binary search over sector
-blankness. CLEAR erases one used sector per main-loop tick (UI stays live).
+boot. CLEAR erases the meta, then one used sector per main-loop tick (UI stays
+live).
+
+Meta sector, format version 2 (r360):
+
+| Offset | Content |
+|---|---|
+| 0..3 | `FNRL` |
+| 4 | version the log was started with (1 or 2) |
+| 5 | interval, seconds |
+| 6..7 | 0 |
+| 8..11 | `FEND` after an explicit stop, else blank |
+| 12 | 2 = the marks are valid; blank in a version 1 log |
+| 13..15 | blank |
+| 16..4090 | marks: one bit per 128 samples, lowest bit first, cleared once they are written |
+
+At boot the marks give the count to 128 samples and a scan of the next 128 gives
+the rest. The next sample sector is erased before the mark that completes a
+sector, so that scan never meets old data. A version 1 log (no marks) is
+migrated at its first boot: the count comes from a walk over the sectors from
+the first one, and the marks and byte 12 go into bytes version 1 left blank, so
+nothing is erased. Byte 4 of a migrated log stays 1 until RESUME rewrites the
+meta. Older firmware still reads a version 2 log, but does not update the marks.
+
 Export: console `ri` / `rd <first> <count>`, or
 `python tools/fnb58-rec-export.py out.csv` (columns t_s, v_v, a_a, w_w).
 

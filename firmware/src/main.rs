@@ -99,7 +99,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r359",
+    None => b"r360",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -443,7 +443,8 @@ async fn main(spawner: Spawner) {
     // main.rs:1052). The journal keeps only cursor state; the flash is
     // passed per save.
     // r239: the offline recorder's boot recovery — reads the rec meta,
-    // scans the write cursor, auto-resumes an interrupted log.
+    // recovers the write cursor, auto-resumes an interrupted log. r360:
+    // also brings a version 1 log to version 2.
     rec::recover(&mut flash);
     let mut energy_journal = match settings::prepare_energy(&mut flash) {
         settings_core::energy_store::Preparation::Ready => {
