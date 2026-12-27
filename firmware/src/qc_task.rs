@@ -481,9 +481,8 @@ pub const MODE_UFCS: u8 = 5;
 pub static MODE: AtomicU8 = AtomicU8::new(MODE_FIXED);
 
 /// r224: session peaks (kws-x1's meter.peaks — the overview's MAX
-/// card). Millivolts / milliamps (magnitude — the meter block's
-/// calibrated value) / milliwatts; positive
-/// power only (the negative direction is the shunt's other side).
+/// card). Millivolts / milliamps / milliwatts, the last two as
+/// magnitudes: the meter works in either direction (r355: power too).
 pub static PEAK_MV: AtomicU32 = AtomicU32::new(0);
 pub static PEAK_UA: AtomicU32 = AtomicU32::new(0);
 pub static PEAK_MW: AtomicU32 = AtomicU32::new(0);
@@ -497,8 +496,9 @@ pub fn observe_peak(mv: u32, ua: i32, mw: i32) {
     if mva > PEAK_UA.load(Ordering::Relaxed) {
         PEAK_UA.store(mva, Ordering::Relaxed);
     }
-    if mw > 0 && (mw as u32) > PEAK_MW.load(Ordering::Relaxed) {
-        PEAK_MW.store(mw as u32, Ordering::Relaxed);
+    let mwa = mw.unsigned_abs();
+    if mwa > PEAK_MW.load(Ordering::Relaxed) {
+        PEAK_MW.store(mwa, Ordering::Relaxed);
     }
 }
 

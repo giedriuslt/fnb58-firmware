@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r354",
+    None => b"r355",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -2306,7 +2306,7 @@ async fn main(spawner: Spawner) {
                     let now64 = embassy_time::Instant::now().as_millis();
                     energy.sample(now64, Some((mv, ua)));
                     // r227: the graph's per-second averages (kws-x1
-                    // main.rs:1225 — current as a mA magnitude).
+                    // main.rs:1225 — current and, r355, power as magnitudes).
                     power_history.sample(
                         now64,
                         Some(settings_core::power_history::Sample {
@@ -2315,7 +2315,7 @@ async fn main(spawner: Spawner) {
                             // old /1000 made GRAPH's current read in amps
                             // under a 3-decimal "A" label (2.5 A -> 0.002).
                             ma: ua.unsigned_abs().min(u16::MAX as u32) as u16,
-                            mw: mw.max(0) as u32,
+                            mw: mw.unsigned_abs(),
                         }),
                     );
                     // r226: the energy checkpoint on the interval (kws-x1
