@@ -467,6 +467,18 @@ PD:
   show **FLIP PLUG** (bench-verified with a phone; an iron cannot feed VBUS, the
   meter just goes dark). On PC power a low load at the attach
   shows it once VBUS has been missing for 2 s (r327, seen with Rd on).
+- **A flipped plug without an e-marker** (r351, not bench-tested yet): a 3 A cable has no
+  Ra, so the charger's CC reads as if nothing were plugged in. The device is on the
+  other CC, and the FUSB302 sees that one too (r324's bench start read the phone's
+  Rp there). Every 500 ms, with the line quiet, the listener measures it: first
+  with Rd on (a level = the device's own Rp), then with the FUSB302's 80 uA Rp
+  instead of Rd (Rd ~0.41 V, Ra ~0.08 V, nothing > 2.1 V). An Rd or Rp there twice
+  in a row shows **FLIP PLUG**. The charger's CC keeps the meter's Rd in every write,
+  so this also runs on charger-only power; the receiver is deaf for ~4 ms
+  (calculated). Log: `[pd] auto: other CC rd|rp|ra|open st0=<with Rd>,<with Rp>`
+  on a change. Not while a D+/D- trigger or a sink session runs. Known limit: an e-marked
+  cable between charger and meter puts its own Ra on that CC, which hides the
+  device's Rd (`ra`).
 - **FLIP PLUG** (r325) is in the title bar of every screen (not in PC-link mode)
   and stays until the CC has read otherwise for 250 ms or the meter lets a
   device's PD through. The phone's own messages on the other CC do not end it.

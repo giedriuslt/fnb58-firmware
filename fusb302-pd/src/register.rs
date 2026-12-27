@@ -40,6 +40,10 @@ pub mod switches0 {
     pub const MEAS_CC2: u8 = 0x08;
     /// VCONN current on CC2.
     pub const VCONN_CC2: u8 = 0x20;
+    /// Host pull-up current (Rp, CONTROL0 HOST_CUR) on CC1.
+    pub const PU_EN1: u8 = 0x40;
+    /// Host pull-up current (Rp, CONTROL0 HOST_CUR) on CC2.
+    pub const PU_EN2: u8 = 0x80;
 }
 
 /// DS Table 19.

@@ -1800,7 +1800,8 @@ use fusb302_pd::pd_sniff::VBUS_DEFAULT_MAX_MV;
 /// spawns the task.
 pub static SKIP_RESUME: AtomicBool = AtomicBool::new(false);
 /// r323: the charger's CC carries a load too low for a device's Rd: most likely
-/// a cable's Ra, the plug being the other way round. PD SNIFF says so.
+/// a cable's Ra, the plug being the other way round. PD SNIFF says so. r351: or
+/// the device's Rd or Rp is on the other CC, which needs no Ra.
 pub static FLIP_PLUG: AtomicBool = AtomicBool::new(false);
 
 /// r325: the hint's one owner (the listener); every change goes to the UI.
@@ -2019,6 +2020,26 @@ async fn release_rd(
     n = push_bytes(&mut d, n, b"us\r\n");
     crate::pd_log(&d[..n]);
     result
+}
+
+/// r351: "[pd] auto: other CC rd st0=00,01": what hangs there changed.
+fn log_other(other: fusb302_pd::pd_sniff::OtherCc, status0: [u8; 2]) {
+    use fusb302_pd::pd_sniff::OtherCc;
+    let mut d = [0u8; 48];
+    let mut n = 0;
+    n = push_bytes(&mut d, n, b"[pd] auto: other CC ");
+    n = push_bytes(&mut d, n, match other {
+        OtherCc::Open => b"open",
+        OtherCc::Ra => b"ra",
+        OtherCc::Rd => b"rd",
+        OtherCc::Source => b"rp",
+    });
+    n = push_bytes(&mut d, n, b" st0=");
+    n = crate::push_hex8(&mut d, n, u32::from(status0[0]));
+    n = push_byte(&mut d, n, b',');
+    n = crate::push_hex8(&mut d, n, u32::from(status0[1]));
+    n = push_crlf(&mut d, n);
+    crate::pd_log(&d[..n]);
 }
 
 /// r320: Rd found off at boot: only the MCU was reset (a console reboot, an
@@ -2352,6 +2373,10 @@ async fn listen() {
     let mut last_wait: Option<[u8; 2]> = None;
     // r325: held over receiver restarts and the wait for a source.
     let mut flip = Flip(fusb302_pd::pd_sniff::FlipHint::new());
+    // r351: the last reading of the CC without the charger's Rp, and whether
+    // the hint is that one's.
+    let mut other: Option<fusb302_pd::pd_sniff::OtherCc> = None;
+    let mut by_other = false;
     let mut failing = false;
     // r332: since when no source is there; `None` once forgotten, and before
     // the first one (a USB-A cable shows no Rp, its trigger must go on).
@@ -2392,6 +2417,8 @@ async fn listen() {
                 Listen::NoSource(cc) => {
                     failing = false;
                     wake_candidate = false;
+                    other = None;
+                    by_other = false;
                     // r324: a flipped plug whose device feeds VBUS (and on no
                     // PC power the meter too).
                     if flip.sample(fusb302_pd::pd_sniff::two_sources(cc)) {
@@ -2476,6 +2503,8 @@ async fn listen() {
         .then_some(attach_at);
         let mut next_check = attach_at + embassy_time::Duration::from_secs(1);
         let mut next_poll = attach_at;
+        let mut next_other =
+            attach_at + embassy_time::Duration::from_millis(fusb302_pd::pd_sniff::OTHER_CC_MS);
         // r348: from here on the chip's interrupt ends the wait below. Without it
         // the short look every LOOK_MS still finds everything, only later.
         INT_EDGE.reset();
@@ -2500,6 +2529,8 @@ async fn listen() {
                 match release_rd(&mut sniffer, why, before, since).await {
                     Release::Released { contract } => {
                         flip.set(false);
+                        other = None;
+                        by_other = false;
                         if auto_pass(sniffer, &mut state, contract).await {
                             level = None;
                         }
@@ -2653,12 +2684,25 @@ async fn listen() {
                             gone_since = None;
                             if rp != fusb302_pd::pd_sniff::Rp::Default {
                                 low_attach = None;
-                                // One Rd again: the plug is out.
-                                flip.sample(Some(false));
+                            }
+                            // One Rd again: the plug is out. r351: unless the
+                            // other CC still has the device.
+                            flip.sample(fusb302_pd::pd_sniff::plug_out(rp, other, by_other));
+                            if !flip.0.shown() && !other.is_some_and(|other| other.flipped()) {
+                                by_other = false;
                             }
                         } else if gone_since.is_none() {
                             gone_since = Some(now);
                         }
+                    }
+                    if !matches!(outcome, fusb302_pd::service::Outcome::Idle)
+                        || !fusb302_pd::pd_sniff::quiet(status0)
+                    {
+                        next_other = next_other.max(
+                            now + embassy_time::Duration::from_millis(
+                                fusb302_pd::pd_sniff::OTHER_CC_QUIET_MS,
+                            ),
+                        );
                     }
                     if let fusb302_pd::service::Outcome::Packet(packet) = outcome {
                         let frame = packet.frame();
@@ -2710,6 +2754,51 @@ async fn listen() {
                 crate::pd_log(b"[pd] listen: source gone\r\n");
                 VIEW.phase.store(phase_code(Phase::Waiting), Ordering::Relaxed);
                 continue 'attach;
+            }
+            // r351: a flipped plug whose cable has no Ra leaves the charger's CC as
+            // it was; its device is on the other one. Never while a message, a
+            // probe or a D+/D- trigger runs, nor with the charger's Rp missing.
+            // spin: an executor turn (a screen draw) would keep the receiver deaf.
+            let now = embassy_time::Instant::now();
+            if now >= next_other
+                && probe.is_none()
+                && gone_since.is_none()
+                && !soon
+                && !int_low()
+                && !LEGACY_ACTIVE.load(Ordering::Relaxed)
+            {
+                next_other = now
+                    + embassy_time::Duration::from_millis(fusb302_pd::pd_sniff::OTHER_CC_MS);
+                let mut guard = BUS.lock().await;
+                let Some(bus) = guard.0.as_mut() else {
+                    continue;
+                };
+                let looked = pd_phy::spin(sniffer.other_cc(bus, &mut BusyDelay));
+                if looked.is_err() {
+                    // Rd first, at once, as after a failed release.
+                    let _ = pd_phy::spin(restore_baseline(bus));
+                }
+                drop(guard);
+                match looked {
+                    Ok((Some(seen), status0)) => {
+                        if other != Some(seen) {
+                            log_other(seen, status0);
+                        }
+                        other = Some(seen);
+                        if seen.flipped() {
+                            by_other = true;
+                            if flip.sample(Some(true)) {
+                                crate::pd_log(b"[pd] auto: device on the other CC, flipped plug\r\n");
+                            }
+                        }
+                    }
+                    Ok((None, _)) => {}
+                    Err(_) => {
+                        crate::pd_log(b"[pd] auto: other CC FAIL\r\n");
+                        Timer::after_millis(100).await;
+                        continue 'attach;
+                    }
+                }
             }
         }
     }

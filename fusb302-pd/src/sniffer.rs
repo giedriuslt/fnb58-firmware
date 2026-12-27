@@ -6,8 +6,11 @@
 //! fnb58 r319: that listener can drop its Rd and put it back while receiving
 //! (`release_pulldowns`/`restore_pulldowns`): one SWITCHES0 write each, no flush.
 //!
+//! fnb58 r351: and look at the CC without the charger's Rp (`other_cc`): Rd there
+//! gives way to the 80 uA Rp for ~2 ms, the charger's CC keeps its Rd throughout.
+//!
 //! Write allowlist: POWER 07/09, SWITCHES0 04/08 (measure CC1/CC2; no Rd, Rp or
-//! VCONN), one CONTROL1 RX_FLUSH, one RESET PD_RESET (fnb58 r322; it sends
+//! VCONN; the two exceptions above), one CONTROL1 RX_FLUSH, one RESET PD_RESET (fnb58 r322; it sends
 //! nothing and leaves the CC switches alone), and once CONTROL0 INT_MASK and MASK
 //! (fnb58 r348, `ActiveSniffer::enable_interrupt`; TX_START stays 0). SWITCHES1
 //! (AUTO_CRC, TXCC), CONTROL2 (TOGGLE), CONTROL3 (Hard Reset), MEASURE, MASKA/B
@@ -280,6 +283,11 @@ impl Sniffer {
 pub const LOAD_SAMPLES: usize = 6;
 pub const LOAD_SAMPLE_US: u32 = 500;
 
+/// fnb58 r351: [`ActiveSniffer::other_cc`] takes at most this many STATUS0 samples
+/// per level and wants two equal quiet ones in a row.
+pub const OTHER_SAMPLES: usize = 4;
+pub const OTHER_SAMPLE_US: u32 = 100;
+
 /// A started sniffer, listening on `selected`. Any error or cancellation of
 /// `poll`/`check` stops it for good.
 pub struct ActiveSniffer {
@@ -443,6 +451,64 @@ impl ActiveSniffer {
         }
         self.stopped = false;
         Ok((None, status0))
+    }
+    /// fnb58 r351: what hangs on the CC the charger does not use, and its two
+    /// STATUS0 samples (see [`pd_sniff::OtherCc::from_levels`]). Only with Rd on;
+    /// the charger's CC keeps it in every write. Nothing is received meanwhile
+    /// (~4 ms at 100 kHz I2C, ~6 ms at worst). `None`: a level did not settle.
+    pub async fn other_cc<B: I2c, D: DelayNs>(
+        &mut self,
+        bus: &mut B,
+        delay: &mut D,
+    ) -> Result<(Option<pd_sniff::OtherCc>, [u8; 2]), Error<B::Error>> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        let both = switches0::PDWN1 | switches0::PDWN2;
+        if pulldowns(self.baseline) != both {
+            return Ok((None, [0; 2]));
+        }
+        self.stopped = true;
+        let (own_rd, other_rp, measure) = if self.selected == 1 {
+            (switches0::PDWN1, switches0::PU_EN2, switches0::MEAS_CC2)
+        } else {
+            (switches0::PDWN2, switches0::PU_EN1, switches0::MEAS_CC1)
+        };
+        let mut levels = [0; 2];
+        let mut settled = true;
+        for (level, switches) in levels
+            .iter_mut()
+            .zip([both | measure, own_rd | other_rp | measure])
+        {
+            pd_cc::write_checked(bus, ConfigRegister::Switches0, switches)
+                .await
+                .map_err(Error::Config)?;
+            let mut last = None;
+            let mut equal = false;
+            for _ in 0..OTHER_SAMPLES {
+                delay.delay_us(OTHER_SAMPLE_US).await;
+                *level = read(bus, STATUS0).await?;
+                let now = pd_sniff::quiet(*level)
+                    .then_some(*level & (register::status0::COMP | register::status0::BC_LVL));
+                if now.is_some() && now == last {
+                    equal = true;
+                    break;
+                }
+                last = now;
+            }
+            settled &= equal;
+            // The device's own Rp: no need to pull its line up.
+            if !equal || pd_sniff::load(*level) == Some(pd_sniff::Load::Rd) {
+                break;
+            }
+        }
+        let listen = listening(self.baseline, self.selected)[1];
+        pd_cc::write_checked(bus, ConfigRegister::Switches0, listen)
+            .await
+            .map_err(Error::Config)?;
+        self.stopped = false;
+        let other = settled.then(|| pd_sniff::OtherCc::from_levels(levels[0], levels[1]));
+        Ok((other, levels))
     }
 }
 
@@ -673,6 +739,46 @@ mod tests {
             run(sniffer.poll(&mut phy)),
             Ok((pd_service::Outcome::Packet(_), _))
         ));
+    }
+
+    #[test]
+    fn the_other_cc_is_read_with_the_chargers_rd_on_and_then_left_as_before() {
+        use pd_sniff::OtherCc;
+        for (samples, expected, pulled_up) in [
+            (&[0, 0, 0x01, 0x01][..], Some(OtherCc::Rd), true),
+            (&[0, 0, 0, 0], Some(OtherCc::Ra), true),
+            (&[0, 0, 0x01, OPEN, OPEN], Some(OtherCc::Open), true),
+            (&[0x02, 0x02], Some(OtherCc::Source), false),
+            (&[BUSY; 4], None, false),
+            (&[0, 0, 0, 1, 0, 1], None, true),
+        ] {
+            for cc in [1, 2] {
+                let (mut phy, mut sniffer) = listener();
+                sniffer.selected = cc;
+                phy.registers[register::SWITCHES0 as usize] =
+                    listening(BASELINE, cc)[1];
+                phy.status0.extend(samples);
+                let (other, _) = run(sniffer.other_cc(&mut phy, &mut NoDelay)).unwrap();
+                assert_eq!(other, expected);
+                assert!(phy.status0.is_empty());
+                let own = if cc == 1 { switches0::PDWN1 } else { switches0::PDWN2 };
+                assert!(phy.writes.iter().all(|(register, value)| {
+                    *register == register::SWITCHES0 && value & own != 0
+                }));
+                let pull_up = if cc == 1 { 0x89 } else { 0x46 };
+                assert_eq!(
+                    phy.writes.iter().any(|(_, value)| *value == pull_up),
+                    pulled_up
+                );
+                run(sniffer.check(&mut phy)).unwrap(); // back to listening
+            }
+        }
+        // With Rd off (passthrough) it writes nothing.
+        let (mut phy, mut sniffer) = listener();
+        run(sniffer.release_pulldowns(&mut phy)).unwrap();
+        phy.writes.clear();
+        assert_eq!(run(sniffer.other_cc(&mut phy, &mut NoDelay)).unwrap().0, None);
+        assert!(phy.writes.is_empty());
     }
 
     #[test]

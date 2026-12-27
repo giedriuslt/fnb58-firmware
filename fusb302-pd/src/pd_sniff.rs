@@ -87,6 +87,57 @@ pub fn two_sources(status0: [u8; 2]) -> Option<bool> {
     Some(a? == Load::Rd && b? == Load::Rd)
 }
 
+/// fnb58 r351: what hangs on the CC that does not carry the charger's Rp. The
+/// FUSB302 sees both CC contacts of the output, so a flipped plug's device
+/// shows up here even when its cable has no Ra (no e-marker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherCc {
+    /// Nothing: no device, or one plugged in the right way round.
+    Open,
+    /// An e-marked cable's Ra. A device's Rd in parallel would not show.
+    Ra,
+    /// A device's Rd: its plug is the other way round.
+    Rd,
+    /// A device's own Rp (a phone taking the meter's Rd for a sink): flipped too.
+    Source,
+}
+impl OtherCc {
+    pub fn flipped(self) -> bool {
+        matches!(self, Self::Rd | Self::Source)
+    }
+    /// From two quiet STATUS0 samples of that CC: with the meter's Rd on it,
+    /// then with the default Rp (80 uA) there instead. Under that an Ra reads
+    /// ~0.08 V (0), an Rd ~0.41 V (1), an unpowered device's clamp up to ~1.2 V
+    /// (2), an open line goes above 2.1 V.
+    pub fn from_levels(with_rd: u8, pulled_up: u8) -> Self {
+        if load(with_rd) == Some(Load::Rd) {
+            return Self::Source;
+        }
+        match pulled_up & (COMP | BC_LVL) {
+            0 => Self::Ra,
+            1 | 2 => Self::Rd,
+            _ => Self::Open,
+        }
+    }
+}
+
+/// fnb58 r351: what a quiet reading of the charger's CC (`rp`) says about the
+/// flipped-plug hint. `other`: the other CC's last reading; while it says
+/// flipped its own samples feed the hint. A default Rp may be a cable's Ra under
+/// a stronger one, so it ends only a hint the other CC gave (`by_other`).
+pub fn plug_out(rp: Rp, other: Option<OtherCc>, by_other: bool) -> Option<bool> {
+    if other.is_some_and(OtherCc::flipped) || rp == Rp::Default && !by_other {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// The time between two looks at the other CC, and from the attach to the first.
+pub const OTHER_CC_MS: u64 = 500;
+/// No look at the other CC this soon after a message: more may follow.
+pub const OTHER_CC_QUIET_MS: u64 = 50;
+
 /// The flipped-plug hint changes only after this long of one reading.
 pub const FLIP_HOLD_MS: u64 = 250;
 
@@ -463,6 +514,49 @@ impl ContractTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_other_cc_tells_a_flipped_device_from_a_cable_and_nothing() {
+        for (with_rd, pulled_up, expected, flipped) in [
+            (0x00, 0x23, OtherCc::Open, false),
+            (0x00, 0x03, OtherCc::Open, false),
+            (0x00, 0x00, OtherCc::Ra, false),
+            (0x00, 0x01, OtherCc::Rd, true),
+            (0x00, 0x11, OtherCc::Rd, true),
+            (0x00, 0x02, OtherCc::Rd, true),
+            (0x01, 0x23, OtherCc::Source, true),
+            (0x03, 0x23, OtherCc::Source, true),
+            (0x23, 0x23, OtherCc::Open, false), // above any vRd: no Rp
+        ] {
+            let other = OtherCc::from_levels(with_rd, pulled_up);
+            assert_eq!(other, expected, "{with_rd:02x} {pulled_up:02x}");
+            assert_eq!(other.flipped(), flipped);
+        }
+    }
+
+    #[test]
+    fn a_flip_without_ra_is_shown_after_two_looks_and_goes_with_the_plug() {
+        let mut hint = FlipHint::new();
+        // The charger's CC reads one Rd throughout: it says "no flip" in between.
+        for other in [None, Some(OtherCc::Open), Some(OtherCc::Ra)] {
+            assert_eq!(plug_out(Rp::Current3A0, other, false), Some(false));
+        }
+        assert!(!hint.sample(Some(true), 500));
+        for now in (510..1_000).step_by(10) {
+            assert!(!hint.sample(plug_out(Rp::Current3A0, Some(OtherCc::Rd), true), now));
+        }
+        assert!(hint.sample(Some(true), 1_000));
+        let mut cleared = None;
+        for now in (1_500..2_000).step_by(10) {
+            if hint.sample(plug_out(Rp::Current3A0, Some(OtherCc::Open), true), now) {
+                cleared.get_or_insert(now);
+            }
+        }
+        assert_eq!(cleared, Some(1_500 + FLIP_HOLD_MS));
+        // A default Rp: only the other CC's own hint ends that way.
+        assert_eq!(plug_out(Rp::Default, Some(OtherCc::Open), true), Some(false));
+        assert_eq!(plug_out(Rp::Default, Some(OtherCc::Ra), false), None);
+    }
 
     /// The bench charger's offer: 5/9/15/20 V and PPS 5-11 V 3 A.
     const OFFER: [u32; 5] = [
