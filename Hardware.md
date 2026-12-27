@@ -841,7 +841,10 @@ keeps working but gets another COM port, since Windows ties it to the USB id.
 OpenFNB58 finds the tester only with the setting at FNB58. The code is
 `firmware/src/pc_link.rs`; the reports are in `trigger-core/src/witrn.rs`.
 
-The K2's programs send nothing and only read. 64-byte reports, little endian:
+The open-source K2 programs only read. WITRN's own PC program (V1.0.4) finds a
+meter by manufacturer and product name, so the HID interface is named `WITRN.K2`
+too, and then asks for the serial number and version with memory-read commands;
+these are not answered. 64-byte reports, little endian:
 
 | Bytes | Measurement, 100/s |
 |---|---|

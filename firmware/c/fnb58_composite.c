@@ -152,7 +152,9 @@ static usbd_desc_t *get_none(void)         { return NULL; }
 static usbd_desc_t *get_langid(void)       { return &langid_descriptor; }
 static usbd_desc_t *get_manufacturer(void) { return string_desc(fnb58_hid_k2 ? "WITRN" : "FNIRSI"); }
 static usbd_desc_t *get_product(void)      { return string_desc(fnb58_hid_k2 ? "WITRN.K2" : "FNB58"); }
-static usbd_desc_t *get_interface(void)    { return string_desc("FNB58 PC Link"); }
+/* Windows gives a program the interface's name as the product name of a
+   composite device, and WITRN's PC program looks for "WITRN.K2" there. */
+static usbd_desc_t *get_interface(void)    { return string_desc(fnb58_hid_k2 ? "WITRN.K2" : "FNB58 PC Link"); }
 static usbd_desc_t *get_config_name(void)  { return string_desc("Console + PC Link"); }
 
 /* r357: which device to be, FNB58 or (nonzero) WITRN K2. Off the bus only. */
