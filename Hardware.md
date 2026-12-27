@@ -467,7 +467,7 @@ PD:
   show **FLIP PLUG** (bench-verified with a phone; an iron cannot feed VBUS, the
   meter just goes dark). On PC power a low load at the attach
   shows it once VBUS has been missing for 2 s (r327, seen with Rd on).
-- **A flipped plug without an e-marker** (r351, not bench-tested yet): a 3 A cable has no
+- **A flipped plug without an e-marker** (r351, tried on the bench, seen in the log): a 3 A cable has no
   Ra, so the charger's CC reads as if nothing were plugged in. The device is on the
   other CC, and the FUSB302 sees that one too (r324's bench start read the phone's
   Rp there). Every 500 ms, with the line quiet, the listener measures it: first
