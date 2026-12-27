@@ -35,18 +35,49 @@ void fnb58_usb_init(void)
   usbd_connect(&usb_core_dev);
 }
 
-uint16_t fnb58_usb_recv(uint8_t *buffer)
+/* The endpoints may only be armed while the host has the device configured:
+   between a bus reset and the configuration their registers are cleared, and
+   arming one makes it answer as endpoint 0. The USB interrupt changes that
+   state, so it is held off from the check to the end of the transfer setup.
+   Returns 1 when configured; fnb58_usb_unlock follows in either case. */
+uint32_t fnb58_usb_lock(uint32_t *primask)
 {
-  return usb_vcp_get_rxdata(&usb_core_dev, buffer);
+  *primask = __get_PRIMASK();
+  __disable_irq();
+  return (usb_core_dev.conn_state == USB_CONN_STATE_CONFIGURED) ? 1 : 0;
 }
 
-/* Rust contract: 0 = packet accepted, nonzero = endpoint busy.
+void fnb58_usb_unlock(uint32_t primask)
+{
+  __set_PRIMASK(primask);
+}
+
+uint16_t fnb58_usb_recv(uint8_t *buffer)
+{
+  uint32_t primask;
+  uint16_t len = 0;
+  if(fnb58_usb_lock(&primask))
+  {
+    len = usb_vcp_get_rxdata(&usb_core_dev, buffer);
+  }
+  fnb58_usb_unlock(primask);
+  return len;
+}
+
+/* Rust contract: 0 = packet accepted, nonzero = endpoint busy or no host.
  * usb_vcp_send_data returns error_status, where (at32f403a_407.h)
  * ERROR = 0 and SUCCESS = 1 - the opposite ordering. Translate here so
  * the Rust side can never mix them up again. */
 int32_t fnb58_usb_send(const uint8_t *data, uint16_t len)
 {
-  return (usb_vcp_send_data(&usb_core_dev, (uint8_t *)data, len) == SUCCESS) ? 0 : 1;
+  uint32_t primask;
+  int32_t busy = 1;
+  if(fnb58_usb_lock(&primask))
+  {
+    busy = (usb_vcp_send_data(&usb_core_dev, (uint8_t *)data, len) == SUCCESS) ? 0 : 1;
+  }
+  fnb58_usb_unlock(primask);
+  return busy;
 }
 
 /* USB interrupt lines: the vendor example uses the L line; H is wired to

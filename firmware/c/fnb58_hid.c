@@ -26,6 +26,10 @@
 /* Defined in fnb58_usb.c — one USB core, shared with the CDC class. */
 extern usbd_core_type usb_core_dev;
 
+/* fnb58_usb.c: interrupts off; true while the host has the device configured. */
+extern uint32_t fnb58_usb_lock(uint32_t *primask);
+extern void fnb58_usb_unlock(uint32_t primask);
+
 /* A 64-byte host command waits in the mailbox (Rust, from the USB
    interrupt). */
 extern void fnb58_hid_command_hook(void);
@@ -271,13 +275,16 @@ void fnb58_hid_reset(void)
    fnb58_usb_send. */
 int32_t fnb58_hid_tx(const uint8_t *report)
 {
-  if(g_hid.tx_completed && usb_core_dev.conn_state == USB_CONN_STATE_CONFIGURED)
+  uint32_t primask;
+  int32_t busy = 1;
+  if(fnb58_usb_lock(&primask) && g_hid.tx_completed)
   {
     g_hid.tx_completed = 0;
     usbd_ept_send(&usb_core_dev, FNB58_HID_IN_EPT, (uint8_t *)report, FNB58_HID_PS);
-    return 0;
+    busy = 0;
   }
-  return 1;
+  fnb58_usb_unlock(primask);
+  return busy;
 }
 
 /* Copy out the pending host command (a full 64-byte OUT report).

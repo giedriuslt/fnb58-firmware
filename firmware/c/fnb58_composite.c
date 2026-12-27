@@ -183,6 +183,7 @@ usbd_desc_handler fnb58_composite_desc_handler =
 static usb_sts_type composite_init(void *udev)
 {
   g_ctrl_out_if = IF_NONE;
+  ((usbd_core_type *)udev)->old_conn_state = USB_CONN_STATE_CONFIGURED;
   cdc_class_handler.init_handler(udev);
   return fnb58_hid_init(udev);
 }
@@ -303,13 +304,31 @@ static usb_sts_type composite_sof(void *udev)
   return USB_OK;
 }
 
+/* The vendor core puts old_conn_state back at every wakeup. That is wrong in
+   two cases, corrected here. A reset ends a suspend: when both interrupts are
+   pending the core handles the reset first, and the wakeup then restored
+   CONFIGURED, so the host's SET_ADDRESS was refused. And a second suspend
+   interrupt saved SUSPENDED itself as the state to go back to. */
 static usb_sts_type composite_event(void *udev, usbd_event_type event)
 {
-  (void)udev;
-  if(event == USBD_RESET_EVENT)
+  static usbd_conn_state awake = USB_CONN_STATE_DEFAULT;
+  usbd_core_type *pudev = (usbd_core_type *)udev;
+  switch(event)
   {
-    g_ctrl_out_if = IF_NONE;
-    fnb58_hid_reset();
+    case USBD_RESET_EVENT:
+      pudev->old_conn_state = USB_CONN_STATE_DEFAULT;
+      g_ctrl_out_if = IF_NONE;
+      fnb58_hid_reset();
+      break;
+    case USBD_SUSPEND_EVENT:
+      if(pudev->old_conn_state == USB_CONN_STATE_SUSPENDED)
+      {
+        pudev->old_conn_state = awake;
+      }
+      awake = pudev->old_conn_state;
+      break;
+    default:
+      break;
   }
   return USB_OK;
 }

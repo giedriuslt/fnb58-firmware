@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r355",
+    None => b"r356",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -3339,6 +3339,9 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
 /// still in flight (bounded).
 fn send_direct(line: &[u8]) {
     for _ in 0..50_000 {
+        if unsafe { fnb58_usb_configured() } == 0 {
+            return; // no host: drop the line
+        }
         if unsafe { fnb58_usb_send(line.as_ptr(), line.len() as u16) } == 0 {
             return;
         }

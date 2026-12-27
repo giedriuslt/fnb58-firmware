@@ -332,6 +332,10 @@ pub(crate) fn push_hex16(buf: &mut [u8], pos: usize, v: u32) -> usize {
 /// still in flight (bounded).
 pub(crate) fn send_direct(line: &[u8]) {
     for _ in 0..50_000 {
+        // No host: drop the line instead of blocking for 0.5 s.
+        if unsafe { fnb58_usb_configured() } == 0 {
+            return;
+        }
         if unsafe { fnb58_usb_send(line.as_ptr(), line.len() as u16) } == 0 {
             return;
         }
