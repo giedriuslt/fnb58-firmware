@@ -478,7 +478,8 @@ PD:
   (calculated). Log: `[pd] auto: other CC rd|rp|ra|open st0=<with Rd>,<with Rp>`
   on a change. Not while a D+/D- trigger or a sink session runs. Known limit: an e-marked
   cable between charger and meter puts its own Ra on that CC, which hides the
-  device's Rd (`ra`).
+  device's Rd (`ra`). For that case PD SNIFFER, while it waits for a device, says
+  **DEVICE PLUGGED IN? TRY FLIPPING THE PLUG** (r352).
 - **FLIP PLUG** (r325) is in the title bar of every screen (not in PC-link mode)
   and stays until the CC has read otherwise for 250 ms or the meter lets a
   device's PD through. The phone's own messages on the other CC do not end it.

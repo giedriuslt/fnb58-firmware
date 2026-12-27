@@ -741,6 +741,9 @@ const STOPPED: u32 = 1 << 30;
 const NOTICE: u32 = 1 << 31;
 /// r350: the least time between two draws of the live list.
 const SNIFF_REDRAW_MS: u32 = 200;
+/// r352: under PD SNIFFER's waiting-for-a-device notices. An e-marked cable to
+/// the charger hides a flipped device from the FLIP PLUG detection.
+const FLIP_TIP: &[u8] = b"DEVICE PLUGGED IN? TRY FLIPPING THE PLUG";
 
 /// r349: the running sniffer heard more messages than one screen shows.
 fn sniff_scrollable() -> bool {
@@ -4357,12 +4360,14 @@ impl Ui {
                 } else if waiting != 0 {
                     text(lcd, 60, 92, b"SNIFF WAIT DEVICE", 2, YELLOW).await;
                     text(lcd, 76, 122, b"RD OFF - PLUG DEVICE", 1, GRAY).await;
+                    text(lcd, 40, 142, FLIP_TIP, 1, GRAY).await;
                 } else if flip {
                     text(lcd, 100, 92, b"FLIP PLUG", 2, YELLOW).await;
                     text(lcd, 76, 122, b"NO PD THIS WAY ROUND", 1, GRAY).await;
                 } else if auto {
                     text(lcd, 52, 92, b"WAITING FOR DEVICE", 2, GRAY).await;
                     text(lcd, 76, 122, b"AUTO: CHARGER + DEVICE", 1, GRAY).await;
+                    text(lcd, 40, 142, FLIP_TIP, 1, GRAY).await;
                 } else if stored {
                     text(lcd, 84, 92, b"SNIFFER IDLE", 2, GRAY).await;
                     text(lcd, 76, 122, b"REBOOT: CHARGER+DEVICE", 1, GRAY).await;
