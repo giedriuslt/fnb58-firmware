@@ -5,7 +5,7 @@ use docs_shots::block_on;
 use docs_shots::lcd::Lcd;
 use docs_shots::settings::{DIM_CHOICES, REC_INTERVALS};
 use docs_shots::ui::{
-    SET_DIM, SET_ENERGY, SET_IDLE, SET_PASS, SET_REC, SET_ROWS, SET_TONE, SET_WAKE, Screen,
+    SET_DIM, SET_ENERGY, SET_IDLE, SET_LINK, SET_PASS, SET_REC, SET_ROWS, SET_TONE, SET_WAKE, Screen,
     SetMode, Ui,
 };
 
@@ -61,6 +61,7 @@ fn settings_redraw_in_place() {
                 }
                 SET_REC => ui.set_rec = (ui.set_rec + 1) % REC_INTERVALS.len(),
                 SET_PASS => ui.set_passthrough = !ui.set_passthrough,
+                SET_LINK => ui.set_link_k2 = !ui.set_link_k2,
                 _ => unreachable!(),
             }
             worst = worst.max(check(&mut ui, &mut lcd, &format!("row {row} value {step}")));

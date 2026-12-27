@@ -167,13 +167,24 @@ pub fn idle_screen_off() -> bool {
     IDLE_SCREEN_OFF.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// r357: the applied PC-link protocol, true = WITRN K2, false = FNB58. Stored
+/// by the SET screen's OK like [`MOTION_WAKE_OFF`]; [`crate::pc_link`] follows it.
+pub static PC_LINK_K2: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// r357: whether the PC link speaks the WITRN K2's protocol.
+pub fn pc_link_k2() -> bool {
+    PC_LINK_K2.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The settings word's fields that `save` takes from their statics: the
-/// boot target (r283), the motion-wake flag (r333) and the idle-screen flag
-/// (r340).
+/// boot target (r283), the motion-wake flag (r333), the idle-screen flag
+/// (r340) and the PC-link flag (r357).
 fn extra_bits() -> u32 {
     let wake = if motion_wake() { 0 } else { settings_core::MOTION_WAKE_OFF };
     let idle = if idle_screen_off() { settings_core::IDLE_SCREEN_OFF } else { 0 };
-    BOOT.load(core::sync::atomic::Ordering::Relaxed) | wake | idle
+    let link = if pc_link_k2() { settings_core::PC_LINK_K2 } else { 0 };
+    BOOT.load(core::sync::atomic::Ordering::Relaxed) | wake | idle | link
 }
 
 /// r226: the applied interval in seconds, `None` = Off (the main
@@ -343,11 +354,13 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
         boot,
         motion_wake_off,
         idle_screen_off,
+        pc_link_k2,
         cal,
     } = state;
     BOOT.store(boot, core::sync::atomic::Ordering::Relaxed);
     MOTION_WAKE_OFF.store(motion_wake_off, core::sync::atomic::Ordering::Relaxed);
     IDLE_SCREEN_OFF.store(idle_screen_off, core::sync::atomic::Ordering::Relaxed);
+    PC_LINK_K2.store(pc_link_k2, core::sync::atomic::Ordering::Relaxed);
     match dim {
         Some(minutes) => {
             DIM_MINUTES.store(minutes, core::sync::atomic::Ordering::Relaxed);

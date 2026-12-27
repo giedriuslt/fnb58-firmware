@@ -36,6 +36,10 @@ class FindPort(unittest.TestCase):
         with connected(OTHER, TESTER):
             self.assertEqual(fnb58_port.find_port(), "COM6")
 
+    def test_the_tester_as_a_k2(self):
+        with connected(OTHER, ("COM9", 0x0716, 0x5060)):
+            self.assertEqual(fnb58_port.find_port(), "COM9")
+
     def test_the_bootloader(self):
         with connected(OTHER, BOOTLOADER):
             self.assertEqual(fnb58_port.find_port(), "COM8")

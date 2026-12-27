@@ -5,6 +5,9 @@
 //!   interface 0+1  CDC ACM console, the vendor cdc_class.c, EP1 and EP2
 //!   interface 2    the FNB58 HID measurement interface, fnb58_hid.c, EP3
 //!
+//! r357: SETTINGS > PC PROTOCOL = K2 makes it 0716:5060, a WITRN K2 to the PC
+//! programs, with the same interfaces.
+//!
 //! This file owns the descriptors and hands every request and endpoint
 //! event to the class it belongs to. The bootloader keeps its own plain
 //! CDC device, 2E3C:5740.
@@ -55,6 +58,9 @@ static uint8_t g_device_desc[18] =
 };
 
 #define CONFIG_DESC_SIZE 107
+/* The HID class descriptor: before it the configuration, the console (43) and
+   the HID interface descriptor. */
+#define HID_CLASS_DESC_AT (9 + 8 + 35 + 23 + 9)
 
 static uint8_t g_config_desc[CONFIG_DESC_SIZE] =
 {
@@ -144,10 +150,24 @@ static usbd_desc_t *get_device(void)       { return &device_descriptor; }
 static usbd_desc_t *get_config(void)       { return &config_descriptor; }
 static usbd_desc_t *get_none(void)         { return NULL; }
 static usbd_desc_t *get_langid(void)       { return &langid_descriptor; }
-static usbd_desc_t *get_manufacturer(void) { return string_desc("FNIRSI"); }
-static usbd_desc_t *get_product(void)      { return string_desc("FNB58"); }
+static usbd_desc_t *get_manufacturer(void) { return string_desc(fnb58_hid_k2 ? "WITRN" : "FNIRSI"); }
+static usbd_desc_t *get_product(void)      { return string_desc(fnb58_hid_k2 ? "WITRN.K2" : "FNB58"); }
 static usbd_desc_t *get_interface(void)    { return string_desc("FNB58 PC Link"); }
 static usbd_desc_t *get_config_name(void)  { return string_desc("Console + PC Link"); }
+
+/* r357: which device to be, FNB58 or (nonzero) WITRN K2. Off the bus only. */
+void fnb58_composite_identity(uint8_t k2)
+{
+  uint16_t vid = k2 ? 0x0716 : 0x2E3C;
+  uint16_t pid = k2 ? 0x5060 : 0x5558;
+  fnb58_hid_k2 = k2;
+  g_device_desc[8] = (uint8_t)vid;
+  g_device_desc[9] = vid >> 8;
+  g_device_desc[10] = (uint8_t)pid;
+  g_device_desc[11] = pid >> 8;
+  g_config_desc[HID_CLASS_DESC_AT + FNB58_HID_CLASS_DESC_SIZE_AT] =
+    k2 ? FNB58_HID_K2_REPORT_DESC_SIZE : FNB58_HID_REPORT_DESC_SIZE;
+}
 
 /* The vendor CDC serial scheme (MCU unique id) plus a 'C'. Windows keeps
    the driver it chose for an id + serial it has seen before; the HID-only

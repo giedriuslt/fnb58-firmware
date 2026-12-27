@@ -682,7 +682,10 @@ mod tests {
         let mut found = Found::default();
         for word in calibration.records() {
             assert!(found.read(word));
-            assert_eq!(crate::dim_minutes_from_record(word), None);
+            // The scan takes it as a calibration record only: no setting changes.
+            let before = crate::ScanState { dim: Some(5), tone_muted: true, ..Default::default() };
+            let (after, _) = crate::scan_records([(word, !word)].into_iter(), before, 4096);
+            assert_eq!(crate::ScanState { cal: before.cal, ..after }, before);
         }
         assert_eq!(found.calibration(), calibration);
         // The dim records never read as calibration records.

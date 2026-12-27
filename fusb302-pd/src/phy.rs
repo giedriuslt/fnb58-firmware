@@ -61,6 +61,9 @@ pub trait Platform {
     /// cookie directly: the next boot prints where the vanished session
     /// was. Default: no-op.
     fn dbg_mark(_mark: u16) {}
+    /// A message this session received or sent (header and data, no CRC). Not
+    /// called for the GoodCRCs the chip sends by itself. Default: no-op.
+    fn wire(_sop: Sop, _message: &[u8]) {}
     fn vbus_raw<B: I2c>(
         bus: &mut B,
     ) -> impl core::future::Future<Output = Result<u16, Error<B::Error>>>;
@@ -876,6 +879,7 @@ impl<'a, B: GatedBus, D: Waiter, C: Clock, P: Platform> Session<'a, B, D, C, P> 
         if let pd_service::Outcome::Packet(packet) = outcome {
             self.observation.rx_packets = self.observation.rx_packets.saturating_add(1);
             let frame = packet.frame();
+            P::wire(frame.sop(), packet.message());
             self.observation.rx_last_header = Some(frame.header());
             let cable_allowed = matches!(
                 (frame.sop(), self.cable_phase),
@@ -1546,6 +1550,7 @@ impl<'a, B: GatedBus, D: Waiter, C: Clock, P: Platform> Session<'a, B, D, C, P> 
                 })?;
             t_send
         };
+        P::wire(sop, bytes);
         // No await since the write: nothing can have polled these yet.
         if sop == Sop::Partner {
             self.tx_revision = revision;

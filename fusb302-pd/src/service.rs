@@ -30,6 +30,10 @@ impl Packet {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[..self.length]
     }
+    /// The message alone: header and data, without the SOP token and the CRC.
+    pub fn message(&self) -> &[u8] {
+        &self.bytes[1..self.length - 4]
+    }
     /// Invariant: a `Packet` is only built after its bytes decoded. Admitting
     /// extended frames on every address cannot reject them again: the flags
     /// only gate frames whose Extended bit was already admitted.

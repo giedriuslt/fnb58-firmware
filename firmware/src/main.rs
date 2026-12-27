@@ -27,6 +27,7 @@ mod cable_summary;
 mod console;
 mod dac;
 mod afc_phy;
+mod pc_link;
 mod pd_phy;
 mod pd_task;
 mod qc_task;
@@ -82,6 +83,9 @@ static TONE_TOGGLE_ARMED: core::sync::atomic::AtomicBool =
 /// need no button presses.
 static PASS_TOGGLE_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// r357: console 'pl' - the SET screen's PC PROTOCOL row, armed like 'pp'.
+static LINK_TOGGLE_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 /// r239d: the meter arm's last-read health, for the transition logs.
 static METER_WAS_OK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
@@ -95,7 +99,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r356",
+    None => b"r357",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -138,120 +142,6 @@ async fn tpa_read(bus: &mut embassy_at32::i2c::I2c, reg: u8) -> Result<u16, emba
 /// The meter's averaging (TPA626 CONFIG, both continuous). The screen: AVG=64,
 /// a fresh result every ~140 ms.
 const METER_CONFIG: u16 = 0x4897;
-/// The PC-link stream: AVG=4, VBUS 1.1 ms, shunt 4.2 ms, a fresh result every
-/// ~21 ms. The screen reads the same registers, so its values are less
-/// smoothed while a PC program streams.
-const METER_CONFIG_STREAM: u16 = 0x0337;
-/// The stream ends this long after the PC program's last command. OpenFNB58
-/// and fnirsi-usb-power-data-logger poll about once a second.
-const PC_LINK_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// True when INIT1, INIT2 or POLL waited in the PC link's mailbox.
-fn pc_link_polled() -> bool {
-    let mut cmd = [0u8; 64];
-    let mut polled = false;
-    while unsafe { fnb58_hid_rx(cmd.as_mut_ptr()) } == 64 {
-        polled |= cmd[0] == 0xAA && matches!(cmd[1], 0x81..=0x83);
-    }
-    polled
-}
-
-/// The PC link (OpenFNB58 protocol, r134). r353: the HID interface is always
-/// there beside the console, so the stream runs only while a PC program asks
-/// for it: from its first command until [`PC_LINK_TIMEOUT`] after the last.
-/// Otherwise the task sleeps and the meter keeps the screen's averaging.
-#[embassy_executor::task]
-async fn pc_link() {
-    loop {
-        console::HID_COMMAND.wait().await;
-        if !pc_link_polled() {
-            continue;
-        }
-        pd_log(b"[pclink] stream on\r\n");
-        meter_config(METER_CONFIG_STREAM).await;
-        pc_link_stream().await;
-        meter_config(METER_CONFIG).await;
-        pd_log(b"[pclink] stream off\r\n");
-    }
-}
-
-/// Set the meter's averaging, off a PD exchange (its answer window needs the
-/// bus).
-async fn meter_config(config: u16) {
-    while pd_task::BUSY.load(Ordering::Relaxed) {
-        Timer::after_millis(5).await;
-    }
-    let mut guard = pd_task::BUS.lock().await;
-    if let Some(bus) = guard.0.as_mut() {
-        let _ = tpa_write(bus, 0x00, config).await;
-    }
-}
-
-/// 25 reports/s of `AA 04` + 4 x 15-byte samples: voltage u32/100000 V,
-/// current u32/100000 A, D+ u16/1000 V, D- u16/1000 V, unknown u8 (0), temp
-/// u16/10 C. Returns when the PC program stops polling.
-///
-/// Samples: one meter read per 10 ms tick (100/s), through the applied
-/// calibration at the register's native resolution - the same
-/// calibration the screen uses (settings::applied, loaded by the normal
-/// boot). While pd_task::BUSY (a PD exchange's answer window) the tick
-/// repeats the previous sample instead of taking the shared bus, the
-/// main loop meter's own gate. D+/D- come from the QC task's published
-/// taps (qc_task::DP_MV/DM_MV, 20 Hz): ADC3 has no lock, so the QC task
-/// stays its only reader. Temperature: one internal-sensor read per
-/// report (ADC1, locked).
-async fn pc_link_stream() {
-    let mut report = [0u8; 64];
-    report[0] = 0xAA;
-    report[1] = 0x04;
-    let mut temp_deci: u16 = 0;
-    let (mut uv, mut ua): (i64, i64) = (0, 0);
-    let mut slot = 0usize;
-    let mut polled_at = embassy_time::Instant::now();
-    let mut ticker = embassy_time::Ticker::every(Duration::from_millis(10));
-    loop {
-        ticker.next().await;
-        if pc_link_polled() {
-            polled_at = embassy_time::Instant::now();
-        } else if polled_at.elapsed() >= PC_LINK_TIMEOUT {
-            return;
-        }
-        if !pd_task::BUSY.load(Ordering::Relaxed) {
-            let mut guard = pd_task::BUS.lock().await;
-            if let Some(bus) = guard.0.as_mut()
-                && let (Ok(v), Ok(i)) = (tpa_read(bus, 0x02).await, tpa_read(bus, 0x04).await)
-            {
-                let cal = settings::applied();
-                uv = cal.microvolts(v);
-                ua = cal.microamps(i);
-            }
-        }
-        let off = 2 + slot * 15;
-        report[off..off + 4].copy_from_slice(&((uv.max(0) / 10) as u32).to_le_bytes()); // V * 100000
-        // The size only, as on the screen: the protocol has no sign.
-        let amps_100k = (ua.unsigned_abs() / 10) as u32;
-        report[off + 4..off + 8].copy_from_slice(&amps_100k.to_le_bytes()); // A * 100000
-        let dp = qc_task::DP_MV.load(Ordering::Relaxed);
-        let dm = qc_task::DM_MV.load(Ordering::Relaxed);
-        report[off + 8..off + 10].copy_from_slice(&dp.to_le_bytes()); // D+ V * 1000
-        report[off + 10..off + 12].copy_from_slice(&dm.to_le_bytes()); // D- V * 1000
-        // off + 12: the unknown byte, a 0 sentinel (never written).
-        slot += 1;
-        if slot == 4 {
-            slot = 0;
-            if let Some(t) = adc::read_temp_deci() {
-                temp_deci = t.clamp(0, 6553) as u16;
-            }
-            for s in 0..4 {
-                let off = 2 + s * 15;
-                report[off + 13..off + 15].copy_from_slice(&temp_deci.to_le_bytes());
-            }
-            // Still busy: drop it. At 25 Hz a lost report costs 40 ms of
-            // the stream, stalling costs more.
-            let _ = unsafe { fnb58_hid_tx(report.as_ptr()) };
-        }
-    }
-}
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
@@ -380,10 +270,6 @@ async fn main(spawner: Spawner) {
         cortex_m::peripheral::NVIC::unmask(interrupt::USBFS_H_CAN1_TX);
     }
 
-    // Vendor USB init: one device with the CDC console and the PC link's HID
-    // interface (r353, c/fnb58_composite.c).
-    unsafe { fnb58_usb_init() };
-
     // r138: no USB wait. Enumeration proceeds in the USB interrupts while
     // the LCD/meter/accel bring-up runs; every boot line lands in the
     // 4096-byte boot-log ring (BootLog below) and is sent once the host
@@ -415,6 +301,10 @@ async fn main(spawner: Spawner) {
     // r218: the settings store — loads the stored dim timeout (or the
     // 1-minute default) from the external flash's first 20 sectors.
     let (mut store, _stored) = settings::open(&mut flash);
+    // Vendor USB init: one device with the CDC console and the PC link's HID
+    // interface (r353, c/fnb58_composite.c). r357: after the settings, which
+    // say whose USB id it has.
+    unsafe { fnb58_usb_init(u32::from(settings::pc_link_k2())) };
     // r233/r238 FIX: the boot-chosen passthrough spawns the receive-only
     // SNIFFER instead of the sink session (the r226 settings row's own
     // contract). r264: the dispatch moved here, after settings::open —
@@ -671,8 +561,8 @@ async fn main(spawner: Spawner) {
         }
     }
     say(b"[meter] rust tpa configured\r\n");
-    // The OpenFNB58 stream, whenever a PC program asks for it.
-    spawner.spawn(pc_link().expect("one pc-link task"));
+    // The PC programs' stream (r357: OpenFNB58's or the WITRN K2's).
+    spawner.spawn(pc_link::run().expect("one pc-link task"));
 
     // --- r123: KXTJ3 accelerometer for the screen-flip detection ---
     let accel_ok = {
@@ -1250,6 +1140,24 @@ async fn main(spawner: Spawner) {
             }
         }
 
+        if LINK_TOGGLE_ARMED.swap(false, Ordering::Relaxed) {
+            settings::PC_LINK_K2.fetch_xor(true, Ordering::Relaxed);
+            settings::save(
+                &mut flash,
+                &mut store,
+                settings::DIM_MINUTES.load(Ordering::Relaxed),
+                settings::ENERGY_IDX.load(Ordering::Relaxed),
+                settings::passthrough(),
+                settings::REC_IDX.load(Ordering::Relaxed),
+                settings::tone_muted(),
+                settings::applied(),
+            );
+            console::HID_COMMAND.signal(());
+            if ui.screen == Screen::Settings {
+                ui.set_link_k2 = settings::pc_link_k2();
+            }
+        }
+
         // r223: console 'shot' — force a full repaint of the CURRENT
         // screen with the LCD's capture sink armed: every draw primitive
         // streams to the console (tools/fnb58-shot.py replays them into
@@ -1547,6 +1455,7 @@ async fn main(spawner: Spawner) {
                             .unwrap_or(1);
                         settings::MOTION_WAKE_OFF.store(ui.set_wake_off, Ordering::Relaxed);
                         settings::IDLE_SCREEN_OFF.store(ui.set_idle_off, Ordering::Relaxed);
+                        settings::PC_LINK_K2.store(ui.set_link_k2, Ordering::Relaxed);
                         settings::save(
                             &mut flash,
                             &mut store,
@@ -1557,6 +1466,7 @@ async fn main(spawner: Spawner) {
                             ui.set_tone_muted,
                             settings::applied(),
                         );
+                        console::HID_COMMAND.signal(()); // pc_link looks at the setting
                         ui.set_mode = SetMode::Row;
                         ui.draw_hint(&mut lcd).await;
                     } else if ui.screen == Screen::Energy {
@@ -1940,6 +1850,17 @@ async fn main(spawner: Spawner) {
                         });
                         continue;
                     }
+                    if ui.screen == Screen::Settings && ui.set_row == crate::ui::SET_LINK {
+                        // r357: the PC PROTOCOL row toggles (FNB58 <-> K2);
+                        // the OK that saves it changes the USB device.
+                        ui.set_link_k2 = !ui.set_link_k2;
+                        sender.push(if ui.set_link_k2 {
+                            b"[set] pc protocol=K2\r\n"
+                        } else {
+                            b"[set] pc protocol=FNB58\r\n"
+                        });
+                        continue;
+                    }
                     if ui.screen == Screen::Settings && ui.set_row == crate::ui::SET_WAKE {
                         // r333: the MOTION WAKE row toggles (ON <-> OFF),
                         // saved by the OK.
@@ -2305,6 +2226,7 @@ async fn main(spawner: Spawner) {
                     // as throughput; a u64 clock, not the wrapping u32).
                     let now64 = embassy_time::Instant::now().as_millis();
                     energy.sample(now64, Some((mv, ua)));
+                    pc_link::publish_energy(energy.totals);
                     // r227: the graph's per-second averages (kws-x1
                     // main.rs:1225 — current and, r355, power as magnitudes).
                     power_history.sample(
@@ -2814,6 +2736,10 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
         b'p' if cmd == b"pp" => {
             PASS_TOGGLE_ARMED.store(true, Ordering::Relaxed);
             send_direct(b"[set] pd pass toggle armed\r\n");
+        }
+        b'p' if cmd == b"pl" => {
+            LINK_TOGGLE_ARMED.store(true, Ordering::Relaxed);
+            send_direct(b"[set] pc protocol toggle armed\r\n");
         }
         // r216: toggle the idle dim immediately (the same level the
         // idle logic applies, r340: 20% or off) — hardware verification without waiting

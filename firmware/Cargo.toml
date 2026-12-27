@@ -39,6 +39,8 @@ single-wire-protocols.workspace = true
 pd-protocol.workspace = true
 usbpd.workspace = true
 usbpd-traits.workspace = true
+# r357: the K2 PC link waits for a PD message or its next reading.
+embassy-futures = "0.1.2"
 heapless = "0.9"
 # r199: the ripple analysis crate (kws-x1's firmware-core split, ported).
 ripple-core.workspace = true

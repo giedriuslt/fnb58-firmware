@@ -76,7 +76,28 @@ static const uint8_t g_hid_report_desc[FNB58_HID_REPORT_DESC_SIZE] =
   0xC0                    /* End Collection                        */
 };
 
-static const uint8_t g_hid_class_desc[9] = { FNB58_HID_CLASS_DESC };
+/* The K2's: the same 64 bytes each way, on the generic desktop page. */
+static const uint8_t g_hid_k2_report_desc[FNB58_HID_K2_REPORT_DESC_SIZE] =
+{
+  0x05, 0x01,             /* Usage Page (Generic Desktop)          */
+  0x09, 0x00,             /* Usage (Undefined)                     */
+  0xA1, 0x01,             /* Collection (Application)              */
+  0x15, 0x00,             /*   Logical Minimum (0)                 */
+  0x25, 0xFF,             /*   Logical Maximum (-1, as the K2 has) */
+  0x75, 0x08,             /*   Report Size (8)                     */
+  0x95, 0x40,             /*   Report Count (64)                   */
+  0x19, 0x01,             /*   Usage Minimum (1)                   */
+  0x29, 0x08,             /*   Usage Maximum (8)                   */
+  0x81, 0x06,             /*   Input (Data,Var,Rel)                */
+  0x19, 0x01,             /*   Usage Minimum (1)                   */
+  0x29, 0x08,             /*   Usage Maximum (8)                   */
+  0x91, 0x02,             /*   Output (Data,Var,Abs)               */
+  0xC0                    /* End Collection                        */
+};
+
+uint8_t fnb58_hid_k2;
+
+static uint8_t g_hid_class_desc[9] = { FNB58_HID_CLASS_DESC };
 
 /* ------------------------------------------------------------------ */
 /* class handlers                                                      */
@@ -126,12 +147,23 @@ usb_sts_type fnb58_hid_setup(void *udev, usb_setup_type *setup)
             switch(setup->wValue >> 8)
             {
               case 0x21: /* HID class descriptor */
-                usbd_ctrl_send(pudev, (uint8_t *)g_hid_class_desc,
+                g_hid_class_desc[FNB58_HID_CLASS_DESC_SIZE_AT] =
+                  fnb58_hid_k2 ? FNB58_HID_K2_REPORT_DESC_SIZE
+                               : FNB58_HID_REPORT_DESC_SIZE;
+                usbd_ctrl_send(pudev, g_hid_class_desc,
                                MIN(sizeof(g_hid_class_desc), setup->wLength));
                 break;
               case 0x22: /* HID report descriptor */
-                usbd_ctrl_send(pudev, (uint8_t *)g_hid_report_desc,
-                               MIN(sizeof(g_hid_report_desc), setup->wLength));
+                if(fnb58_hid_k2)
+                {
+                  usbd_ctrl_send(pudev, (uint8_t *)g_hid_k2_report_desc,
+                                 MIN(sizeof(g_hid_k2_report_desc), setup->wLength));
+                }
+                else
+                {
+                  usbd_ctrl_send(pudev, (uint8_t *)g_hid_report_desc,
+                                 MIN(sizeof(g_hid_report_desc), setup->wLength));
+                }
                 break;
               default:
                 usbd_ctrl_unsupport(pudev);

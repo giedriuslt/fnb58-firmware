@@ -718,9 +718,10 @@ erased) on first use.
 `[word, !word]` records append after the claim, the scan walks claims
 oldest-first with the later record winning, and only the newest sector ever
 has room (an erase happens once per ~10,240 records, never during a save). The
-settings word: idle-dim minutes in bits 6..0 (0/1/2/5/10), the idle screen
-**off** flag in bit 7 (zero = 20 %; firmware before r340 skips the dim time of a
-record with it set and keeps an earlier one), energy-save index in bits 10..8,
+settings word: idle-dim minutes in bits 5..0 (0/1/2/5/10), the PC link's
+**K2** flag in bit 6 (zero = FNB58; r357), the idle screen
+**off** flag in bit 7 (zero = 20 %; firmware that does not know bit 6 or 7 skips the dim
+time of a record with it set and keeps an earlier one), energy-save index in bits 10..8,
 PD PASSTHROUGH in bit 11, REC interval index in bits 14..12, the
 button-click **mute** flag in bit 15 (zero = click on, so old records keep the
 click), the one-shot boot target in bits 16..29, and the motion-wake **off**
@@ -788,6 +789,7 @@ panic.
 | `af` `ad` `ap` | AFC diagnostics: handshake commit, direct entry, ping-width sweep |
 | `c` | applied calibration and raw meter registers |
 | `pp` | toggle PD PASSTHROUGH (saved) |
+| `pl` | toggle PC PROTOCOL, FNB58 or K2 (saved; the COM port changes) |
 | `bt` | toggle the button click (saved) |
 | `b` | toggle the idle screen now (20 % or off, as IDLE SCREEN is set) |
 | `a`, `rs`, `r2`, `m` | ADC pin scan, ripple DMA burst checks, DMA engine test |
@@ -797,7 +799,7 @@ panic.
 | `run-bootloader` | soft reset into the USB bootloader |
 | `z` `z2` `y<n>` | I²C trace and start delay (`i2c-trace` builds only) |
 
-## PC link (OpenFNB58 protocol)
+## PC link (OpenFNB58 or WITRN K2 protocol)
 
 The running tester is one USB device, `2E3C:5558` (the stock FNB58's id), with
 two functions that work at the same time (r353, `firmware/c/fnb58_composite.c`):
@@ -828,6 +830,47 @@ sensor (VREFINT corrected); D+/D− come from the ADC3 taps. Trigger commands
 
 Windows pitfall: if WinUSB/libusb was ever bound to `2E3C:5558`, hidapi sees
 nothing; uninstall the device and driver, then replug.
+
+### As a WITRN K2 (r357)
+
+SETTINGS > **PC PROTOCOL** = K2 (saved, applied at once: the tester leaves USB
+for 0.5 s) makes the same composite device `0716:5060`, "WITRN.K2", for the K2's
+PC programs, such as
+[witrn_pd_sniffer](https://github.com/JohnScotttt/witrn_pd_sniffer). The console
+keeps working but gets another COM port, since Windows ties it to the USB id.
+OpenFNB58 finds the tester only with the setting at FNB58. The code is
+`firmware/src/pc_link.rs`; the reports are in `trigger-core/src/witrn.rs`.
+
+The K2's programs send nothing and only read. 64-byte reports, little endian:
+
+| Bytes | Measurement, 100/s |
+|---|---|
+| 0–1, 8–9 | `FF 55`, `1A 34` |
+| 2–5 | a clock (here ms since boot) |
+| 14, 18 | f32 Ah, Wh (the ENERGY screen's totals) |
+| 22, 26 | u32 s: since the energy reset, since boot |
+| 30, 34 | f32 D+, D− in V |
+| 38, 42 | f32 °C, inside and external sensor (both the MCU's die) |
+| 46, 50 | f32 V, A (the size only, as on the screen) |
+| 55, 56 | CC1, CC2 in 0.1 V: **not measured**, the typical voltage of the charger's Rp level the FUSB302 last saw |
+| 62, 63 | sums of bytes 8–61 and 0–61 |
+
+| Bytes | PD message, as it is heard |
+|---|---|
+| 0 | `FE` |
+| 1 | message length + 1 |
+| 2 | `E0` SOP, `C0` SOP', `A0` SOP'' (`80`, `60` their debug forms) |
+| 3… | header and data, without the CRC |
+
+PD messages come from the passthrough sniffer, from the boot listener (the
+charger repeats its offer until something answers) and from the tester's own
+contract, its messages included. Missing: the GoodCRCs the FUSB302 sends by
+itself, and Hard Resets. The host has no known command to make a K2 send PD, so
+there is none here.
+
+The stream runs while the PC takes the reports (Windows may do that with no
+program open) and stops 1 s after the last one; the meter averages less
+meanwhile, as in the FNB58's stream.
 
 ## Screenshot tool
 

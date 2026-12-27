@@ -57,12 +57,13 @@ pub fn dim_minutes_to_record(minutes: u32) -> Option<u32> {
     }
 }
 
-/// Decode a record word's dim-minutes setting: bits 0..6 (bit 7 is
-/// [`IDLE_SCREEN_OFF`] since r340), valid values only. r226: the bits above now carry the energy-memory index
+/// Decode a record word's dim-minutes setting: bits 0..5 (bit 6 is
+/// [`PC_LINK_K2`] since r357, bit 7 [`IDLE_SCREEN_OFF`] since r340), valid
+/// values only. r226: the bits above now carry the energy-memory index
 /// (the r218 reservation taken) — they are ignored here.
 pub fn dim_minutes_from_record(word: u32) -> Option<u32> {
-    match word & 0x7F {
-        0 | 1 | 2 | 5 | 10 => Some(word & 0x7F),
+    match word & 0x3F {
+        0 | 1 | 2 | 5 | 10 => Some(word & 0x3F),
         _ => None,
     }
 }
@@ -244,6 +245,17 @@ pub fn idle_screen_off_from_record(word: u32) -> bool {
     word & IDLE_SCREEN_OFF != 0
 }
 
+/// r357: bit 6 = the PC link speaks the WITRN K2's protocol instead of the
+/// FNB58's (the SET screen's PC PROTOCOL row). Every older record has it clear.
+/// Firmware before r357 treats a word with it like [`IDLE_SCREEN_OFF`]: only
+/// the dim time is skipped.
+pub const PC_LINK_K2: u32 = 1 << 6;
+
+/// r357: decode a record word's PC-link flag (true = WITRN K2).
+pub fn pc_link_k2_from_record(word: u32) -> bool {
+    word & PC_LINK_K2 != 0
+}
+
 /// The scan fold's carried findings: the newest dim minutes, the newest
 /// energy-memory index and the newest calibration fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -261,6 +273,8 @@ pub struct ScanState {
     /// r340: false (the idle screen stays at 20 %) until a record says
     /// otherwise.
     pub idle_screen_off: bool,
+    /// r357: false (the FNB58's PC link) until a record says otherwise.
+    pub pc_link_k2: bool,
     pub cal: Found,
 }
 
@@ -300,6 +314,7 @@ pub fn scan_records(
             state.boot = word & 0x3FFF_0000;
             state.motion_wake_off = motion_wake_off_from_record(word);
             state.idle_screen_off = idle_screen_off_from_record(word);
+            state.pc_link_k2 = pc_link_k2_from_record(word);
         }
         slot += RECORD;
         if slot + RECORD > end {
@@ -501,6 +516,28 @@ mod tests {
             }
         }
         assert!(!ScanState::default().idle_screen_off);
+    }
+
+    /// r357: the PC-link flag shares the low byte with the dim time and the
+    /// idle-screen flag.
+    #[test]
+    fn pc_link_flag_roundtrips_and_old_words_are_fnb58() {
+        for minutes in [0, 1, 2, 5, 10] {
+            for idle in [0, IDLE_SCREEN_OFF] {
+                let fnb58 = settings_word(minutes, 4, true, 7, true) | idle | MOTION_WAKE_OFF;
+                let k2 = fnb58 | PC_LINK_K2;
+                assert!(!Found::default().read(k2));
+                let scan = |words: &[u32]| {
+                    let words = words.iter().map(|&w| (w, !w));
+                    scan_records(words, ScanState::default(), FIRST + 4 * RECORD).0
+                };
+                assert_eq!(scan(&[k2]).dim, Some(minutes));
+                assert!(scan(&[k2]).pc_link_k2 && !scan(&[fnb58]).pc_link_k2);
+                assert_eq!(ScanState { pc_link_k2: false, ..scan(&[k2]) }, scan(&[fnb58]));
+                assert_eq!(scan(&[k2, fnb58]), scan(&[fnb58]));
+            }
+        }
+        assert!(!ScanState::default().pc_link_k2);
     }
 
     #[test]

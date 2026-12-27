@@ -1213,6 +1213,7 @@ fn rp_label(rp: Option<pd_protocol::pd_sniff::Rp>) -> &'static [u8] {
 /// Render + publish the sniff state (the head and the message rows,
 /// oldest first).
 async fn publish_sniff(state: &SniffState, cc: Option<u8>) {
+    pd_phy::publish_cc(cc.unwrap_or(0), state.rp);
     let log = &state.log;
     let mut head = [0u8; 24];
     let mut n = 0;
@@ -1644,6 +1645,7 @@ async fn sniff_loop(
                     if fusb302_pd::pd_sniff::from_sink(frame.sop(), frame.header()) {
                         EXTERNAL_PD.store(true, Ordering::Relaxed);
                     }
+                    pd_phy::wire(frame.sop(), packet.message());
                     state.record(&frame);
                     publish_device(state.contract.current());
                     if auto {
@@ -2415,6 +2417,7 @@ async fn listen() {
                     break sniffer;
                 }
                 Listen::NoSource(cc) => {
+                    pd_phy::publish_cc(0, None);
                     failing = false;
                     wake_candidate = false;
                     other = None;
@@ -2682,6 +2685,7 @@ async fn listen() {
                     if fusb302_pd::pd_sniff::quiet(status0) {
                         if let Some(rp) = fusb302_pd::pd_sniff::rp(status0) {
                             gone_since = None;
+                            pd_phy::publish_cc(sniffer.selected(), Some(rp));
                             if rp != fusb302_pd::pd_sniff::Rp::Default {
                                 low_attach = None;
                             }
@@ -2715,6 +2719,7 @@ async fn listen() {
                             // Unacknowledged offers repeat: keep the last.
                             state.log = pd_protocol::pd_sniff::Log::new();
                         }
+                        pd_phy::wire(frame.sop(), packet.message());
                         state.record(&frame);
                         if frame.header() & fusb302_pd::header::EXTENDED == 0
                             && let Ok(caps) = frame.advertisements()

@@ -8,7 +8,7 @@
 //! same silicon and revision as kws-x1's, DEVICE_ID 0x91 verified in r20):
 //! our firmware leaves the chip untouched until a scan starts.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use embedded_hal_async::i2c::{ErrorType, I2c, Operation};
 
 use crate::pd_task::BUS;
@@ -29,6 +29,45 @@ const EMARKER_CABLE: u32 = 0x0008_2040;
 /// MDAC 0x31 = a 2.100 V CC comparator with MEAS_VBUS clear (kws-x1's value;
 /// the sink start does not depend on it, the inspection gates do).
 pub const MEASURE: u8 = 0x31;
+
+/// r357: the PD messages for the PC link, as K2 reports: heard ones and the
+/// meter's own. Filled only while a PC program reads them ([`WIRE_ON`]).
+pub static WIRE: embassy_sync::channel::Channel<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    [u8; trigger_core::witrn::REPORT],
+    24,
+> = embassy_sync::channel::Channel::new();
+pub static WIRE_ON: AtomicBool = AtomicBool::new(false);
+/// Messages the full queue refused.
+pub static WIRE_LOST: AtomicU32 = AtomicU32::new(0);
+
+/// r357: CC1 and CC2 in 0.1 V for the K2's reports. Not measured: the typical
+/// voltage of the level the FUSB302 last saw the charger's Rp at; 0 = no Rp.
+pub static CC_DV: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+
+/// The charger's Rp level on CC `cc` (1 or 2), or `None`: no charger.
+pub fn publish_cc(cc: u8, rp: Option<fusb302_pd::pd_sniff::Rp>) {
+    use fusb302_pd::pd_sniff::Rp;
+    let dv = match rp {
+        Some(Rp::Default) => 4,
+        Some(Rp::Current1A5) => 9,
+        Some(Rp::Current3A0) => 17,
+        None => 0,
+    };
+    for (slot, n) in CC_DV.iter().zip(1..) {
+        slot.store(if n == cc { dv } else { 0 }, Ordering::Relaxed);
+    }
+}
+
+/// Queue one PD message (header and data) for the PC link.
+pub fn wire(sop: fusb302_pd::pd_rx::Sop, message: &[u8]) {
+    if WIRE_ON.load(Ordering::Relaxed)
+        && let Some(report) = trigger_core::witrn::pd_message(sop, message)
+        && WIRE.try_send(report).is_err()
+    {
+        WIRE_LOST.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 pub struct FnbPlatform;
 static RX_IDLE: AtomicBool = AtomicBool::new(false);
@@ -86,6 +125,9 @@ impl fusb302_pd::phy::Platform for FnbPlatform {
     }
     fn dbg_mark(mark: u16) {
         crate::dbg_stage(mark);
+    }
+    fn wire(sop: fusb302_pd::pd_rx::Sop, message: &[u8]) {
+        wire(sop, message);
     }
     async fn vbus_raw<B: I2c>(bus: &mut B) -> Result<u16, Error<B::Error>> {
         let mut raw = [0; 2];

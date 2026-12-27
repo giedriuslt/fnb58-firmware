@@ -425,8 +425,9 @@ pub const SET_TONE: usize = 3;
 pub const SET_ENERGY: usize = 4;
 pub const SET_REC: usize = 5;
 pub const SET_PASS: usize = 6;
+pub const SET_LINK: usize = 7;
 /// r253: how many rows there are; the main loop's cursor wraps on it.
-pub const SET_ROWS: usize = 7;
+pub const SET_ROWS: usize = 8;
 /// r340: the SET cards' geometry, two columns of up to SET_COLUMN cards.
 /// The last one ends at 205, above the hint. A card's label starts 3 rows
 /// above its top edge (card()), so the gap between cards must be 3 or more.
@@ -572,6 +573,9 @@ pub struct Ui {
     /// r340: the IDLE SCREEN row's edited value (true = fully off), re-read
     /// from the applied value on entry.
     pub set_idle_off: bool,
+    /// r357: the PC PROTOCOL row's edited value (true = WITRN K2), re-read
+    /// from the applied value on entry.
+    pub set_link_k2: bool,
     /// r221: the calibration wizard (created fresh on the OK that
     /// enters it, from the applied calibration; nothing applies until
     /// the last OK). r226: `cal_active` gates the wizard — without it
@@ -1056,6 +1060,7 @@ impl Ui {
             set_tone_muted: false,
             set_wake_off: false,
             set_idle_off: false,
+            set_link_k2: false,
             set_mode: SetMode::Idle,
             set_row: 0,
             set_energy: 0,
@@ -1869,6 +1874,7 @@ impl Ui {
             self.set_tone_muted = crate::settings::tone_muted();
             self.set_wake_off = !crate::settings::motion_wake();
             self.set_idle_off = crate::settings::idle_screen_off();
+            self.set_link_k2 = crate::settings::pc_link_k2();
             self.set_mode = SetMode::Idle;
         }
         // r226: the calibration screen lands on the applied summary; the
@@ -3363,7 +3369,7 @@ impl Ui {
     /// r253: a fifth row, BUTTON TONE (ON/OFF) — the click on every
     /// press; the cards tighten to fit (SET_ROWS and its consts). r333: a
     /// sixth, MOTION WAKE (ON/OFF). r340: a seventh, IDLE SCREEN (20%/OFF),
-    /// and two columns.
+    /// and two columns. r357: an eighth, PC PROTOCOL (FNB58/K2).
     pub async fn draw_settings(&mut self, lcd: &mut Lcd) {
         // r335: one word per row (Ui::page_changes): its value, and whether
         // the cursor is on it. Every key press used to clear the whole body.
@@ -3375,6 +3381,7 @@ impl Ui {
         values[SET_ENERGY] = self.set_energy;
         values[SET_REC] = self.set_rec;
         values[SET_PASS] = usize::from(self.set_passthrough);
+        values[SET_LINK] = usize::from(self.set_link_k2);
         let cursor = |i: usize| self.set_mode != SetMode::Idle && self.set_row == i;
         let mut keys: PageKeys = [0; 12];
         keys[0] = SET_PAGE;
@@ -3404,6 +3411,7 @@ impl Ui {
         let tone_value: &[u8] = if self.set_tone_muted { b"OFF" } else { b"ON" };
         let wake_value: &[u8] = if self.set_wake_off { b"OFF" } else { b"ON" };
         let idle_value: &[u8] = if self.set_idle_off { b"OFF" } else { b"20%" };
+        let link_value: &[u8] = if self.set_link_k2 { b"K2" } else { b"FNB58" };
         // r239: the REC interval row — the interval a FRESH recording
         // starts with (a resumed log keeps its own).
         let rec_value: &[u8] = match crate::settings::REC_INTERVALS
@@ -3431,6 +3439,7 @@ impl Ui {
         rows[SET_ENERGY] = (b"ENERGY SAVE", energy_value);
         rows[SET_REC] = (b"RECORD INTERVAL", rec_value);
         rows[SET_PASS] = (b"PD PASSTHROUGH", pass_value);
+        rows[SET_LINK] = (b"PC PROTOCOL", link_value);
         for (i, (label, value)) in rows.iter().enumerate() {
             let was = old.map(|old| old[1 + i]);
             if was == Some(keys[1 + i]) {

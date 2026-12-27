@@ -202,7 +202,7 @@ async fn main(spawner: Spawner) {
     unsafe {
         cortex_m::peripheral::NVIC::unmask(interrupt::USBFS_L_CAN1_RX0);
         cortex_m::peripheral::NVIC::unmask(interrupt::USBFS_H_CAN1_TX);
-        fnb58_usb_init();
+        fnb58_usb_init(0);
     }
     fn say(msg: &[u8]) {
         console::boot_log().push(msg);

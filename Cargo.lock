@@ -395,6 +395,7 @@ dependencies = [
  "cortex-m-rt",
  "embassy-at32",
  "embassy-executor 0.10.0",
+ "embassy-futures",
  "embassy-sync",
  "embassy-time",
  "embedded-hal-async",

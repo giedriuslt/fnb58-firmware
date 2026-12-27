@@ -20,7 +20,9 @@ use embassy_at32::pac::at32f403a::interrupt;
 // --- Vendor C stack glue (compiled by build.rs into libvendorusb.a) ---
 
 unsafe extern "C" {
-    pub(crate) fn fnb58_usb_init();
+    pub(crate) fn fnb58_usb_init(k2: u32);
+    pub(crate) fn fnb58_usb_leave();
+    pub(crate) fn fnb58_usb_return(k2: u32);
     pub(crate) fn fnb58_usb_recv(buffer: *mut u8) -> u16;
     pub(crate) fn fnb58_usb_send(data: *const u8, len: u16) -> i32;
     pub(crate) fn fnb58_usb_configured() -> u32;
@@ -29,7 +31,8 @@ unsafe extern "C" {
     pub(crate) fn fnb58_hid_rx(buffer: *mut u8) -> u16;
 }
 
-/// r353: a PC-link command arrived (from the USB interrupt).
+/// r353: a PC-link command arrived (from the USB interrupt). r357: or the
+/// PC PROTOCOL setting changed.
 pub(crate) static HID_COMMAND: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 #[unsafe(no_mangle)]

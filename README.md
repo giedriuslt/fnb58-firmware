@@ -56,6 +56,9 @@ scriptable USB console.
   scriptable.
 - **PC link**, at the same time as the console: speaks the stock FNB58 HID
   protocol, so [OpenFNB58](https://github.com/yeckel/OpenFNB58) works unchanged.
+  With SETTINGS > PC PROTOCOL = K2 it speaks the WITRN K2's instead, which also
+  carries the PD messages, for
+  [witrn_pd_sniffer](https://github.com/JohnScotttt/witrn_pd_sniffer).
 - Updates over USB through a CRC-checked bootloader: an interrupted update
   cannot brick the tester.
 
@@ -178,8 +181,8 @@ Plug the tester into the PC normally and run:
 python tools/fnb58-flash.py fnb58-app-<version>.bin
 ```
 
-The script finds the tester's COM port by its USB id (`2E3C:5558`, in update
-mode `2E3C:5740`). With more than one tester connected, give the port first:
+The script finds the tester's COM port by its USB id (`2E3C:5558`, as a K2
+`0716:5060`, in update mode `2E3C:5740`). With more than one tester connected, give the port first:
 `fnb58-flash.py COM6 <file>`. The other scripts in `tools` that talk to the
 running tester do the same. The running firmware jumps into the bootloader by
 itself; if it ever doesn't, hold **OK** while plugging in. The flasher checks
@@ -232,6 +235,9 @@ cargo run --manifest-path tools/docs-shots/Cargo.toml -- docs/screens
   the UI design, the PD stack (`fusb302-pd`, `pd-protocol`), the charging
   protocol crates and many features are ported from it.
 - [OpenFNB58](https://github.com/yeckel/OpenFNB58): the PC-link protocol.
+- [witrn_pd_sniffer](https://github.com/JohnScotttt/witrn_pd_sniffer) and its
+  `witrnhid`, [witrn-usb-tester](https://github.com/arm64x/witrn-usb-tester): the
+  WITRN K2's PC protocol.
 - [`embassy-at32`](https://github.com/giedriuslt/at32f403a-embassy-rs): the
   AT32F403A HAL.
 

@@ -18,10 +18,26 @@ usbd_core_type usb_core_dev;
 extern void fnb58_usbd_event_hook(void);
 extern usbd_class_handler fnb58_composite_class_handler;
 extern usbd_desc_handler fnb58_composite_desc_handler;
+extern void fnb58_composite_identity(uint8_t k2);
 
-/* Enumerate as the composite device: console + PC link (fnb58_composite.c). */
-void fnb58_usb_init(void)
+/* r357: change to the other identity, in two steps with time between them for
+   the host to see the device gone. */
+void fnb58_usb_leave(void)
 {
+  usbd_disconnect(&usb_core_dev);
+}
+
+void fnb58_usb_return(uint32_t k2)
+{
+  fnb58_composite_identity(k2 != 0);
+  usbd_connect(&usb_core_dev);
+}
+
+/* Enumerate as the composite device: console + PC link (fnb58_composite.c),
+   an FNB58 or (k2 nonzero) a WITRN K2. */
+void fnb58_usb_init(uint32_t k2)
+{
+  fnb58_composite_identity(k2 != 0);
   /* The 48 MHz USB clock is already programmed by the Rust clock setup:
      192 MHz PLL from the 8 MHz crystal (vendor-proven on this board) with
      CRM_USB_DIV_4. The example does not reset the cell here - neither do
