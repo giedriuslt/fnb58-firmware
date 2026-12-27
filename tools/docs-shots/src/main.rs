@@ -293,7 +293,7 @@ fn main() {
         }
         pd::SNIFF_HISTORY.lock(|history| history.borrow_mut().publish(1, 27, &rows));
     }
-    shoot(&out, "09-sniff", &mut ui, Screen::Sniff, |ui, lcd| block_on(ui.draw_sniff(lcd)));
+    shoot(&out, "09-sniff", &mut ui, Screen::Sniff, |ui, lcd| block_on(ui.draw_sniff(lcd, 0)));
     pd::SNIFFING.store(false, Relaxed);
 
     // 10. RIPPLE: a switching charger's ripple at 20 us/div.

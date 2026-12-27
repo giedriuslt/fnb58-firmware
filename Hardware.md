@@ -491,7 +491,8 @@ PD:
   seven, OK starts scrolling, LEFT goes to older and RIGHT to newer messages (held:
   ten a second), OK or BACK returns to the live list. New messages do not move a
   scrolled view; its place is shown as `12-18/27`. The device or the charger
-  leaving ends the scrolling.
+  leaving ends the scrolling. The live list is drawn in place, at most five times
+  a second (r350).
   PROFILES and CABLE show **PASSTHROUGH: SINK OFF**. PD requests (pages and
   console) are refused, never queued. Once the device talks PD (or VBUS was
   already raised) the D+/D- triggers answer **PD BUSY**, and one already running

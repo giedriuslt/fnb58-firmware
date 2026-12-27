@@ -496,6 +496,8 @@ pub struct Ui {
     /// (None = the newest ones), and the log it was opened on.
     sniff_top: Option<u32>,
     sniff_log: u32,
+    /// r350: when the list was last drawn (boot-relative ms).
+    sniff_at: u32,
     /// r343: the MCU's temperature in whole degrees C (SETTINGS' footer;
     /// None = not read yet).
     pub temp_c: Option<i32>,
@@ -737,6 +739,8 @@ async fn card(lcd: &mut Lcd, x0: u16, y0: u16, x1: u16, y1: u16, label: &[u8], c
 /// sniffer stopped, the notices from `NOTICE` on.
 const STOPPED: u32 = 1 << 30;
 const NOTICE: u32 = 1 << 31;
+/// r350: the least time between two draws of the live list.
+const SNIFF_REDRAW_MS: u32 = 200;
 
 /// r349: the running sniffer heard more messages than one screen shows.
 fn sniff_scrollable() -> bool {
@@ -1013,6 +1017,7 @@ impl Ui {
             sniff_drawn: (u32::MAX, None),
             sniff_top: None,
             sniff_log: 0,
+            sniff_at: 0,
             temp_c: None,
             flip_drawn: false,
             locked: false,
@@ -4308,8 +4313,9 @@ impl Ui {
     /// count) and the heard messages, oldest first, via the vendored
     /// describe(). Without the passthrough setting: the notice.
     /// Redraws on the published message count. r349: while scrolling, the rows
-    /// stay on the chosen messages and are drawn over in place.
-    pub async fn draw_sniff(&mut self, lcd: &mut Lcd) {
+    /// stay on the chosen messages and are drawn over in place. r350: the live
+    /// list too, at most every [`SNIFF_REDRAW_MS`] (PD messages come in bursts).
+    pub async fn draw_sniff(&mut self, lcd: &mut Lcd, now_ms: u32) {
         use core::sync::atomic::Ordering;
         // One consistent copy; the lock is not held across the draw (r268).
         let view = crate::pd_task::SNIFF_HISTORY
@@ -4386,21 +4392,31 @@ impl Ui {
         if drawn == self.sniff_drawn {
             return;
         }
-        // Scrolling draws seven full rows over a list already there.
+        // Every line is padded, so a list is drawn over the one already there
+        // (r350: live too; the clear at every message made it flicker).
         let list_there = self.sniff_drawn.0 < NOTICE && self.sniff_drawn.0 & !STOPPED != 0;
+        // The next pass shows what a held-back one did not. Buttons do not wait.
+        if list_there
+            && m != 0
+            && self.sniff_drawn.1.is_none()
+            && self.sniff_top.is_none()
+            && now_ms.wrapping_sub(self.sniff_at) < SNIFF_REDRAW_MS
+        {
+            return;
+        }
+        self.sniff_at = now_ms;
         self.sniff_drawn = drawn;
-        if self.sniff_top.is_none() || !list_there {
+        if m == 0 || !list_there {
             lcd.fill_window(0, 32, 319, 210, BLACK).await;
         }
         // The head: "SNIFF CC1 RP3.0A M:9" (kws-x1's SNIFF line).
         // r268: the published head/rows are 24 bytes and a full one has
         // no NUL — the old 24-byte copy then wrote h[24] / buf[24] (a
         // bounds PANIC: the freeze whenever a 24-char row such as "SNK
-        // RQ1 FIX 15.00V 3.00A" arrived, i.e. a >= 10 V request). Draw
-        // straight from the 24 bytes (draw_text stops at a NUL or the end;
-        // text() would also cut the 24th character).
+        // RQ1 FIX 15.00V 3.00A" arrived, i.e. a >= 10 V request). field()
+        // takes up to 32 (text() would cut the 24th character).
         let head = *crate::pd_task::SNIFF_HEAD.lock().await;
-        lcd.draw_text(8, 38, &head, 2, CYAN, BLACK).await;
+        field(lcd, 8, 38, &head, 24, false, 2, CYAN).await;
         // "PASSTHROUGH RX ONLY NO TX NO GOODCRC" (kws-x1's notices), and
         // the waiting state while no message has arrived (kws-x1's
         // "WAITING FOR PD TRAFFIC" — a source only transmits to a sink's
@@ -4416,10 +4432,9 @@ impl Ui {
             let n = crate::push_dec(&mut l, n, m);
             field(lcd, 8, 62, &l[..n], 32, false, 1, YELLOW).await;
         } else if stopped {
-            // 24 characters: past text()'s 23-character cut.
-            lcd.draw_text(8, 62, b"SNIFFER STOPPED - REBOOT", 1, ORANGE, BLACK).await;
+            field(lcd, 8, 62, b"SNIFFER STOPPED - REBOOT", 32, false, 1, ORANGE).await;
         } else {
-            text(lcd, 8, 62, b"RX ONLY - NO TX NO CRC", 1, GRAY).await;
+            field(lcd, 8, 62, b"RX ONLY - NO TX NO CRC", 32, false, 1, GRAY).await;
         }
         if m == 0 && !stopped {
             text(lcd, 84, 92, b"WAITING FOR PD", 2, GRAY).await;
@@ -4427,7 +4442,7 @@ impl Ui {
         }
         // The messages, oldest first.
         for (i, row) in view.rows.iter().enumerate() {
-            lcd.draw_text(8, 86 + i as u16 * 17, row, 1, WHITE, BLACK).await;
+            field(lcd, 8, 86 + i as u16 * 17, row, 24, false, 1, WHITE).await;
         }
         self.draw_hint(lcd).await;
     }

@@ -95,7 +95,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r349",
+    None => b"r350",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -1044,7 +1044,7 @@ async fn main(spawner: Spawner) {
         // r233: the PD SNIFF screen — same gate (the rows come from the
         // pd_task's sniffer log; the identity gates the redraw).
         if ui.screen == Screen::Sniff && !pd_task::BUSY.load(Ordering::Relaxed) {
-            ui.draw_sniff(&mut lcd).await;
+            ui.draw_sniff(&mut lcd, now_ms).await;
         }
 
         // r325: the flipped-plug tag in the title bar of every screen. One
@@ -1292,7 +1292,7 @@ async fn main(spawner: Spawner) {
                     Screen::Energy => ui.draw_energy(&mut lcd, energy.totals, energy_save_ok).await,
                     Screen::Graph => ui.draw_graph(&mut lcd, &power_history).await,
                     Screen::Pd => ui.draw_pd(&mut lcd, &pd_task::VIEW).await,
-                    Screen::Sniff => ui.draw_sniff(&mut lcd).await,
+                    Screen::Sniff => ui.draw_sniff(&mut lcd, now_ms).await,
                     Screen::Rec => ui.draw_rec(&mut lcd).await,
                     Screen::Cable => ui.draw_cable(&mut lcd).await,
                     Screen::Profiles => ui.draw_profiles(&mut lcd).await,
