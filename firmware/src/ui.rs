@@ -3155,33 +3155,43 @@ impl Ui {
                     .any(|d| d * (COLS - 1) / HORIZONTAL_DIVISIONS as usize == x);
                 let (lo, hi) = trace[x];
                 let bar_top = span - i32::from(bar[x]);
-                for (row, pixel) in pixels.iter_mut().enumerate() {
-                    let r = row as i32;
-                    // r280: the frame (outer grid rows/columns) is drawn
-                    // on top of everything below; the bars and the trace
-                    // used to paint over its bottom row and side columns,
-                    // so they looked to spill out of the box.
-                    let frame = x == 0 || x == COLS - 1 || row == 0 || row == ROWS - 1;
-                    let mut color = if grid_col || grid_row[row] { RULE } else { BLACK };
-                    if bar[x] > 0 && r >= bar_top {
-                        color = SPECTRUM;
+                // r364: layer by layer, each over its own rows only (testing
+                // every layer for every pixel took 69 ms a plot).
+                for (pixel, &rule) in pixels.iter_mut().zip(&grid_row) {
+                    *pixel = if grid_col || rule { RULE } else { BLACK };
+                }
+                if bar[x] > 0 {
+                    pixels[bar_top as usize..].fill(SPECTRUM);
+                }
+                let label = |label: &Label, pixels: &mut [u16; ROWS]| {
+                    let dx = x as i32 - label.x;
+                    if dx < 0 || dx >= label.len as i32 * 6 {
+                        return;
                     }
-                    if let Some(c) = under.as_ref().and_then(|l| l.pixel(x as i32, r)) {
-                        color = c;
-                    }
-                    if lo <= hi && row >= lo as usize && row <= hi as usize {
-                        color = YELLOW;
-                    }
-                    for label in over.iter().flatten() {
+                    for r in label.y.max(0)..(label.y + 7).min(ROWS as i32) {
                         if let Some(c) = label.pixel(x as i32, r) {
-                            color = c;
+                            pixels[r as usize] = c;
                         }
                     }
-                    if frame {
-                        color = RULE;
-                    }
-                    *pixel = color;
+                };
+                if let Some(under) = &under {
+                    label(under, &mut pixels);
                 }
+                if lo <= hi {
+                    pixels[usize::from(lo)..=usize::from(hi)].fill(YELLOW);
+                }
+                for over in over.iter().flatten() {
+                    label(over, &mut pixels);
+                }
+                // r280: the frame (outer grid rows/columns) is drawn on top
+                // of everything; the bars and the trace used to paint over
+                // its bottom row and side columns, so they looked to spill
+                // out of the box.
+                if x == 0 || x == COLS - 1 {
+                    pixels.fill(RULE);
+                }
+                pixels[0] = RULE;
+                pixels[ROWS - 1] = RULE;
                 lcd.write_column(PLOT_LEFT + x as u16, PLOT_TOP, &pixels).await;
                 // r363: a button first; the next pass draws all of it.
                 if buttons::pending() {
