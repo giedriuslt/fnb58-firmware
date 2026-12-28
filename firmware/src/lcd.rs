@@ -347,6 +347,9 @@ impl Lcd {
     async fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
         let ca = [(x0 >> 8) as u8, x0 as u8, (x1 >> 8) as u8, x1 as u8];
         let ra = [(y0 >> 8) as u8, y0 as u8, (y1 >> 8) as u8, y1 as u8];
+        // r361b: every draw starts here. The other tasks get a turn, so the PD
+        // listener waits for one glyph or fill, not for a whole page.
+        embassy_futures::yield_now().await;
         self.cmd_data(0x2A, &ca).await; // CASET
         self.cmd_data(0x2B, &ra).await; // RASET
         self.cmd(0x2C).await; // RAMWR (pixel data follows)
@@ -553,7 +556,15 @@ impl Lcd {
 
         let smooth = font::glyph(ch, scale);
         let blocks = Self::glyph(ch);
-        let ramp = font::ramp(fg, bg);
+        // r361b: the blend is for the smooth glyphs only. It costs about as
+        // much as a third of a small character's pixels.
+        let ramp = if smooth.is_some() {
+            font::ramp(fg, bg)
+        } else {
+            let mut plain = [bg; 16];
+            plain[15] = fg;
+            plain
+        };
         let (columns, step) = (usize::from(w), usize::from(scale));
         let pixels = columns * usize::from(h);
         self.cs.set_low();

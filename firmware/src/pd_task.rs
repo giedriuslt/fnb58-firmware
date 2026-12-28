@@ -51,6 +51,33 @@ pub static START: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// r348: the FUSB302 pulled INT_N (PC13) low; rung by the EXINT ISR. Only the
 /// boot listener opens the chip's interrupt and waits on this.
 pub static INT_EDGE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// r361b: how long the boot listener takes from INT_N to its read of the chip:
+/// the cycle count at the oldest edge not served yet (0 = none), and since the
+/// last "[int]" line the reads and the longest wait in us.
+static INT_AT: AtomicU32 = AtomicU32::new(0);
+static INT_READS: AtomicU32 = AtomicU32::new(0);
+static INT_MAX_US: AtomicU32 = AtomicU32::new(0);
+
+/// In the EXINT ISR.
+pub fn int_fired() {
+    let now = cortex_m::peripheral::DWT::cycle_count() | 1;
+    let _ = INT_AT.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// The listener has the bus and reads the chip now.
+fn int_read() {
+    let at = INT_AT.swap(0, Ordering::Relaxed);
+    if at != 0 {
+        let cycles = cortex_m::peripheral::DWT::cycle_count().wrapping_sub(at);
+        INT_READS.fetch_add(1, Ordering::Relaxed);
+        INT_MAX_US.fetch_max(cycles / 192, Ordering::Relaxed);
+    }
+}
+
+/// (reads, longest wait in us) since the last call.
+pub fn int_stats() -> (u32, u32) {
+    (INT_READS.swap(0, Ordering::Relaxed), INT_MAX_US.swap(0, Ordering::Relaxed))
+}
 
 /// r171: the user-selected request target, cycled with LEFT/RIGHT on the
 /// PPS screen. The boot session arms it as-is, so
@@ -2511,6 +2538,7 @@ async fn listen() {
         // r348: from here on the chip's interrupt ends the wait below. Without it
         // the short look every LOOK_MS still finds everything, only later.
         INT_EDGE.reset();
+        INT_AT.store(0, Ordering::Relaxed);
         let mut int_logged = false;
         {
             let mut guard = BUS.lock().await;
@@ -2529,7 +2557,10 @@ async fn listen() {
         loop {
             // r319/r320: a device may be on the line: get out of its way.
             if let Some((why, before, since)) = probe.take() {
-                match release_rd(&mut sniffer, why, before, since).await {
+                let released = release_rd(&mut sniffer, why, before, since).await;
+                // Not a wait of the loop below.
+                INT_AT.store(0, Ordering::Relaxed);
+                match released {
                     Release::Released { contract } => {
                         flip.set(false);
                         other = None;
@@ -2652,6 +2683,7 @@ async fn listen() {
                 next_poll = now + embassy_time::Duration::from_millis(LOOK_MS);
                 if edge || int_low() || now >= next_full {
                     next_full = now + embassy_time::Duration::from_millis(FULL_POLL_MS);
+                    int_read();
                     sniffer.poll(bus).await.map(Some)
                 } else {
                     sniffer.look(bus).await.map(Some)

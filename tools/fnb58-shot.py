@@ -143,6 +143,7 @@ FONT_5X7 = [
 ]
 
 FILL_RE = re.compile(r"^F (\d+) (\d+) (\d+) (\d+) ([0-9a-fA-F]{4})$")
+DONE_RE = re.compile(r"\[shot\] done n=(\d+)")
 CHAR_RE = re.compile(r"^C (\d+) (\d+) (\d+) ([0-9a-fA-F]{4}) ([0-9a-fA-F]{4}) ([0-9a-fA-F]{2})$")
 
 
@@ -285,6 +286,7 @@ def main():
 
     lines = []
     done = False
+    sent = None
     t0 = time.time()
     buf = b""
     while time.time() - t0 < args.timeout:
@@ -298,6 +300,8 @@ def main():
                 sys.exit(1)
             if "[shot] done" in line:
                 done = True
+                m = DONE_RE.search(line)
+                sent = int(m.group(1)) if m else None
             if FILL_RE.match(line) or CHAR_RE.match(line):
                 lines.append(line)
         if done and not buf:
@@ -308,6 +312,10 @@ def main():
         print(f"ERROR: no [shot] done within {args.timeout}s "
               f"({len(lines)} primitives received)")
         sys.exit(1)
+
+    # A lost line would leave a hole or old text in the picture.
+    if sent is not None and sent != len(lines):
+        sys.exit(f"ERROR: the tester sent {sent} primitives, {len(lines)} arrived; try again")
 
     px, n_fills, n_chars = replay(lines)
     write_png(args.out, px)

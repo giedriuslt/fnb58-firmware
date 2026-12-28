@@ -100,7 +100,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r361",
+    None => b"r361b",
 };
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
@@ -2410,6 +2410,18 @@ async fn main(spawner: Spawner) {
         // send-failure count (f>0 = the host is not collecting packets)
         // and the PD power state (pd=1 adds the per-CC receiver diag).
         if tick.is_multiple_of(200) {
+            // r361b: the FUSB302's interrupts since the last line: the
+            // listener's reads and its longest wait from INT_N to the read.
+            let (reads, max_us) = pd_task::int_stats();
+            if reads != 0 {
+                let mut d = [0u8; 48];
+                let mut n = push_bytes(&mut d, 0, b"[int] reads=");
+                n = push_dec(&mut d, n, reads);
+                n = push_bytes(&mut d, n, b" max=");
+                n = push_dec(&mut d, n, max_us);
+                n = push_bytes(&mut d, n, b"us\r\n");
+                sender.push(&d[..n]);
+            }
             // r140: 128-wide so every field's worst case fits (the old 96
             // could overflow at 5-digit rx_packets / negative temps).
             // r190: 160 — the QC dp=/dm= fields join the line.
