@@ -100,7 +100,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r363",
+    None => b"r364",
 };
 /// r363: the least time from the end of one RIPPLE plot to the next.
 const RIPPLE_REST: Duration = Duration::from_millis(60);
@@ -2226,6 +2226,7 @@ async fn main(spawner: Spawner) {
             // r221: the power register read dropped — the displayed
             // power derives from the calibrated V/I (kws-x1 reads bus +
             // current only), one bus transaction less per read.
+            let mut overview = None;
             let ok = match (tpa_read(bus, 0x02).await, tpa_read(bus, 0x04).await) {
                 (Ok(bus), Ok(cur)) => {
                     // r221: readings go through the applied calibration
@@ -2355,9 +2356,7 @@ async fn main(spawner: Spawner) {
                     // RAW conversion: the QC thresholds were tuned on
                     // it, and kws-x1's calibration is display-path only.
                     qc_task::VBUS_MV.store((bus as u32 * 5 / 4) as u16, Ordering::Relaxed);
-                    if ui.screen == Screen::Power {
-                        ui.draw_power(&mut lcd, mv, ua, mw).await;
-                    }
+                    overview = Some((mv, ua, mw));
                     if !METER_WAS_OK.swap(true, Ordering::Relaxed) {
                         sender.push(b"[meter] reads OK\r\n");
                     }
@@ -2386,6 +2385,14 @@ async fn main(spawner: Spawner) {
                 }
             };
             let _ = ok;
+            // r364: the bus is free before the draw: the PD listener waited
+            // for all of it (up to 33 ms from INT_N to its read, bench).
+            drop(guard);
+            if ui.screen == Screen::Power
+                && let Some((mv, ua, mw)) = overview
+            {
+                ui.draw_power(&mut lcd, mv, ua, mw).await;
+            }
         }
 
         // USB serial commands (r130): 'i' + Enter = JEDEC ID,
