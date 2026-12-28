@@ -4472,7 +4472,7 @@ impl Ui {
     /// colored over the label's glyph row, then the notch black-bit it,
     /// then the text restored it — the labels strobed and the line
     /// showed through), the values stay live in place. r278: VOLTAGE
-    /// and CURRENT full width at scale 4 with their peaks beside them,
+    /// and CURRENT full width at scale 5 with their peaks beside them,
     /// POWER compact (scale 3) next to the D+/D- taps (the LINES screen
     /// is gone), no MAX card.
     pub async fn draw_power(&mut self, lcd: &mut Lcd, mv: u32, ua: i32, mw: i32) {
@@ -4480,7 +4480,7 @@ impl Ui {
         let (badge, color) = protocol_badge();
         if self.power_struct != color {
             // r278: VOLTAGE and CURRENT get a full-width card each (the
-            // value at scale 4, its session peak at the right), POWER
+            // value at scale 5, its session peak at the right), POWER
             // shrinks to a scale 3 card beside the D+/D- card (the LINES
             // screen's readout, moved here), the PROTOCOL strip below.
             card(lcd, 4, OV_V_Y, 315, OV_V_Y + 44, b"VOLTAGE", YELLOW).await;
@@ -4509,20 +4509,20 @@ impl Ui {
         // to its widest reading, so the decimal point never moves and one
         // opaque draw erases the previous text (r276). Widths: "48.000V"
         // / "12.000A" 7 cells, "336.000W" 8, "3.300V" 6.
-        // The voltage: scale 4, x 12..180 (7 x 24 px).
-        field(lcd, 12, OV_V_Y + 10, reading(mv, b"V").bytes(), 7, true, 4, YELLOW).await;
+        // The voltage: scale 5, x 12..222 (7 x 30 px).
+        field(lcd, 12, OV_V_Y + 7, reading(mv, b"V").bytes(), 7, true, 5, YELLOW).await;
         // The meter works in either direction, so the current is shown
         // as a magnitude (kws-x1's note); the arrow in the PROTOCOL strip
         // gives the direction (below).
-        field(lcd, 12, OV_I_Y + 10, reading(ua.unsigned_abs(), b"A").bytes(), 7, true, 4, CYAN).await;
+        field(lcd, 12, OV_I_Y + 7, reading(ua.unsigned_abs(), b"A").bytes(), 7, true, 5, CYAN).await;
         // The peaks: scale 2, x 226..310 (7 x 12 px), under their MAX.
         field(lcd, OV_PEAK_X, OV_V_Y + 21, reading(peak_mv, b"V").bytes(), 7, true, 2, YELLOW).await;
         field(lcd, OV_PEAK_X, OV_I_Y + 21, reading(peak_ua, b"A").bytes(), 7, true, 2, CYAN).await;
         // r279: the power LEFT-aligned at the voltage's first digit — the
-        // voltage is right-aligned in 7 x 24 px cells from x 12, so its
-        // first digit sits at x 36 below 10 V ("5.000V") and at x 12 from
-        // 10 V ("20.000V"). Scale 3 (18 px cells): 7 cells from x 36
-        // (..162) or 8 from x 12 (..156), both inside the card (..174);
+        // voltage is right-aligned in 7 x 30 px cells from x 12, so its
+        // first digit sits at x 42 below 10 V ("5.000V") and at x 12 from
+        // 10 V ("20.000V"). Scale 3 (18 px cells): 7 cells from x 42
+        // (..168) or 8 from x 12 (..156), both inside the card (..174);
         // an 8-character power ("100.000W") always starts at x 12. The
         // MAX caption + the peak (scale 1) start at the same x on the row
         // below. A change of x (the two grids don't overlap cell for
@@ -4532,7 +4532,7 @@ impl Ui {
         let px = if mv >= 10_000 || pw.bytes().len() > 7 {
             12
         } else {
-            36
+            42
         };
         if self.power_x != px {
             lcd.fill_window(8, OV_P_Y + 10, 170, OV_P_Y + 44, BLACK).await;

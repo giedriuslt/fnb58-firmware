@@ -14,6 +14,7 @@
 
 use crate::console::{push_byte, push_bytes, push_crlf};
 use crate::console;
+use crate::font;
 use embassy_at32::gpio::{AlternatePin, Drive, OutputPin, Port};
 use embassy_at32::spi::Spi;
 use embassy_time::Timer;
@@ -539,37 +540,42 @@ impl Lcd {
         &FONT_5X7[idx]
     }
 
-    /// Draw one character at (x, y), `scale` pixels per font pixel, fg on
-    /// bg. Returns the character width (5*scale). The glyph pixels are
-    /// composed into a line buffer (max scale 3: 15x21x2 = 630 B) and
-    /// streamed with one busy write.
+    /// Draw one character at (x, y) in a 5*scale x 7*scale cell, fg on bg:
+    /// anti-aliased where font.rs has the size, else the 5x7 glyph with
+    /// `scale` px per font pixel. Returns the cell's width. The pixels
+    /// stream through a small buffer inside one window, each straight to its
+    /// final colour.
     pub async fn draw_char(&mut self, x: u16, y: u16, ch: u8, scale: u8, fg: u16, bg: u16) -> u16 {
         self.capture_char(x, y, scale, fg, bg, ch);
-        let glyph = Self::glyph(ch);
-
         let w = 5 * u16::from(scale);
         let h = 7 * u16::from(scale);
-        debug_assert!((1..=4).contains(&scale), "glyph buffer is sized for scale 4");
         self.set_window(x, y, x + w - 1, y + h - 1).await;
 
-        let mut buf = [0u8; 1120];
-        let mut i = 0;
-        for r in 0..h {
-            for c in 0..w {
-                let col = glyph[(c / u16::from(scale)) as usize];
-                let color = if col & (1 << (r / u16::from(scale))) != 0 {
-                    fg
-                } else {
-                    bg
-                };
-                i = push_byte(&mut buf, i, (color >> 8) as u8);
-                i = push_byte(&mut buf, i, color as u8);
-            }
-        }
-
+        let smooth = font::glyph(ch, scale);
+        let blocks = Self::glyph(ch);
+        let ramp = font::ramp(fg, bg);
+        let (columns, step) = (usize::from(w), usize::from(scale));
+        let pixels = columns * usize::from(h);
         self.cs.set_low();
         self.dc.set_high();
-        let _ = self.spi.write_busy(&buf[..i]);
+        let mut buf = [0u8; 512];
+        let mut i = 0;
+        while i < pixels {
+            let mut n = 0;
+            for pair in buf.chunks_exact_mut(2).take(pixels - i) {
+                let level = match smooth {
+                    Some(glyph) => font::coverage(glyph, i),
+                    None => {
+                        let (row, column) = (i / columns / step, i % columns / step);
+                        if blocks[column] & (1 << row) != 0 { 15 } else { 0 }
+                    }
+                };
+                pair.copy_from_slice(&ramp[level].to_be_bytes());
+                i += 1;
+                n += 2;
+            }
+            let _ = self.spi.write_busy(&buf[..n]);
+        }
         self.cs.set_high();
         w
     }

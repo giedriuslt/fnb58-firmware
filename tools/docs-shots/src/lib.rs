@@ -103,6 +103,10 @@ pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
     }
 }
 
+/// The firmware's own anti-aliased glyphs.
+#[path = "../../../firmware/src/font.rs"]
+pub mod font;
+
 pub mod lcd {
     pub const W: u16 = 320;
     pub const H: u16 = 240;
@@ -216,15 +220,20 @@ pub mod lcd {
             if !self.chars.contains(&ch) {
                 self.stats.unknown_glyphs.push(ch);
             }
-            let glyph = self.glyphs[index];
+            let blocks = self.glyphs[index];
+            let smooth = crate::font::glyph(ch, scale);
+            let ramp = crate::font::ramp(fg, bg);
             let scale = u16::from(scale);
             let w = 5 * scale;
             let h = 7 * scale;
             let (x0, y0) = (i32::from(x), i32::from(y));
             self.blit(x0, y0, x0 + w as i32 - 1, y0 + h as i32 - 1, &format!("'{}' s{scale}", ch as char), |gx, gy| {
-                let col = glyph[((gx - x0) / i32::from(scale)) as usize];
-                let set = col & (1 << ((gy - y0) / i32::from(scale))) != 0;
-                if set { fg } else { bg }
+                let (column, row) = ((gx - x0) as usize, (gy - y0) as usize);
+                match smooth {
+                    Some(glyph) => ramp[crate::font::coverage(glyph, row * w as usize + column)],
+                    None if blocks[column / scale as usize] & (1 << (row / scale as usize)) != 0 => fg,
+                    None => bg,
+                }
             });
             w
         }

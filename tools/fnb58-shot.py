@@ -10,10 +10,11 @@ the console as one line each — this script replays them into a PNG.
 Primitive lines (lcd.rs capture_fill / capture_char):
   F x0 y0 x1 y1 cccc      fill, inclusive rect, RGB565 color in hex
   C x y s ffff bbbb hh    glyph: x, y, scale, fg, bg, char as two hex
-                          digits; the 5x7 font table is this script's
-                          own copy of lcd.rs's (bit0 = top pixel row,
-                          each font pixel is s x s screen pixels, the
-                          glyph cell is painted opaque fg/bg)
+                          digits. Scale 2, 3 and 5 glyphs come from
+                          firmware/src/font_aa.bin (see font.rs). The 5x7
+                          font table is this script's own copy of lcd.rs's
+                          (bit0 = top pixel row, each font pixel is s x s
+                          screen pixels, the cell is painted opaque fg/bg)
 
 Usage:
   python fnb58-shot.py out.png                      (port found by USB id)
@@ -28,6 +29,7 @@ import argparse
 import re
 import struct
 import sys
+from pathlib import Path
 import time
 import zlib
 
@@ -151,6 +153,41 @@ def rgb565_to_rgb888(v):
     return ((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2))
 
 
+# firmware/src/font.rs: scale -> (offset, characters), two pixels per byte.
+AA_ALL = bytes(range(0x20, 0x7F)) + b"\xB0"
+AA_BIG = b" -.0123456789AVW"
+AA = (Path(__file__).parent.parent / "firmware/src/font_aa.bin").read_bytes()
+
+
+def aa_glyph(ch, scale):
+    """The glyph's coverages (0..15) row by row, None = the 5x7 font."""
+    size = lambda s: (35 * s * s + 1) // 2
+    at3 = 96 * size(2)
+    sets = {2: (0, AA_ALL), 3: (at3, AA_ALL), 5: (at3 + 96 * size(3), AA_BIG)}
+    if scale not in sets:
+        return None
+    base, chars = sets[scale]
+    i = chars.find(ch)
+    if i < 0:
+        if scale == 5:
+            return None
+        i = 0
+    at = base + i * size(scale)
+    return [v for b in AA[at : at + size(scale)] for v in (b >> 4, b & 15)]
+
+
+def ramp(fg, bg):
+    """font.rs ramp(): the RGB888 colour of each coverage."""
+    out = []
+    for a in range(16):
+        v = 0
+        for shift, mask in ((11, 31), (5, 63), (0, 31)):
+            f, b = fg >> shift & mask, bg >> shift & mask
+            v |= (f * a + b * (15 - a) + 7) // 15 << shift
+        out.append(rgb565_to_rgb888(v))
+    return out
+
+
 def replay(lines):
     """Replay primitive lines into a W*H*3 RGB888 bytearray."""
     px = bytearray(W * H * 3)
@@ -180,20 +217,23 @@ def replay(lines):
         m = CHAR_RE.match(line)
         if m:
             x, y, scale = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            fg = rgb565_to_rgb888(int(m.group(4), 16))
-            bg = rgb565_to_rgb888(int(m.group(5), 16))
+            shades = ramp(int(m.group(4), 16), int(m.group(5), 16))
             ch = int(m.group(6), 16)
+            smooth = aa_glyph(ch, scale)
             idx = FONT_CHARS.find(ch)
             glyph = FONT_5X7[idx] if idx >= 0 else FONT_5X7[11]
             n_chars += 1
             for r in range(7 * scale):
                 for c in range(5 * scale):
-                    bit = (glyph[c // scale] >> (r // scale)) & 1
+                    if smooth:
+                        level = smooth[r * 5 * scale + c]
+                    else:
+                        level = 15 * (glyph[c // scale] >> (r // scale) & 1)
                     px_y = y + r
                     px_x = x + c
                     if 0 <= px_x < W and 0 <= px_y < H:
                         base = (px_y * W + px_x) * 3
-                        px[base : base + 3] = fg if bit else bg
+                        px[base : base + 3] = shades[level]
     return px, n_fills, n_chars
 
 
