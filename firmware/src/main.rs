@@ -100,8 +100,10 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r362",
+    None => b"r363",
 };
+/// r363: the least time from the end of one RIPPLE plot to the next.
+const RIPPLE_REST: Duration = Duration::from_millis(60);
 /// r305: the most missed REC slots one late pass fills before the
 /// recorder re-anchors its timeline instead (one minute at the 1 s
 /// interval; each fill is one 4-byte program). r306: the fills are GAP
@@ -622,7 +624,7 @@ async fn main(spawner: Spawner) {
     // --- UI: POWER + PD screens; buttons navigate (r70) ---
     // Buttons: to-GND switches, internal pull-ups latched at init
     // (README pin map: LEFT=PA15, OK=PB4, BACK=PB9, RIGHT=PB8).
-    let mut btns = buttons::Buttons::new();
+    let btns = buttons::Buttons::new();
     let mut sender = Sender::new();
     let mut ui = Ui::new();
     // r256: show the right way up from the first frame — the orientation
@@ -710,6 +712,7 @@ async fn main(spawner: Spawner) {
         cortex_m::peripheral::NVIC::unmask(interrupt::EXINT4);
         cortex_m::peripheral::NVIC::unmask(interrupt::EXINT9_5);
     }
+    spawner.spawn(buttons::run(btns).expect("one button task"));
 
     // r113: PD runs in its own task on the vendored fusb302-pd stack.
     // The main loop only raises the START signal (OK on the PD screen),
@@ -728,6 +731,7 @@ async fn main(spawner: Spawner) {
     // consumes (kws-x1 main.rs:1066-1069's receiver + held reading).
     let mut ripple_updates = ripple::RIPPLE.anon_receiver();
     let mut ripple_reading: Option<ripple_core::ripple::Reading> = None;
+    let mut ripple_drawn = embassy_time::Instant::now();
     // r221: the calibration wizard's raw-reading window (kws-x1's
     // Average, fed by the meter read below; the wizard's OK steps take
     // its mean) and the held-button repeat state for the entry steps
@@ -845,6 +849,9 @@ async fn main(spawner: Spawner) {
     // Held-button bitmask for the PD session's stop gate (persists across
     // loop iterations; r114 reset it every pass, breaking BACK-stop).
     let mut held: u8 = 0;
+    // r340: the buttons whose press only woke the dark screen: their release
+    // is not reported either.
+    let mut swallowed: u8 = 0;
     // r289: set by the PD-ACTIVE modal's OK — the main loop's reboot
     // fallback deadline (boot-relative millis).
     let mut pd_reboot_at: Option<u32> = None;
@@ -1008,8 +1015,11 @@ async fn main(spawner: Spawner) {
             // held (the task stops publishing while held anyway).
             // r228: a fresh capture gates the graphical redraw (~500
             // fills at the capture rate, not per loop tick).
+            // r363: and not before RIPPLE_REST has passed since the last draw:
+            // the captures go on meanwhile, so each pass would draw.
             let mut fresh = false;
-            if let Some(update) = ripple_updates.try_changed()
+            if ripple_drawn.elapsed() >= RIPPLE_REST
+                && let Some(update) = ripple_updates.try_changed()
                 && !ui.ripple_hold
             {
                 ripple_reading = update;
@@ -1018,6 +1028,9 @@ async fn main(spawner: Spawner) {
             let reference = Some(ripple::REFERENCE.load(Ordering::Relaxed));
             ui.draw_ripple(&mut lcd, ripple_reading.as_ref(), reference, fresh)
                 .await;
+            if fresh {
+                ripple_drawn = embassy_time::Instant::now();
+            }
         }
 
         // r226: the energy screen — same BUSY gate (the totals come
@@ -1286,14 +1299,18 @@ async fn main(spawner: Spawner) {
             }
         }
 
-        // Buttons: debounced active-low (50 ms at this cadence); events
+        // Buttons: the button task's debounced changes (r363); events
         // to the console queue, presses drive the UI screens.
-        while let Some((i, down)) = btns.poll() {
+        while let Some((i, down)) = buttons::next_event() {
+            if !down && swallowed & (1 << i) != 0 {
+                swallowed &= !(1 << i);
+                continue;
+            }
             // r340: on a dark screen the user cannot see what a press would
             // do: it only wakes the screen. No click, no page action, no
             // held bit, no release event.
             if down && BL_DIMMED.load(Ordering::Relaxed) && idle_percent() == 0 {
-                btns.swallow(i);
+                swallowed |= 1 << i;
                 BL_LAST_ACTIVITY.store(now_ms, Ordering::Relaxed);
                 BL_DIMMED.store(false, Ordering::Relaxed);
                 backlight::set_percent(100);

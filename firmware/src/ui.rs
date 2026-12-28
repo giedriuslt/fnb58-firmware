@@ -3183,6 +3183,11 @@ impl Ui {
                     *pixel = color;
                 }
                 lcd.write_column(PLOT_LEFT + x as u16, PLOT_TOP, &pixels).await;
+                // r363: a button first; the next pass draws all of it.
+                if buttons::pending() {
+                    self.ripple_tag = 0xFFFF;
+                    return;
+                }
             }
         } else {
             lcd.fill_window(PLOT_LEFT, PLOT_TOP, PLOT_RIGHT, PLOT_BOTTOM, BLACK).await;
@@ -3834,6 +3839,11 @@ impl Ui {
                 )
                 .await;
                 column = (index, None);
+                // r363: a button first; the next pass draws all of it.
+                if buttons::pending() {
+                    self.graph_drawn = (None, self.graph_trace, self.graph_window, self.graph_focus);
+                    return;
+                }
             }
             column.1 = column.1.max(sample.map(|s| self.graph_trace.value(s)));
         }

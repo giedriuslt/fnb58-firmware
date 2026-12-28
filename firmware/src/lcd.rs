@@ -267,11 +267,12 @@ impl Lcd {
     }
 
     /// One command byte (D/C low), CS toggled around it.
+    /// r363: written busily, like the pixels: a byte takes 0.3 us, but the
+    /// HAL's async wait for it sleeps until the next 1 ms tick.
     async fn cmd(&mut self, cmd: u8) {
-        let _ = self.spi.flush().await;
         self.dc.set_low();
         self.cs.set_low();
-        let _ = self.spi.write(&[cmd]).await;
+        let _ = self.spi.write_busy(&[cmd]);
         self.cs.set_high();
         self.dc.set_high();
     }
@@ -281,7 +282,7 @@ impl Lcd {
         self.cmd(cmd).await;
         self.cs.set_low();
         self.dc.set_high();
-        let _ = self.spi.write(data).await;
+        let _ = self.spi.write_busy(data);
         self.cs.set_high();
     }
 

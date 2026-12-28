@@ -20,6 +20,10 @@ pub mod buttons {
     pub const OK: usize = 1;
     pub const BACK: usize = 2;
     pub const RIGHT: usize = 3;
+
+    pub fn pending() -> bool {
+        false
+    }
 }
 
 /// main.rs's `use console::push_dec` puts this at the crate root for ui.rs.
