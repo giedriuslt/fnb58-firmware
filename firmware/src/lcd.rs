@@ -370,10 +370,19 @@ impl Lcd {
         self.cs.set_low();
         self.dc.set_high();
         let mut left = n as usize * 2;
+        let mut sent = 0usize;
         while left > 0 {
             let take = left.min(chunk.len());
             let _ = self.spi.write_busy(&chunk[..take]);
             left -= take;
+            // r362: a turn for the other tasks every 2 KB: a full screen is
+            // 150 KB. The window stays open meanwhile, so nothing but the main
+            // task may use SPI2 (the LCD and the W25Q128). Only the last chunk
+            // can be short, so `sent` meets every multiple.
+            sent += take;
+            if left > 0 && sent.is_multiple_of(2048) {
+                embassy_futures::yield_now().await;
+            }
         }
         self.cs.set_high();
     }
