@@ -22,14 +22,12 @@
 //! flash starts blank. The W25Q128 carries the stock firmware's
 //! littlefs, so a claim ERASES the sector first (flash.rs, confined to
 //! the settings region). Records still never erase: a save appends
-//! in-place, and a claim happens once per ~10,240 records (20 sectors
-//! x 512 records each).
+//! in-place, and a claim happens about once per 507 records.
 //!
-//! Second deviation (the migration): open() stops at the first
-//! UNCLAIMED candidate in claim order — claims are contiguous, and a
-//! claim beyond a gap is a relic of the r218 direction (the sector-19
-//! claim this build's predecessors left) and is ignored. kws-x1 needs
-//! no such rule (their region starts fully blank).
+//! r365: the 18 sectors are a ring (`settings_core::ring`): the claim after
+//! sector 17 is sector 0 again, erased first. Before, saving stopped for
+//! good once all of them were full (about 9,200 records; a reboot to a
+//! trigger page takes two).
 //!
 //! First setting (r218): the idle-dim timeout, 1/2/5/10 minutes or
 //! Never (0) — one word in the low byte, reserved bits zero (the
@@ -44,9 +42,9 @@
 use crate::console::{push_byte, push_bytes};
 use settings_core::calibration::{Calibration, FIELDS};
 use settings_core::energy_store::{self, Storage};
-use settings_core::{CLAIM, FIRST, FILLER, RECORD, BLANK};
+use settings_core::{FIRST, FILLER, RECORD};
 use settings_core::{dim_minutes_to_record, scan_records};
-use settings_core::{settings_word, ScanState};
+use settings_core::{ring, settings_word, ScanState};
 
 use crate::flash::{self, Flash};
 
@@ -59,6 +57,7 @@ pub const SECTORS: u32 = 20;
 /// (kws-x1 reserves two sectors for their journal the same way). The
 /// settings claims must never reach them.
 pub const ENERGY_SECTORS: [u32; 2] = [SECTORS - 2, SECTORS - 1];
+const _: () = assert!(ring::SECTORS as u32 == ENERGY_SECTORS[0]);
 
 /// The applied idle-dim timeout in minutes (0 = never) — the idle
 /// logic and the Settings screen both read this.
@@ -226,6 +225,40 @@ impl Storage for EnergyFlash<'_> {
     }
 }
 
+/// r365: the settings ring's view of the board flash (sectors 0..17).
+struct RingFlash<'a> {
+    flash: &'a mut Flash,
+    /// A read failed: what was read must not decide about an erase.
+    failed: bool,
+}
+
+impl<'a> RingFlash<'a> {
+    fn new(flash: &'a mut Flash) -> Self {
+        Self { flash, failed: false }
+    }
+}
+
+impl Storage for RingFlash<'_> {
+    fn read(&mut self, sector: usize, offset: usize) -> u32 {
+        let addr = sector as u32 * flash::SECTOR_SIZE as u32 + offset as u32;
+        self.flash.read_u32le(addr).unwrap_or_else(|()| {
+            self.failed = true;
+            0
+        })
+    }
+    fn write(&mut self, sector: usize, offset: usize, words: &[u32]) -> bool {
+        let addr = sector as u32 * flash::SECTOR_SIZE as u32 + offset as u32;
+        // 4-aligned words never cross a 256-byte page.
+        !self.failed
+            && words.iter().enumerate().all(|(i, word)| {
+                self.flash.page_program(addr + (i * 4) as u32, &word.to_le_bytes()).is_ok()
+            })
+    }
+    fn erase(&mut self, sector: usize) -> bool {
+        !self.failed && self.flash.erase_sector(sector as u32).is_ok()
+    }
+}
+
 /// r226: prepare the journal pair (before any protocol task runs).
 pub fn prepare_energy(flash: &mut Flash) -> energy_store::Preparation {
     energy_store::prepare(&mut EnergyFlash(flash))
@@ -276,6 +309,11 @@ pub fn sel_of(minutes: u32) -> usize {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Store {
     next: Option<(u32, usize)>,
+    /// r365: the sector claimed last, `None` = empty store.
+    newest: Option<usize>,
+    /// r365: open() read the flash. Without that a save could take the store
+    /// for empty and erase good settings, so it is refused.
+    ready: bool,
     /// The stored dim word (0xFF = nothing stored yet — never a valid
     /// dim record) and the stored calibration.
     saved: (u32, Calibration),
@@ -285,21 +323,16 @@ fn log(line: &[u8]) {
     crate::pd_log(line);
 }
 
-/// Read the claim word of one sector.
-fn claim_word(flash: &mut Flash, sector: u32) -> u32 {
-    flash
-        .read_u32le(sector * flash::SECTOR_SIZE as u32)
-        .unwrap_or(0)
-}
-
 /// Scan one claimed sector's records (one 4 KiB read, ~3 ms). Returns
 /// the updated scan state (later records win, kws-x1's fold) and the
-/// sector's first free slot.
-fn scan(flash: &mut Flash, sector: u32, state: ScanState) -> (ScanState, Option<(u32, usize)>) {
+/// sector's first free slot, or `Err` when the flash could not be read.
+fn scan(
+    flash: &mut Flash,
+    sector: u32,
+    state: ScanState,
+) -> Result<(ScanState, Option<(u32, usize)>), ()> {
     let mut buf = [0u8; flash::SECTOR_SIZE];
-    if flash.read_sector(sector, &mut buf).is_err() {
-        return (state, None);
-    }
+    flash.read_sector(sector, &mut buf)?;
     let words = buf
         .as_chunks::<8>().0.iter()
         .map(|pair| {
@@ -311,17 +344,18 @@ fn scan(flash: &mut Flash, sector: u32, state: ScanState) -> (ScanState, Option<
         .skip(FIRST / 8);
     let end = FIRST + (flash::SECTOR_SIZE - FIRST) / RECORD * RECORD;
     let (state, slot) = scan_records(words, state, end);
-    (state, slot.map(|slot| (sector, slot)))
+    Ok((state, slot.map(|slot| (sector, slot))))
 }
 
 /// Open the store: JEDEC-gated, candidates scanned oldest-claimed
-/// first (claims advance 0 → 17, r226 — the top two sectors are the
-/// energy journal's pair). Applies the loaded settings to their
-/// statics. Returns the store and the loaded dim value, `None` =
+/// first (r365: the ring order, `settings_core::ring`). Applies the
+/// loaded settings to their statics. Returns the store and the loaded dim value, `None` =
 /// nothing stored.
 pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
-    let store = Store {
+    let mut store = Store {
         next: None,
+        newest: None,
+        ready: false,
         saved: (0xFF, Calibration::default()),
     };
     match flash.read_jedec_id() {
@@ -331,19 +365,24 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
             return (store, None);
         }
     }
-    let mut next = None;
+    let mut view = RingFlash::new(flash);
+    let claims = ring::claims(&mut view);
+    if view.failed {
+        log(b"[set] flash read FAIL\r\n");
+        return (store, None);
+    }
+    store.newest = ring::newest(&claims);
+    store.ready = true;
+    // Only the newest sector takes records, so the last scan's slot counts.
     let mut state = ScanState::default();
-    // Claims advance 0 → 17 (r226 reserves the top two sectors for the
-    // energy journal): scan oldest-claimed first, and stop at the first
-    // unclaimed candidate — a claimed sector beyond the gap is a
-    // pre-r220 relic and must not override newer records.
-    for sector in 0..SECTORS {
-        if claim_word(flash, sector) != CLAIM {
-            break;
+    for sector in ring::oldest_first(&claims) {
+        match scan(flash, sector as u32, state) {
+            Ok(found) => (state, store.next) = found,
+            Err(()) => {
+                log(b"[set] flash read FAIL\r\n");
+                store.ready = false;
+            }
         }
-        let (newer, room) = scan(flash, sector, state);
-        state = newer;
-        next = next.or(room);
     }
     let ScanState {
         dim,
@@ -384,7 +423,6 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
             log_cal(b"[set] stored cal", cal.calibration());
             (
                 Store {
-                    next,
                     saved: (
                         settings_word(
                             minutes,
@@ -395,6 +433,7 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
                         ) | extra_bits(),
                         cal.calibration(),
                     ),
+                    ..store
                 },
                 Some(minutes),
             )
@@ -421,8 +460,8 @@ pub fn open(flash: &mut Flash) -> (Store, Option<u32>) {
             }
             (
                 Store {
-                    next,
                     saved: (0xFF, cal.calibration()),
+                    ..store
                 },
                 None,
             )
@@ -585,20 +624,16 @@ pub fn save(
     store_cal(cal);
     store.saved = (word, cal);
     let result = match store.next {
-        Some((sector, slot)) if slot + RECORD * changed.len() <= flash::SECTOR_SIZE => {
+        Some((sector, slot)) if store.ready && slot + RECORD * changed.len() <= flash::SECTOR_SIZE => {
             write_records(flash, sector, slot, changed).map(|slot| (sector, slot))
         }
-        // A new sector: fill the old one's tail with FILLER pairs
-        // (kws-x1's invariant — only the newest claimed sector has
-        // room), erase + claim the next blank candidate, then write the
-        // FULL record set at FIRST.
-        _ => claim_next(flash, store).and_then(|(sector, slot)| {
-            write_records(flash, sector, slot, &records).map(|slot| (sector, slot))
-        }),
+        // A new sector, starting with the FULL record set.
+        _ => claim_next(flash, store, &records),
     };
     match result {
         Ok((sector, slot)) => {
             store.next = (slot + RECORD <= flash::SECTOR_SIZE).then_some((sector, slot));
+            store.newest = Some(sector as usize);
             let mut d = [0u8; 56];
             let mut n = 0;
             n = push_bytes(&mut d, n, b"[set] dim=");
@@ -645,40 +680,27 @@ fn write_records(
     Ok(slot)
 }
 
-/// Fill the current claimed sector's tail with FILLER pairs, then
-/// erase + claim the next blank candidate sector and write the CLAIM
-/// word. Returns the new (sector, first-record-slot) on success.
-fn claim_next(flash: &mut Flash, store: &mut Store) -> Result<(u32, usize), ()> {
-    // Pad the old sector so no scan follows it past its records. A
-    // FILLER pair is (0, 0): the check word is not the complement, so
-    // every scan skips it.
+/// Fill the current claimed sector's tail with FILLER pairs (kws-x1's
+/// invariant: only the newest claimed sector has room; older builds rely on
+/// it), then claim the ring's next sector with `records` in it. Returns the
+/// new (sector, next slot).
+fn claim_next(
+    flash: &mut Flash,
+    store: &mut Store,
+    records: &[u32],
+) -> Result<(u32, usize), ()> {
+    if !store.ready {
+        return Err(());
+    }
     if let Some((sector, mut slot)) = store.next {
         // The FILLER pair (0, 0): the check word is not the complement.
-        let filler = {
-            let mut pair = [0u8; RECORD];
-            pair[..4].copy_from_slice(&FILLER.to_le_bytes());
-            pair[4..].copy_from_slice(&FILLER.to_le_bytes());
-            pair
-        };
         while slot + RECORD <= flash::SECTOR_SIZE {
-            flash.page_program(sector * flash::SECTOR_SIZE as u32 + slot as u32, &filler)?;
+            let addr = sector * flash::SECTOR_SIZE as u32 + slot as u32;
+            flash.page_program(addr, &[FILLER as u8; RECORD])?;
             slot += RECORD;
         }
     }
-    // The next claim: the first unclaimed candidate in claim order
-    // (0 → 19, r220 — kws-x1's direction; claims stay contiguous). The
-    // erase is our littlefs deviation.
-    let sector = (0..SECTORS)
-        .find(|&s| claim_word(flash, s) != CLAIM && !ENERGY_SECTORS.contains(&s))
-        .ok_or(())?;
-    flash.erase_sector(sector)?;
-    // The erase must leave the sector blank (a failed erase would let
-    // a stale CLAIM pass the next boot's scan — verify, don't assume).
-    let check = flash.read_u32le(sector * flash::SECTOR_SIZE as u32)?;
-    if check != BLANK {
-        log(b"[set] erase verify FAIL\r\n");
-        return Err(());
-    }
-    flash.page_program(sector * flash::SECTOR_SIZE as u32, &CLAIM.to_le_bytes())?;
-    Ok((sector, FIRST))
+    let (sector, slot) =
+        ring::claim(&mut RingFlash::new(flash), store.newest, records).ok_or(())?;
+    Ok((sector as u32, slot))
 }

@@ -717,7 +717,11 @@ erased) on first use.
 `settings-core`): a sector is claimed with `KWST` at its base, 8-byte
 `[word, !word]` records append after the claim, the scan walks claims
 oldest-first with the later record winning, and only the newest sector ever
-has room (an erase happens once per ~10,240 records, never during a save). The
+has room. Since r365 the 18 sectors are a ring: one stays unclaimed and marks
+the end, and the save that finds the newest sector full (about one in 507)
+erases the oldest one and goes on there, writing the claim word last so a power
+cut keeps the old settings. Before r365 saving stopped after about 9,200 records.
+The
 settings word: idle-dim minutes in bits 5..0 (0/1/2/5/10), the PC link's
 **K2** flag in bit 6 (zero = FNB58; r357), the idle screen
 **off** flag in bit 7 (zero = 20 %; firmware that does not know bit 6 or 7 skips the dim
