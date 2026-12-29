@@ -609,6 +609,8 @@ pub struct Ui {
     /// (they follow the voltage's first digit, see draw_power); 0 = not
     /// drawn since the chrome.
     power_x: u16,
+    /// r366: the overview's readings as last drawn (see [`live`]).
+    power_cells: PowerCells,
     /// r341: the panel is turned 180 degrees (main.rs sets it with
     /// `Lcd::set_inverted`): the current's arrow turns with it.
     pub rotated: bool,
@@ -727,6 +729,38 @@ async fn field(
     buf[at..at + n].copy_from_slice(&s[..n]);
     buf[cells] = 0;
     lcd.draw_text(x, y, &buf, scale, color, BLACK).await;
+}
+
+/// r366: the characters on the panel in each of the overview's readings,
+/// 0 = not drawn yet. The array lengths are the fields' widths in cells.
+#[derive(Default)]
+struct PowerCells {
+    volts: [u8; 7],
+    amps: [u8; 7],
+    peak_volts: [u8; 7],
+    peak_amps: [u8; 7],
+    watts: [u8; 8],
+    peak_watts: [u8; 9],
+    dp: [u8; 6],
+    dm: [u8; 6],
+}
+
+/// r366: [`field`] for a reading that is refreshed all the time: draws only
+/// the characters that differ from `shown` (one per cell) and records them
+/// there. The caller zeroes `shown` whenever it clears the panel under it.
+async fn live(lcd: &mut Lcd, x: u16, y: u16, s: &[u8], shown: &mut [u8], right: bool, scale: u8, color: u16) {
+    let cells = shown.len();
+    let n = s.len().min(cells);
+    let at = if right { cells - n } else { 0 };
+    let mut x = x;
+    for (i, old) in shown.iter_mut().enumerate() {
+        let ch = if (at..at + n).contains(&i) { s[i - at] } else { b' ' };
+        if *old != ch {
+            lcd.draw_char(x, y, ch, scale, color, BLACK).await;
+            *old = ch;
+        }
+        x += 6 * u16::from(scale);
+    }
 }
 
 /// r224: kws-x1's labelled_outline — a 1 px rounded outline in `color`
@@ -1074,6 +1108,7 @@ impl Ui {
             power_struct: u16::MAX,
             power_badge: None,
             power_x: 0,
+            power_cells: PowerCells::default(),
             rotated: false,
             flow_drawn: None,
             flow_step: 0,
@@ -1641,6 +1676,7 @@ impl Ui {
         self.power_struct = u16::MAX;
         self.power_badge = None;
         self.power_x = 0;
+        self.power_cells = PowerCells::default();
         self.flow_drawn = None;
         self.energy_struct = u16::MAX;
         self.energy_note = (u16::MAX, false);
@@ -4519,25 +4555,27 @@ impl Ui {
             self.power_struct = color;
             self.power_badge = None;
             self.power_x = 0;
+            self.power_cells = PowerCells::default();
         }
         let peak_mv = crate::qc_task::PEAK_MV.load(Ordering::Relaxed);
         let peak_ua = crate::qc_task::PEAK_UA.load(Ordering::Relaxed);
         let peak_mw = crate::qc_task::PEAK_MW.load(Ordering::Relaxed);
         let dp = u32::from(crate::qc_task::DP_MV.load(Ordering::Relaxed));
         let dm = u32::from(crate::qc_task::DM_MV.load(Ordering::Relaxed));
-        // Live, in place: every value is one right-aligned field() padded
-        // to its widest reading, so the decimal point never moves and one
-        // opaque draw erases the previous text (r276). Widths: "48.000V"
+        let shown = &mut self.power_cells;
+        // Live, in place: every value is right-aligned in cells for
+        // its widest reading, so the decimal point never moves, and only the
+        // characters that changed are drawn (r366, live()). Widths: "48.000V"
         // / "12.000A" 7 cells, "336.000W" 8, "3.300V" 6.
         // The voltage: scale 5, x 12..222 (7 x 30 px).
-        field(lcd, 12, OV_V_Y + 7, reading(mv, b"V").bytes(), 7, true, 5, YELLOW).await;
+        live(lcd, 12, OV_V_Y + 7, reading(mv, b"V").bytes(), &mut shown.volts, true, 5, YELLOW).await;
         // The meter works in either direction, so the current is shown
         // as a magnitude (kws-x1's note); the arrow in the PROTOCOL strip
         // gives the direction (below).
-        field(lcd, 12, OV_I_Y + 7, reading(ua.unsigned_abs(), b"A").bytes(), 7, true, 5, CYAN).await;
+        live(lcd, 12, OV_I_Y + 7, reading(ua.unsigned_abs(), b"A").bytes(), &mut shown.amps, true, 5, CYAN).await;
         // The peaks: scale 2, x 226..310 (7 x 12 px), under their MAX.
-        field(lcd, OV_PEAK_X, OV_V_Y + 21, reading(peak_mv, b"V").bytes(), 7, true, 2, YELLOW).await;
-        field(lcd, OV_PEAK_X, OV_I_Y + 21, reading(peak_ua, b"A").bytes(), 7, true, 2, CYAN).await;
+        live(lcd, OV_PEAK_X, OV_V_Y + 21, reading(peak_mv, b"V").bytes(), &mut shown.peak_volts, true, 2, YELLOW).await;
+        live(lcd, OV_PEAK_X, OV_I_Y + 21, reading(peak_ua, b"A").bytes(), &mut shown.peak_amps, true, 2, CYAN).await;
         // r279: the power LEFT-aligned at the voltage's first digit — the
         // voltage is right-aligned in 7 x 30 px cells from x 12, so its
         // first digit sits at x 42 below 10 V ("5.000V") and at x 12 from
@@ -4546,8 +4584,8 @@ impl Ui {
         // an 8-character power ("100.000W") always starts at x 12. The
         // MAX caption + the peak (scale 1) start at the same x on the row
         // below. A change of x (the two grids don't overlap cell for
-        // cell) blanks the value band once first; otherwise the padded
-        // fields erase in place.
+        // cell) blanks the value band once first; otherwise the cells
+        // are redrawn in place.
         let pw = reading(mw.unsigned_abs(), b"W");
         let px = if mv >= 10_000 || pw.bytes().len() > 7 {
             12
@@ -4557,14 +4595,16 @@ impl Ui {
         if self.power_x != px {
             lcd.fill_window(8, OV_P_Y + 10, 170, OV_P_Y + 44, BLACK).await;
             text(lcd, px, OV_P_Y + 35, b"MAX", 1, MAGENTA).await;
+            shown.watts = Default::default();
+            shown.peak_watts = Default::default();
             self.power_x = px;
         }
         let cells = if px == 12 { 8 } else { 7 };
-        field(lcd, px, OV_P_Y + 10, pw.bytes(), cells, false, 3, GREEN).await;
-        field(lcd, px + 24, OV_P_Y + 35, reading(peak_mw, b"W").bytes(), 9, false, 1, GREEN).await;
+        live(lcd, px, OV_P_Y + 10, pw.bytes(), &mut shown.watts[..cells], false, 3, GREEN).await;
+        live(lcd, px + 24, OV_P_Y + 35, reading(peak_mw, b"W").bytes(), &mut shown.peak_watts, false, 1, GREEN).await;
         // The D+/D- taps (the QC task's 20 Hz reads): scale 2, x 226..298.
-        field(lcd, 226, OV_P_Y + 8, reading(dp, b"V").bytes(), 6, true, 2, YELLOW).await;
-        field(lcd, 226, OV_P_Y + 26, reading(dm, b"V").bytes(), 6, true, 2, CYAN).await;
+        live(lcd, 226, OV_P_Y + 8, reading(dp, b"V").bytes(), &mut shown.dp, true, 2, YELLOW).await;
+        live(lcd, 226, OV_P_Y + 26, reading(dm, b"V").bytes(), &mut shown.dm, true, 2, CYAN).await;
         // The badge text + the heartbeat square (kws-x1's STRIP_DOT).
         // r275: redrawn only when the badge (text or color) changes, as a
         // 23-cell field (x 12..150, inside the strip): the r242 erase +
