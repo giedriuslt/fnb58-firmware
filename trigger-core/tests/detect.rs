@@ -1,6 +1,6 @@
 //! r367: whole detection runs against a simulated charger.
 use trigger_core::detect::{
-    Action, Detector, End, Info, Probe, Seen, Session, Verdict, Why, apple, fixed_text, text,
+    Action, Detector, End, Info, Probe, Seen, Session, Verdict, Why, apple, apple_text, fixed_text, text,
 };
 
 /// How the charger takes one probe.
@@ -406,6 +406,17 @@ fn apple_dividers() {
     assert_eq!(apple(2_000, 2_000), Some(5));
     assert_eq!(apple(600, 600), None);
     assert_eq!(apple(3_300, 3_300), None);
+    assert_eq!(apple(35, 10), None);
+    // A resistor divider at 4.6 V and 5.4 V.
+    assert_eq!((apple(2_480, 1_840), apple(2_160, 2_920)), (Some(21), Some(10)));
+    let row = |amps, read| {
+        String::from_utf8(apple_text(amps, read).0.bytes().to_vec()).unwrap()
+    };
+    assert_eq!(row(Some(24), true), "2.4A");
+    assert_eq!(row(Some(21), true), "2.1A");
+    assert_eq!(row(Some(10), true), "1A");
+    assert_eq!(row(None, true), "NO");
+    assert_eq!(row(None, false), "-");
 }
 
 #[test]

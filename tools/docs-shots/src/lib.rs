@@ -409,6 +409,7 @@ pub mod qc_task {
             pub end: End,
             pub verdicts: [Verdict; PROBES],
             pub apple: Option<u8>,
+            pub idle_mv: Option<(u16, u16)>,
         }
 
         pub static REPORT: Mutex<Report> = Mutex::new(Report {
@@ -417,6 +418,7 @@ pub mod qc_task {
             end: End::None,
             verdicts: [Verdict::Untested; PROBES],
             apple: None,
+            idle_mv: None,
         });
 
         pub fn report() -> Report {

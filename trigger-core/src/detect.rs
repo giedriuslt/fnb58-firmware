@@ -251,6 +251,8 @@ pub struct Detector {
     end: End,
     verdicts: [Verdict; PROBES],
     apple: Option<u8>,
+    /// D+ and D- it was read from.
+    idle_mv: Option<(u16, u16)>,
     /// This charger's UFCS answer, for the runs after AFC was used.
     ufcs: Option<Verdict>,
 }
@@ -277,6 +279,7 @@ impl Detector {
             end: End::None,
             verdicts: [Verdict::Untested; PROBES],
             apple: None,
+            idle_mv: None,
             ufcs: None,
         }
     }
@@ -311,6 +314,11 @@ impl Detector {
     /// The idle lines' Apple divider, in 100 mA.
     pub fn apple(&self) -> Option<u8> {
         self.apple
+    }
+
+    /// The idle D+ and D- of this run, once read.
+    pub fn idle_mv(&self) -> Option<(u16, u16)> {
+        self.idle_mv
     }
 
     /// Start over. A trigger that still runs is stopped first.
@@ -460,6 +468,7 @@ impl Detector {
         };
         if self.step == 0 && !self.again {
             self.apple = apple(seen.dp_mv, seen.dm_mv);
+            self.idle_mv = Some((seen.dp_mv, seen.dm_mv));
         }
         if probe == Probe::Ufcs && seen.afc_used {
             self.verdicts[self.step] = self.ufcs.unwrap_or(Verdict::Replug);
@@ -570,11 +579,12 @@ impl Detector {
 }
 
 /// The charging current an Apple divider on the idle lines stands for, in
-/// 100 mA: 2.7 V or 2.0 V on each line.
+/// 100 mA: 2.7 V or 2.0 V on each line. Plain ports divide VBUS with resistors,
+/// so the levels follow it over 4.5-5.5 V.
 pub fn apple(dp_mv: u16, dm_mv: u16) -> Option<u8> {
     let level = |mv: u16| match mv {
-        1_850..=2_150 => Some(false),
-        2_550..=2_850 => Some(true),
+        1_750..=2_250 => Some(false),
+        2_400..=3_000 => Some(true),
         _ => None,
     };
     Some(match (level(dp_mv)?, level(dm_mv)?) {
@@ -734,6 +744,19 @@ pub fn text(probe: Probe, verdict: Verdict) -> (Text, Tone) {
         }
     };
     (t, tone)
+}
+
+/// The APPLE row: the current the idle lines' divider stands for, once a run
+/// has `read` it.
+pub fn apple_text(amps: Option<u8>, read: bool) -> (Text, Tone) {
+    let mut t = Text::new();
+    if let Some(amps) = amps {
+        t.tenths(amps.into());
+        t.push(b"A");
+        return (t, Tone::Yes);
+    }
+    t.push(if read { b"NO" } else { b"-" });
+    (t, Tone::No)
 }
 
 /// The PD PROFILES row: "5/9/12/15/20V 100W" (mV, mA per profile).

@@ -6,14 +6,14 @@ use super::{
     FAILURE, FCP_LEVELS, FCP_POWER_MW, METER_CUR_RAW, MODE, MODE_AFC, MODE_CONTINUOUS, MODE_FCP,
     MODE_FIXED, MODE_SCP, MODE_UFCS, OUTCOME, Request, SCP_MAX_MA, SCP_MAX_MV, SCP_MIN_MV, STATE,
     STATE_AFC, STATE_ACTIVE, STATE_FAILED, STATE_OFF, STATE_STEPPING, STATE_SW, STATE_UFCS,
-    UFCS_MAX_MA, UFCS_MAX_MV, UFCS_MIN_MV, UFCS_MODES, Voltage, log, sw_clear_published,
+    UFCS_MAX_MA, UFCS_MAX_MV, UFCS_MIN_MV, UFCS_MODES, Voltage, log, log_dec, sw_clear_published,
 };
 use crate::console::{push_bytes, push_crlf};
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use trigger_core::detect::{
-    Action, Detector, End, Info, PROBES, Probe, Seen, Session, Verdict, Why, end_text, text,
+    Action, Detector, End, Info, PROBES, Probe, Seen, Session, Verdict, Why, apple_text, end_text, text,
 };
 use trigger_core::single_wire::output_reached;
 
@@ -40,6 +40,8 @@ pub struct Report {
     pub end: End,
     pub verdicts: [Verdict; PROBES],
     pub apple: Option<u8>,
+    /// The lines it was read from, in mV.
+    pub idle_mv: Option<(u16, u16)>,
 }
 
 static REPORT: Mutex<CriticalSectionRawMutex, Cell<Report>> = Mutex::new(Cell::new(Report {
@@ -48,6 +50,7 @@ static REPORT: Mutex<CriticalSectionRawMutex, Cell<Report>> = Mutex::new(Cell::n
     end: End::None,
     verdicts: [Verdict::Untested; PROBES],
     apple: None,
+    idle_mv: None,
 }));
 
 pub fn report() -> Report {
@@ -61,8 +64,19 @@ pub(super) fn publish(detector: &Detector) {
         end: detector.end(),
         verdicts: *detector.verdicts(),
         apple: detector.apple(),
+        idle_mv: detector.idle_mv(),
     };
     let old = REPORT.lock(|cell| cell.replace(new));
+    if old.idle_mv != new.idle_mv
+        && let Some((dp, dm)) = new.idle_mv
+    {
+        log_dec(
+            b"[det] idle dp=",
+            &[dp.into(), dm.into()],
+            &[b"mV dm=", b"mV\r\n"],
+        );
+        line(b"APPLE", apple_text(new.apple, true).0.bytes());
+    }
     for (i, probe) in Probe::ALL.into_iter().enumerate() {
         if old.verdicts[i] != new.verdicts[i]
             && !matches!(new.verdicts[i], Verdict::Untested | Verdict::Testing)

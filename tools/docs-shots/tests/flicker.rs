@@ -94,6 +94,7 @@ fn change(rng: &mut Rng, ui: &mut Ui) {
             report.step = rng.below(6) as usize;
             report.end = rng.pick(&ends);
             report.apple = rng.pick(&[None, Some(24), Some(5)]);
+            report.idle_mv = rng.pick(&[None, Some((0, 0))]);
             ui.detect_ask = rng.below(3) == 0;
         }
         0 => {

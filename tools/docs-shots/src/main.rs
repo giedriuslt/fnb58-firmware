@@ -189,7 +189,14 @@ fn main() {
         use trigger_core::detect::{End, Info, Verdict};
         let set = |running, step, end, verdicts| {
             *qc::detect::REPORT.lock().unwrap() =
-                qc::detect::Report { running, step, end, verdicts, apple: Some(24) };
+                qc::detect::Report {
+                    running,
+                    step,
+                    end,
+                    verdicts,
+                    apple: (running || end != End::None).then_some(24),
+                    idle_mv: (running || end != End::None).then_some((2_700, 2_700)),
+                };
         };
         let draw = |ui: &mut Ui, lcd: &mut Lcd| block_on(ui.draw_detect(lcd));
         let hit = |info| Verdict::Found { mv: 8_970, info };

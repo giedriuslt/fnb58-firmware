@@ -4761,13 +4761,14 @@ impl Ui {
     /// line. Every field is drawn in place when it changes.
     pub async fn draw_detect(&mut self, lcd: &mut Lcd) {
         use core::sync::atomic::Ordering::Relaxed;
-        use trigger_core::detect::{self, End, PROBES, Probe, Text, Tone};
+        use trigger_core::detect::{self, PROBES, Probe, Text, Tone};
         if self.locked {
             return;
         }
         let report = crate::qc_task::detect::report();
         const PD: usize = 3;
-        let mut rows = [(&b""[..], Text::new(), Tone::No); PD + PROBES];
+        const ROWS: usize = PD + PROBES + 1;
+        let mut rows = [(&b""[..], Text::new(), Tone::No); ROWS];
         let facts = trigger_facts();
         rows[0].0 = b"PD";
         rows[1].0 = b"PD PPS";
@@ -4815,6 +4816,8 @@ impl Ui {
             let (text, tone) = detect::text(probe, report.verdicts[probe.index()]);
             *row = (probe.label(), text, tone);
         }
+        let (value, tone) = detect::apple_text(report.apple, report.idle_mv.is_some());
+        rows[ROWS - 1] = (b"APPLE", value, tone);
         // The status line.
         let mut status = Text::new();
         let tone = if self.detect_ask {
@@ -4831,15 +4834,6 @@ impl Ui {
         } else {
             let (text, tone) = detect::end_text(report.end);
             status.push(text);
-            // Apple's divider on the idle lines: no protocol, but it says what
-            // an Apple device would draw.
-            if report.end == End::Done
-                && let Some(amps) = report.apple
-            {
-                status.push(b", APPLE ");
-                status.tenths(u32::from(amps));
-                status.push(b"A");
-            }
             tone
         };
         let color = |tone| match tone {
@@ -4852,20 +4846,22 @@ impl Ui {
             fold(1 + tone as u32, text.bytes().iter().map(|&b| u16::from(b)))
         };
         let mut keys: PageKeys = [0; 12];
-        keys[0] = 0x4445_0001;
+        keys[0] = 0x4445_0002;
         for (word, row) in keys[1..].iter_mut().zip(&rows) {
             *word = key(&row.1, row.2);
         }
-        const STATUS: usize = 1 + PD + PROBES;
-        keys[STATUS] = key(&status, tone);
-        // The hint follows these two.
-        keys[STATUS + 1] = u32::from(self.detect_ask) | u32::from(report.running) << 1;
+        const STATUS: usize = 1 + ROWS;
+        // The hint follows these two, in the status word's top bits.
+        const HINT: u32 = 3 << 30;
+        keys[STATUS] = key(&status, tone) & !HINT
+            | u32::from(self.detect_ask) << 30
+            | u32::from(report.running) << 31;
         let Some(old) = self.page_changes(lcd, keys).await else {
             return;
         };
         let changed = |i: usize| old.is_none_or(|old| old[i] != keys[i]);
         for (i, (label, value, tone)) in rows.iter().enumerate() {
-            let y = 34 + i as u16 * 18;
+            let y = 33 + i as u16 * 17;
             if old.is_none() {
                 text(lcd, 8, y, label, 2, WHITE).await;
             }
@@ -4874,10 +4870,11 @@ impl Ui {
                 field(lcd, 312 - 18 * 12, y, value.bytes(), 18, true, 2, color(*tone)).await;
             }
         }
-        if changed(STATUS) {
-            field(lcd, 8, 201, status.bytes(), 25, false, 2, color(tone)).await;
+        let differs = |mask: u32| old.is_none_or(|old| (old[STATUS] ^ keys[STATUS]) & mask != 0);
+        if differs(!HINT) {
+            field(lcd, 8, 205, status.bytes(), 25, false, 2, color(tone)).await;
         }
-        if changed(STATUS + 1) {
+        if differs(HINT) {
             self.draw_hint(lcd).await;
         }
     }

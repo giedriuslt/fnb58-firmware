@@ -596,8 +596,10 @@ AFC was used before any run, the row says `REPLUG CHARGER`. The UFCS trigger pag
 such guard: after AFC, replug such a charger first when the tester has no PC power.
 
 Rows: `NO` = no answer; `NO 9V` = answered, the output did not follow; `ERROR` = the
-exchange broke off twice; `OUTPUT CUT` = VBUS went away twice. `APPLE 2.4A` in the last
-line is the charger's Apple divider on the idle lines (2.7 V / 2.0 V levels).
+exchange broke off twice; `OUTPUT CUT` = VBUS went away twice. APPLE is the
+current the charger's divider on the idle lines stands for, read before the first step
+(D+/D−): 2.7/2.7 V = 2.4 A, 2.7/2.0 V = 2.1 A, 2.0/2.7 V = 1 A, 2.0/2.0 V = 0.5 A. A
+port with D+ and D− shorted or open has none (`NO`).
 
 Limits: on charger-only power a charger that cuts its output also restarts the tester,
 and the results are lost. VOOC/SuperVOOC and QC 3+ are not tried. In a PD contract the

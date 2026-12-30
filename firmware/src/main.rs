@@ -100,7 +100,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r368",
+    None => b"r369",
 };
 /// r363: the least time from the end of one RIPPLE plot to the next.
 const RIPPLE_REST: Duration = Duration::from_millis(60);
