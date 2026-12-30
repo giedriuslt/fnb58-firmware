@@ -41,6 +41,8 @@ struct Sim {
     raised: (u64, u16),
     /// The output runs away once this voltage is asked for.
     wild: u16,
+    /// As the firmware keeps it.
+    afc_used: bool,
     started: Vec<Probe>,
 }
 
@@ -63,6 +65,7 @@ impl Sim {
             lacks: 0,
             raised: (0, 0),
             wild: u16::MAX,
+            afc_used: false,
             started: Vec::new(),
         }
     }
@@ -101,6 +104,9 @@ impl Sim {
                             Probe::Qc2 if target > self.cap || target == self.lacks => {
                                 (from, if t < 650 { Session::Live } else { Session::Ignored })
                             }
+                            Probe::Afc if t < 200 => (from, Session::Live),
+                            // A 9 V adapter does not answer the 12 V byte.
+                            Probe::Afc if target > self.cap => (from, Session::Failed(Why::Refused)),
                             _ => (target, if t < 200 { Session::Live } else { Session::Followed }),
                         };
                         if target >= self.wild {
@@ -126,6 +132,7 @@ impl Sim {
         }
         if self.now < self.down_until {
             self.vbus = 0;
+            self.afc_used = false;
         }
         self.max_mv = self.max_mv.max(self.vbus);
         Seen {
@@ -138,6 +145,7 @@ impl Sim {
             info,
             dp_mv: 2_700,
             dm_mv: 2_700,
+            afc_used: self.afc_used,
         }
     }
 
@@ -159,6 +167,9 @@ impl Sim {
                 self.asked = Some((probe, self.now));
                 self.raised = (0, seen.vbus_mv);
                 self.tries[probe.index()] += 1;
+                // The bench charger cuts its output on this.
+                assert!(probe != Probe::Ufcs || !self.afc_used);
+                self.afc_used |= probe == Probe::Afc;
                 self.started.push(probe);
             }
             Action::Stop => self.asked = None,
@@ -202,8 +213,30 @@ fn the_quick_charge_maximum() {
         println!("{cap}: {took} ms");
         assert_eq!(d.end(), End::Done);
         assert_eq!(rows(&d)[..2], [qc2, qc3]);
+        assert_eq!(rows(&d)[3], if cap < 12_000 { "5/9V" } else { "5/9/12V" });
         assert_eq!(sim.tries, [1; 6]);
     }
+}
+
+/// After AFC a UFCS handshake may cut the output: the first run's answer stays
+/// until the charger was off.
+#[test]
+fn ufcs_is_not_asked_after_afc() {
+    let (mut d, mut sim) = (Detector::new(), Sim::new([Does::Follow; 6]));
+    sim.run(&mut d);
+    let ufcs = d.verdicts()[2];
+    assert!(found(ufcs) && sim.afc_used);
+    sim.run(&mut d);
+    assert_eq!((d.end(), d.verdicts()[2], sim.tries), (End::Done, ufcs, [2, 2, 1, 2, 2, 2]));
+    // Another charger, on which the trigger page used AFC.
+    sim.afc_used = false;
+    sim.tick(&mut d);
+    sim.afc_used = true;
+    sim.run(&mut d);
+    assert_eq!((d.end(), rows(&d)[2].as_str()), (End::Done, "REPLUG CHARGER"));
+    sim.afc_used = false;
+    sim.run(&mut d);
+    assert_eq!((d.verdicts()[2], sim.tries[2]), (ufcs, 2));
 }
 
 /// More than 1.5 V above the voltage asked for ends the run.
@@ -245,16 +278,16 @@ fn a_plain_5v_charger() {
 
 #[test]
 fn every_answer_has_its_verdict() {
-    let does = [Does::Follow, Does::Hang, Does::Refuse, Does::Ignore, Does::Break, Does::List];
+    let does = [Does::Follow, Does::Hang, Does::List, Does::Refuse, Does::Ignore, Does::Break];
     let (mut d, mut sim) = (Detector::new(), Sim::new(does));
     sim.run(&mut d);
     let v = d.verdicts();
     assert!(found(v[0]));
     // Asked twice, since QC 2.0 works.
     assert_eq!((v[1], sim.tries[1]), (Verdict::No, 2));
-    assert_eq!((v[2], v[3]), (Verdict::Refused, Verdict::Refused));
-    assert_eq!((v[4], sim.tries[4]), (Verdict::Broken, 2));
-    assert_eq!(v[5], Verdict::Found { mv: 0, info: LIST });
+    assert_eq!((v[3], v[4]), (Verdict::Refused, Verdict::Refused));
+    assert_eq!((v[5], sim.tries[5]), (Verdict::Broken, 2));
+    assert_eq!(v[2], Verdict::Found { mv: 0, info: LIST });
 }
 
 #[test]
@@ -270,13 +303,13 @@ fn a_qc3_miss_is_asked_again() {
 #[test]
 fn a_charger_that_cuts_its_output_is_waited_for() {
     let mut does = [Does::Silent; 6];
-    does[2] = Does::CutOnce(1_700);
-    does[4] = Does::Cut(1_700);
+    does[3] = Does::CutOnce(1_700);
+    does[5] = Does::Cut(1_700);
     let (mut d, mut sim) = (Detector::new(), Sim::new(does));
     sim.run(&mut d);
     assert_eq!(d.end(), End::Done);
-    assert!(found(d.verdicts()[2]));
-    assert_eq!((d.verdicts()[4], sim.tries[4]), (Verdict::Cut, 2));
+    assert!(found(d.verdicts()[3]));
+    assert_eq!((d.verdicts()[5], sim.tries[5]), (Verdict::Cut, 2));
 }
 
 #[test]
@@ -324,7 +357,7 @@ fn an_interruption_at_any_moment_ends_clean() {
         (|sim, _| sim.pd = true, End::Pd),
         (|sim, _| sim.load = 900, End::Load),
     ];
-    let does = [Does::Follow, Does::Hang, Does::Break, Does::Follow, Does::Break, Does::List];
+    let does = [Does::Follow, Does::Hang, Does::List, Does::Break, Does::Follow, Does::Break];
     for (interrupt, end) in breaks {
         for ticks in (0..900).step_by(3) {
             let (mut d, mut sim) = (Detector::new(), Sim::new(does));
@@ -379,7 +412,9 @@ fn apple_dividers() {
 fn row_texts() {
     let row = |probe, verdict| String::from_utf8(text(probe, verdict).0.bytes().to_vec()).unwrap();
     let hit = |info| Verdict::Found { mv: 8_970, info };
-    assert_eq!(row(Probe::Afc, hit(Info::default())), "YES 9V");
+    // Levels, not the reading: 9.1 V is 9 V.
+    assert_eq!(row(Probe::Afc, Verdict::Found { mv: 9_100, info: Info([90, 0, 0, 0]) }), "5/9V");
+    assert_eq!(row(Probe::Afc, Verdict::Found { mv: 12_060, info: Info([90, 120, 0, 0]) }), "5/9/12V");
     assert_eq!(row(Probe::Qc2, hit(Info([90, 120, 200, 0]))), "5/9/12/20V");
     let qc3 = |mv| row(Probe::Qc3, Verdict::Found { mv, info: Info::default() });
     assert_eq!((qc3(12_040), qc3(11_780), qc3(19_880)), ("UP TO 12V".into(), "UP TO 12V".into(), "UP TO 20V".into()));

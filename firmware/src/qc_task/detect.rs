@@ -19,6 +19,8 @@ use trigger_core::single_wire::output_reached;
 
 static START: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
+/// An AFC exchange was sent since the charger was powered (`Probe`'s doc).
+pub(super) static AFC_USED: AtomicBool = AtomicBool::new(false);
 
 pub fn start() {
     STOP.store(false, Ordering::Relaxed);
@@ -135,6 +137,10 @@ pub(super) fn step(
     user_commit: bool,
 ) -> Action {
     let vbus_mv = u16::try_from(vbus_mv).unwrap_or(u16::MAX);
+    // A charger that was unplugged, or cut its output, has forgotten it.
+    if vbus_mv < 1_000 {
+        AFC_USED.store(false, Ordering::Relaxed);
+    }
     let probe = detector.asking();
     let load_ma = crate::settings::applied()
         .microamps(METER_CUR_RAW.load(Ordering::Relaxed))
@@ -150,6 +156,7 @@ pub(super) fn step(
         info: probe.and_then(info),
         dp_mv: lines.0.unwrap_or(0),
         dm_mv: lines.1.unwrap_or(0),
+        afc_used: AFC_USED.load(Ordering::Relaxed),
     };
     if START.swap(false, Ordering::Relaxed) {
         detector.start(&seen);

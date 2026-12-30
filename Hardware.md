@@ -578,15 +578,22 @@ trigger pages' own entries, exchanges and exits (`trigger-core/src/detect.rs`,
 |---|---|---|
 | QC 2.0 | 9, 12, 20 V | the output at 9 V for 0.8 s; the row shows every level it went to |
 | QC 3.0 | 6, 12, 14, 20 V in 0.2 V steps | the output at 6 V for 0.8 s; asked twice when QC 2.0 works. The row shows the highest voltage reached; the climb ends where the output stays put for 2.5 s |
-| AFC, FCP | 9 V | the output at 9 V for 0.8 s (FCP: the row shows the levels the charger lists, which are not all requested) |
-| SCP | 5.5 V | the charger's list of its range |
 | UFCS | 5 V | the charger's list of its range |
+| AFC | 9, 12 V | the output at 9 V for 0.8 s; the row shows every level it went to |
+| FCP | 9 V | the output at 9 V for 0.8 s; the row shows the levels the charger lists, which are not all requested |
+| SCP | 5.5 V | the charger's list of its range |
 
 Between two steps the lines are released and VBUS has to be at 5 V for 1 s. A charger
 that cuts its output gets 15 s to come back, and the step a second try. The run ends
 on over 100 mA at the output for 0.5 s, an output more than 1.5 V above the
 voltage asked for (10.5 V for requests up to 9 V, 21.5 V for 20 V), a PD session, BACK, or any other
 trigger request.
+
+UFCS comes before AFC, and is not asked again once AFC was used: a bench charger cut
+its output for about 0.7 s on every UFCS handshake after an AFC one (8 of 8; 0 of 15
+without AFC), until it restarted. A later run shows the first run's UFCS answer. When
+AFC was used before any run, the row says `REPLUG CHARGER`. The UFCS trigger page has no
+such guard: after AFC, replug such a charger first when the tester has no PC power.
 
 Rows: `NO` = no answer; `NO 9V` = answered, the output did not follow; `ERROR` = the
 exchange broke off twice; `OUTPUT CUT` = VBUS went away twice. `APPLE 2.4A` in the last

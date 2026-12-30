@@ -86,7 +86,7 @@ fn change(rng: &mut Rng, ui: &mut Ui) {
             let found = Verdict::Found { mv: 8_970, info: Info(rng.pick(&infos)) };
             let verdicts = [
                 Verdict::Untested, Verdict::Testing, found, Verdict::Refused, Verdict::No,
-                Verdict::Broken, Verdict::Cut,
+                Verdict::Broken, Verdict::Cut, Verdict::Replug,
             ];
             let mut report = qc::detect::REPORT.lock().unwrap();
             report.verdicts[rng.below(6) as usize] = rng.pick(&verdicts);

@@ -3,30 +3,33 @@
 //! Pure logic: the QC task feeds it what it sees ([`Seen`]) and carries out
 //! its [`Action`]s with the trigger machine the protocol pages use.
 //!
-//! QC 2.0 and QC 3.0 chargers list nothing, so those two go up to 20 V, level
-//! by level. FCP, SCP and UFCS chargers tell their levels or range: FCP stops at
+//! QC 2.0, QC 3.0 and AFC chargers list nothing, so those go up level by level,
+//! QC to 20 V and AFC to 12 V. FCP, SCP and UFCS chargers tell their levels or range: FCP stops at
 //! 9 V, the other two stay near 5 V. The PD rows need no run: they are the offer the
 //! boot listener heard.
 
 use crate::single_wire::output_reached;
 
-/// The probed protocols, in the order of the run (that of
-/// tools/fnb58-protocol-test.py, bench-proven on eight chargers).
+/// The probed protocols, in the order of the run. UFCS comes before AFC: a
+/// charger was seen to cut its output for 0.7 s on every UFCS handshake after an
+/// AFC one, until it restarts (8 of 8; 0 of 15 without AFC), and without a PC
+/// that restarts the tester. AFC comes before FCP and SCP: another charger takes
+/// no AFC after those.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Probe {
     Qc2,
     Qc3,
+    Ufcs,
     Afc,
     Fcp,
     Scp,
-    Ufcs,
 }
 
 pub const PROBES: usize = 6;
 
 impl Probe {
     pub const ALL: [Self; PROBES] =
-        [Self::Qc2, Self::Qc3, Self::Afc, Self::Fcp, Self::Scp, Self::Ufcs];
+        [Self::Qc2, Self::Qc3, Self::Ufcs, Self::Afc, Self::Fcp, Self::Scp];
 
     pub fn index(self) -> usize {
         self as usize
@@ -52,11 +55,17 @@ impl Probe {
             // Five steps up: a QC 2.0 charger stays at 5 V. 14 V tells a 12 V
             // charger from a 20 V one without 40 lost steps.
             Self::Qc3 => &[6_000, 12_000, 14_000, 20_000],
-            Self::Afc | Self::Fcp => &[9_000],
+            Self::Afc => &[9_000, 12_000],
+            Self::Fcp => &[9_000],
             // Not 5 V: that is SCP's stop request.
             Self::Scp => &[5_500],
             Self::Ufcs => &[5_000],
         }
+    }
+
+    /// It lists nothing: the levels it went to are its answer.
+    fn levels(self) -> bool {
+        matches!(self, Self::Qc2 | Self::Afc)
     }
 
     /// The charger's own capability list is the proof, not the output.
@@ -109,11 +118,13 @@ pub struct Seen {
     pub info: Option<Info>,
     pub dp_mv: u16,
     pub dm_mv: u16,
+    /// This charger has seen an AFC request since it was powered.
+    pub afc_used: bool,
 }
 
 /// What a charger lists, in 100 mV / 100 mA / W. FCP: up to three levels and
 /// its power. SCP and UFCS: lowest and highest voltage, highest current, 0.
-/// QC 2.0 (which lists nothing): the levels above 5 V its output went to.
+/// QC 2.0 and AFC (which list nothing): the levels above 5 V its output went to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Info(pub [u8; 4]);
 
@@ -150,6 +161,8 @@ pub enum Verdict {
     Broken,
     /// It cut its output, twice.
     Cut,
+    /// UFCS, not tried because AFC was used: see [`Probe`].
+    Replug,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -226,7 +239,7 @@ pub struct Detector {
     again: bool,
     /// The running probe's place in its [`Probe::targets_mv`].
     level: usize,
-    /// What it has proven so far: the highest output, and QC 2.0's levels.
+    /// What it has proven so far: the highest output, and the levels.
     top_mv: u16,
     levels: [u8; 4],
     /// The output when it last moved, and when.
@@ -238,6 +251,8 @@ pub struct Detector {
     end: End,
     verdicts: [Verdict; PROBES],
     apple: Option<u8>,
+    /// This charger's UFCS answer, for the runs after AFC was used.
+    ufcs: Option<Verdict>,
 }
 
 impl Default for Detector {
@@ -262,6 +277,7 @@ impl Detector {
             end: End::None,
             verdicts: [Verdict::Untested; PROBES],
             apple: None,
+            ufcs: None,
         }
     }
 
@@ -302,7 +318,7 @@ impl Detector {
         if self.running() {
             return;
         }
-        *self = Self::new();
+        *self = Self { ufcs: self.ufcs.filter(|_| seen.afc_used), ..Self::new() };
         self.end = if seen.pd {
             End::Pd
         } else if seen.load_ma > LOAD_MA {
@@ -371,6 +387,11 @@ impl Detector {
         if retry && !self.again {
             self.again = true;
         } else {
+            if self.step == Probe::Ufcs.index()
+                && matches!(verdict, Verdict::Found { .. } | Verdict::No)
+            {
+                self.ufcs = Some(verdict);
+            }
             self.verdicts[self.step] = verdict;
             self.step += 1;
             self.again = false;
@@ -381,6 +402,9 @@ impl Detector {
 
     pub fn poll(&mut self, seen: &Seen) -> Action {
         if !self.running() {
+            if !seen.afc_used {
+                self.ufcs = None;
+            }
             return Action::None;
         }
         let now = seen.now_ms;
@@ -437,6 +461,12 @@ impl Detector {
         if self.step == 0 && !self.again {
             self.apple = apple(seen.dp_mv, seen.dm_mv);
         }
+        if probe == Probe::Ufcs && seen.afc_used {
+            self.verdicts[self.step] = self.ufcs.unwrap_or(Verdict::Replug);
+            self.step += 1;
+            self.again = false;
+            return Action::None;
+        }
         self.verdicts[self.step] = Verdict::Testing;
         (self.top_mv, self.levels) = (0, [0; 4]);
         self.request(0, seen);
@@ -458,7 +488,7 @@ impl Detector {
         match miss {
             None => {
                 self.top_mv = seen.vbus_mv;
-                if probe == Probe::Qc2 {
+                if probe.levels() {
                     self.levels[self.level] = Info::hundreds(self.target_mv());
                 }
             }
@@ -471,7 +501,7 @@ impl Detector {
         if more && (miss.is_none() || probe == Probe::Qc2 && miss == Some(Verdict::Refused)) {
             return self.request(next, seen);
         }
-        let info = if probe == Probe::Qc2 {
+        let info = if probe.levels() {
             Info(self.levels)
         } else {
             seen.info.unwrap_or_default()
@@ -660,6 +690,10 @@ pub fn text(probe: Probe, verdict: Verdict) -> (Text, Tone) {
             t.push(b"OUTPUT CUT");
             Tone::Warn
         }
+        Verdict::Replug => {
+            t.push(b"REPLUG CHARGER");
+            Tone::Warn
+        }
         Verdict::Found { mv, info: Info([a, b, c, w]) } => {
             if probe.lists() {
                 t.range(a.into(), b.into(), c.into());
@@ -676,7 +710,7 @@ pub fn text(probe: Probe, verdict: Verdict) -> (Text, Tone) {
                     t.dec(w.into());
                     t.push(b"W");
                 }
-            } else if probe == Probe::Qc2 {
+            } else if probe.levels() {
                 // Every charger has 5 V.
                 t.push(b"5");
                 for level in [a, b, c].into_iter().filter(|&v| v != 0) {
@@ -694,9 +728,7 @@ pub fn text(probe: Probe, verdict: Verdict) -> (Text, Tone) {
                 t.tenths((u32::from(top) + 50) / 100);
                 t.push(b"V");
             } else {
-                t.push(b"YES ");
-                t.tenths((u32::from(mv) + 50) / 100);
-                t.push(b"V");
+                t.push(b"YES");
             }
             Tone::Yes
         }

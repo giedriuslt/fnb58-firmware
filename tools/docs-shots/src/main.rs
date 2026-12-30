@@ -207,14 +207,19 @@ fn main() {
         set(true, 2, End::None, verdicts);
         shoot(&out, "23-detect-running", &mut ui, Screen::Detect, draw);
         verdicts[2..].copy_from_slice(&[
-            hit(Info::default()),
+            Verdict::No,
+            hit(Info([90, 120, 0, 0])),
             hit(Info([50, 90, 120, 18])),
             Verdict::Found { mv: 0, info: Info([34, 110, 50, 0]) },
-            Verdict::No,
         ]);
         set(false, 5, End::Done, verdicts);
         shoot(&out, "24-detect-done", &mut ui, Screen::Detect, draw);
-        verdicts[2..5].copy_from_slice(&[Verdict::Refused, Verdict::Broken, Verdict::Cut]);
+        verdicts[2..].copy_from_slice(&[
+            Verdict::Replug,
+            Verdict::Refused,
+            Verdict::Broken,
+            Verdict::Cut,
+        ]);
         set(false, 5, End::Overvoltage, verdicts);
         shoot(&out, "25-detect-odd", &mut ui, Screen::Detect, draw);
         set(false, 0, End::None, [Verdict::Untested; 6]);

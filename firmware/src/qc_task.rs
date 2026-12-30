@@ -1292,12 +1292,14 @@ fn update(
         }
         State::AfcDetecting { target, direct } if AFC_PROBE.swap(false, Ordering::Relaxed) => {
             let _ = direct;
+            detect::AFC_USED.store(true, Ordering::Relaxed);
             afc_probe(afc_voltage(target).byte());
             release_lines();
             STATE.store(STATE_OFF, Ordering::Relaxed);
             State::Off
         }
         State::AfcDetecting { target, direct } => {
+            detect::AFC_USED.store(true, Ordering::Relaxed);
             // One identification exchange (blocking; the crate's retry
             // policy bounds it, ~60 ms worst case).
             let mut phy = DmWire::new();
