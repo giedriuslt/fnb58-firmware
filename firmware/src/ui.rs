@@ -78,6 +78,9 @@ pub enum Screen {
     /// unfocused protocol page comes back here. The protocol pages left
     /// the screen cycle.
     Trigger,
+    /// r367: the DETECTION screen: what the charger speaks. The PD rows are
+    /// its offer; OK, OK asks for every D+/D- protocol in turn.
+    Detect,
     /// r261: the PD AVS page (SPR AVS, 9 V to 15/20 V in 100 mV steps;
     /// the current follows the APDO). Bench-verified r315 (9-20 V).
     Avs,
@@ -100,9 +103,10 @@ pub enum Screen {
 /// pages (PD fixed, PPS, AVS, QC2, QC3, AFC) are reached through the one
 /// TRIGGER picker in their place.
 /// r278: LINES left the cycle (its D+/D- readout lives on the overview).
-const SCREEN_CYCLE: [Screen; 10] = [
+const SCREEN_CYCLE: [Screen; 11] = [
     Screen::Power,
     Screen::Trigger,
+    Screen::Detect,
     Screen::Energy,
     Screen::Rec,
     Screen::Graph,
@@ -246,6 +250,9 @@ pub enum Press {
     RecRun(usize),
     /// r261: the AVS page's voltage editor (one press = 100 mV).
     AvsVolts(i16),
+    /// r367: the detection's start and stop.
+    DetectStart,
+    DetectStop,
     /// r349: the sniffer's messages, one row older (-1) or newer (1).
     SniffScroll(i16),
 }
@@ -471,6 +478,8 @@ pub struct Ui {
     /// r222 directive) and the highlighted protocol.
     pub trig_pick: bool,
     pub trig_sel: Protocol,
+    /// r367: DETECTION asks before it starts: the output goes to 9 V.
+    pub detect_ask: bool,
     /// r261: the AVS page - the voltage editor's focus and the set voltage.
     pub avs_focus: bool,
     pub avs_mv: u16,
@@ -1047,6 +1056,7 @@ impl Ui {
             pps_ma: 1000,
             trig_pick: false,
             trig_sel: Protocol::PdFixed,
+            detect_ask: false,
             avs_focus: false,
             avs_mv: 9000,
             qc_dyn_at: 0,
@@ -1128,8 +1138,26 @@ impl Ui {
             if i == buttons::OK {
                 return Press::None;
             }
-            if self.screen != Screen::Trigger {
+            if protocol_of(self.screen).is_some() {
                 return Press::Switch(Screen::Trigger);
+            }
+        }
+        // r367: DETECTION: OK asks, OK starts, BACK stops. Nothing else while
+        // it runs.
+        if self.screen == Screen::Detect && !self.closed() {
+            let running = crate::qc_task::detect::report().running;
+            match i {
+                buttons::BACK if running => return Press::DetectStop,
+                _ if running => return Press::None,
+                buttons::OK if self.detect_ask => {
+                    self.detect_ask = false;
+                    return Press::DetectStart;
+                }
+                buttons::OK | buttons::BACK if self.detect_ask || i == buttons::OK => {
+                    self.detect_ask = !self.detect_ask;
+                    return Press::Hint;
+                }
+                _ => {}
             }
         }
         // r261: the TRIGGER picker (the settings page's OK-gated row
@@ -1705,6 +1733,7 @@ impl Ui {
             Screen::Scp => (b"HUAWEI SCP", RED_BADGE),
             Screen::Ufcs => (b"UFCS", UFCS_ACCENT),
             Screen::Trigger => (b"TRIGGER", YELLOW),
+            Screen::Detect => (b"DETECTION", YELLOW),
             Screen::Avs => (b"AVS", CYAN),
             Screen::Ripple => (b"RIPPLE", MAGENTA),
             Screen::Settings => (b"SETTINGS", CYAN),
@@ -1755,7 +1784,9 @@ impl Ui {
 
     /// r326: the open page is a trigger page and closed ([`Ui::draw_lock`]).
     fn closed(&self) -> bool {
-        self.locked && (self.screen == Screen::Trigger || protocol_of(self.screen).is_some())
+        self.locked
+            && (matches!(self.screen, Screen::Trigger | Screen::Detect)
+                || protocol_of(self.screen).is_some())
     }
 
     /// r326: while a device holds its own PD contract, TRIGGER and the pages
@@ -1780,6 +1811,7 @@ impl Ui {
             self.lock_drawn = None;
             if closed || self.closed() {
                 self.trig_pick = false;
+                self.detect_ask = false;
                 self.profiles_edit = false;
                 self.pps_focus = None;
                 self.avs_focus = false;
@@ -1843,6 +1875,7 @@ impl Ui {
             self.cable_browse = false;
             crate::pd_task::CABLE_SECTION.store(0, core::sync::atomic::Ordering::Relaxed);
         }
+        self.detect_ask = false;
         // r349: the sniffer opens on its newest messages.
         if screen != Screen::Sniff {
             self.sniff_top = None;
@@ -1945,7 +1978,7 @@ impl Ui {
         let hint: &[u8] = match self.screen {
             // r289: the PD-ACTIVE child window's choice.
             _ if self.pd_modal => b"OK:REBOOT BK:NO",
-            _ if self.closed() && self.screen == Screen::Trigger => b"< > SCRN",
+            Screen::Trigger | Screen::Detect if self.closed() => b"< > SCRN",
             _ if self.closed() => b"BK:MENU",
             // r224: the overview's gestures (LR navigates, OK resets the
             // session peaks — kws-x1's hold-OK reset without long-press).
@@ -1965,6 +1998,9 @@ impl Ui {
             // r261: the picker and the AVS page.
             Screen::Trigger if self.trig_pick => b"LR:SEL OK:OPEN BK:X",
             Screen::Trigger => b"OK:PICK",
+            Screen::Detect if self.detect_ask => b"OK:START BK:X",
+            Screen::Detect if crate::qc_task::detect::report().running => b"BK:STOP",
+            Screen::Detect => b"OK:TEST",
             Screen::Avs if self.avs_focus => b"LR:VOLT OK:REQ BK:X",
             Screen::Avs => b"OK:AVS BK:MENU",
             Screen::Qc | Screen::Qc3 | Screen::Afc | Screen::Fcp | Screen::Scp | Screen::Ufcs
@@ -4718,6 +4754,132 @@ impl Ui {
             field(lcd, 307 - 7 * 12, y0 + 2, status.label(), 7, true, 2, color).await;
         }
         self.draw_hint(lcd).await;
+    }
+
+    /// r367: the DETECTION screen: one row per protocol, the three PD ones
+    /// from the charger's offer, the others from the last run, and a status
+    /// line. Every field is drawn in place when it changes.
+    pub async fn draw_detect(&mut self, lcd: &mut Lcd) {
+        use core::sync::atomic::Ordering::Relaxed;
+        use trigger_core::detect::{self, End, PROBES, Probe, Text, Tone};
+        if self.locked {
+            return;
+        }
+        let report = crate::qc_task::detect::report();
+        const PD: usize = 3;
+        let mut rows = [(&b""[..], Text::new(), Tone::No); PD + PROBES];
+        let facts = trigger_facts();
+        rows[0].0 = b"PD";
+        rows[1].0 = b"PD PPS";
+        rows[2].0 = b"PD AVS";
+        for row in &mut rows[..PD] {
+            row.1.push(if facts.caps_seen { b"NO" } else { b"NO OFFER" });
+        }
+        if facts.fixed_n > 0 {
+            let n = facts.fixed_n.min(crate::pd_task::CAPS_MV.len());
+            let profile = |i: usize| {
+                (crate::pd_task::CAPS_MV[i].load(Relaxed), crate::pd_task::CAPS_MA[i].load(Relaxed))
+            };
+            rows[0].1 = detect::fixed_text((0..n).map(profile));
+            rows[0].2 = Tone::Yes;
+        }
+        let n = facts.pps_n.min(crate::pd_task::PPS_OBJ.len());
+        if n > 0 {
+            let over = |slots: &[core::sync::atomic::AtomicU16; 4], low: bool| {
+                let values = slots[..n].iter().map(|slot| u32::from(slot.load(Relaxed)) / 100);
+                if low { values.min() } else { values.max() }.unwrap_or(0)
+            };
+            rows[1].1 = Text::new();
+            rows[1].1.range(
+                over(&crate::pd_task::PPS_MIN_MV, true),
+                over(&crate::pd_task::PPS_MAX_MV, false),
+                over(&crate::pd_task::PPS_MAX_MA, false),
+            );
+            rows[1].2 = Tone::Yes;
+        }
+        let (ranges, n) = avs_ranges();
+        if n > 0 {
+            let ranges = &ranges[..n];
+            let low = ranges.iter().map(|r| r.min_mv).min().unwrap_or(0);
+            let high = ranges.iter().map(|r| r.max_mv).max().unwrap_or(0);
+            let ma = ranges.iter().map(|r| r.ma_15v.max(r.ma_20v)).max().unwrap_or(0);
+            rows[2].1 = Text::new();
+            rows[2].1.range(
+                u32::from(low) / 100,
+                u32::from(high) / 100,
+                u32::from(ma) / 100,
+            );
+            rows[2].2 = Tone::Yes;
+        }
+        for (probe, row) in Probe::ALL.into_iter().zip(&mut rows[PD..]) {
+            let (text, tone) = detect::text(probe, report.verdicts[probe.index()]);
+            *row = (probe.label(), text, tone);
+        }
+        // The status line.
+        let mut status = Text::new();
+        let tone = if self.detect_ask {
+            status.push(b"20V ON THE OUTPUT, OK?");
+            Tone::Busy
+        } else if report.running {
+            status.push(b"TEST ");
+            status.dec(report.step as u32 + 1);
+            status.push(b"/");
+            status.dec(PROBES as u32);
+            status.push(b" ");
+            status.push(Probe::ALL[report.step].label());
+            Tone::Busy
+        } else {
+            let (text, tone) = detect::end_text(report.end);
+            status.push(text);
+            // Apple's divider on the idle lines: no protocol, but it says what
+            // an Apple device would draw.
+            if report.end == End::Done
+                && let Some(amps) = report.apple
+            {
+                status.push(b", APPLE ");
+                status.tenths(u32::from(amps));
+                status.push(b"A");
+            }
+            tone
+        };
+        let color = |tone| match tone {
+            Tone::Yes => GREEN,
+            Tone::No => GRAY,
+            Tone::Busy => YELLOW,
+            Tone::Warn => ORANGE,
+        };
+        let key = |text: &Text, tone: Tone| {
+            fold(1 + tone as u32, text.bytes().iter().map(|&b| u16::from(b)))
+        };
+        let mut keys: PageKeys = [0; 12];
+        keys[0] = 0x4445_0001;
+        for (word, row) in keys[1..].iter_mut().zip(&rows) {
+            *word = key(&row.1, row.2);
+        }
+        const STATUS: usize = 1 + PD + PROBES;
+        keys[STATUS] = key(&status, tone);
+        // The hint follows these two.
+        keys[STATUS + 1] = u32::from(self.detect_ask) | u32::from(report.running) << 1;
+        let Some(old) = self.page_changes(lcd, keys).await else {
+            return;
+        };
+        let changed = |i: usize| old.is_none_or(|old| old[i] != keys[i]);
+        for (i, (label, value, tone)) in rows.iter().enumerate() {
+            let y = 34 + i as u16 * 18;
+            if old.is_none() {
+                text(lcd, 8, y, label, 2, WHITE).await;
+            }
+            if changed(1 + i) {
+                // 18 cells beside the 6 of the longest label.
+                field(lcd, 312 - 18 * 12, y, value.bytes(), 18, true, 2, color(*tone)).await;
+            }
+        }
+        if changed(STATUS) {
+            field(lcd, 8, 201, status.bytes(), 25, false, 2, color(tone)).await;
+        }
+        if changed(STATUS + 1) {
+            self.draw_hint(lcd).await;
+        }
     }
 
     /// r261: the AVS page (kws-x1's draw_avs in this firmware's PPS page

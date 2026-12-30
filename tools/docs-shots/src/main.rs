@@ -184,6 +184,42 @@ fn main() {
     shoot(&out, "02-trigger", &mut ui, Screen::Trigger, |ui, lcd| block_on(ui.draw_trigger(lcd)));
     ui.trig_pick = false;
 
+    // 21. DETECTION: before, during and after a run on a charger with most of it.
+    {
+        use trigger_core::detect::{End, Info, Verdict};
+        let set = |running, step, end, verdicts| {
+            *qc::detect::REPORT.lock().unwrap() =
+                qc::detect::Report { running, step, end, verdicts, apple: Some(24) };
+        };
+        let draw = |ui: &mut Ui, lcd: &mut Lcd| block_on(ui.draw_detect(lcd));
+        let hit = |info| Verdict::Found { mv: 8_970, info };
+        shoot(&out, "21-detect-idle", &mut ui, Screen::Detect, draw);
+        shoot(&out, "22-detect-ask", &mut ui, Screen::Detect, |ui, lcd| {
+            ui.detect_ask = true;
+            block_on(ui.draw_detect(lcd));
+        });
+        let mut verdicts = [Verdict::Untested; 6];
+        verdicts[..3].copy_from_slice(&[
+            hit(Info([90, 120, 0, 0])),
+            Verdict::Found { mv: 12_040, info: Info::default() },
+            Verdict::Testing,
+        ]);
+        set(true, 2, End::None, verdicts);
+        shoot(&out, "23-detect-running", &mut ui, Screen::Detect, draw);
+        verdicts[2..].copy_from_slice(&[
+            hit(Info::default()),
+            hit(Info([50, 90, 120, 18])),
+            Verdict::Found { mv: 0, info: Info([34, 110, 50, 0]) },
+            Verdict::No,
+        ]);
+        set(false, 5, End::Done, verdicts);
+        shoot(&out, "24-detect-done", &mut ui, Screen::Detect, draw);
+        verdicts[2..5].copy_from_slice(&[Verdict::Refused, Verdict::Broken, Verdict::Cut]);
+        set(false, 5, End::Overvoltage, verdicts);
+        shoot(&out, "25-detect-odd", &mut ui, Screen::Detect, draw);
+        set(false, 0, End::None, [Verdict::Untested; 6]);
+    }
+
     // 3. PD PROFILES: the charger's fixed PDOs, 20 V held.
     shoot(&out, "03-pd-profiles", &mut ui, Screen::Profiles, |ui, lcd| {
         block_on(ui.draw_profiles(lcd))

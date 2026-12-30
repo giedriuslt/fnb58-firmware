@@ -35,6 +35,8 @@ scriptable USB console.
 - **Qualcomm QC 2.0 / QC 3.0** (3.6–20 V in 200 mV steps, VBUS-verified so a
   lost step is corrected).
 - **Samsung AFC** 9 V and 12 V, **Huawei FCP** and **SCP**.
+- **DETECTION** tries every protocol in turn and lists what the charger speaks
+  (needs an empty output, which goes up to 20 V).
 - One TRIGGER picker shows what the charger offers and which protocol holds the
   output.
 
@@ -119,6 +121,12 @@ Rendered from the firmware's real UI code with realistic bench data (see
     <td align="center">Settings</td>
     <td align="center">Calibration</td>
   </tr>
+  <tr>
+    <td><img src="docs/screens/24-detect-done.png" width="320" alt="Detection"></td>
+  </tr>
+  <tr>
+    <td align="center">Detection: what a charger speaks</td>
+  </tr>
 </table>
 
 ## Using it
@@ -130,8 +138,8 @@ Rendered from the firmware's real UI code with realistic bench data (see
 | BACK | step back out |
 
 The bottom row of every screen shows what the buttons do there. Main screens:
-OVERVIEW → TRIGGER → ENERGY → RECORDER → GRAPH → PD SNIFFER → CABLE → RIPPLE →
-SETTINGS → CALIBRATION. Each trigger protocol's page opens from TRIGGER.
+OVERVIEW → TRIGGER → DETECTION → ENERGY → RECORDER → GRAPH → PD SNIFFER → CABLE →
+RIPPLE → SETTINGS → CALIBRATION. Each trigger protocol's page opens from TRIGGER.
 
 | Hold while plugging in | Starts |
 |---|---|

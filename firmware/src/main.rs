@@ -100,7 +100,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r366",
+    None => b"r367",
 };
 /// r363: the least time from the end of one RIPPLE plot to the next.
 const RIPPLE_REST: Duration = Duration::from_millis(60);
@@ -347,7 +347,11 @@ async fn main(spawner: Spawner) {
             } else {
                 settings::save_boot(&mut flash, &mut store, 0);
             }
-            if let Some(&protocol) = trigger_core::menu::Protocol::ALL.get(usize::from(row)) {
+            if row == DETECT_ROW {
+                boot_screen = Some((Screen::Detect, mv));
+            } else if let Some(&protocol) =
+                trigger_core::menu::Protocol::ALL.get(usize::from(row))
+            {
                 restore_legacy_target(protocol, mv);
                 boot_screen = Some((crate::ui::protocol_screen(protocol), mv));
             }
@@ -658,6 +662,8 @@ async fn main(spawner: Spawner) {
                     }
                     ui.selecting = true;
                 }
+                // r367: OK starts it; nothing runs by itself.
+                Screen::Detect => ui.detect_ask = true,
                 _ => {
                     ui.profiles_edit = true;
                     ui.profiles_sel = 0;
@@ -1006,6 +1012,9 @@ async fn main(spawner: Spawner) {
         if ui.screen == Screen::Trigger && !pd_task::BUSY.load(Ordering::Relaxed) {
             ui.draw_trigger(&mut lcd).await;
         }
+        if ui.screen == Screen::Detect && !pd_task::BUSY.load(Ordering::Relaxed) && !ui.pd_modal {
+            ui.draw_detect(&mut lcd).await;
+        }
         if ui.screen == Screen::Avs && !pd_task::BUSY.load(Ordering::Relaxed) {
             ui.draw_avs(&mut lcd, &pd_task::VIEW).await;
         }
@@ -1099,6 +1108,10 @@ async fn main(spawner: Spawner) {
                 ui.trig_pick = false;
                 ui.enter(&mut lcd, Screen::Trigger).await;
                 sender.push(b"[ui] trigger\r\n");
+            }
+            DETECT_ROW => {
+                ui.enter(&mut lcd, Screen::Detect).await;
+                sender.push(b"[ui] detection\r\n");
             }
             row => {
                 if let Some(&protocol) =
@@ -1218,6 +1231,7 @@ async fn main(spawner: Spawner) {
                     Screen::Scp => ui.draw_scp(&mut lcd).await,
                     Screen::Ufcs => ui.draw_ufcs(&mut lcd).await,
                     Screen::Trigger => ui.draw_trigger(&mut lcd).await,
+                    Screen::Detect => ui.draw_detect(&mut lcd).await,
                     Screen::Avs => ui.draw_avs(&mut lcd, &pd_task::VIEW).await,
                     Screen::Ripple => {
                         let reference = Some(ripple::REFERENCE.load(Ordering::Relaxed));
@@ -1362,12 +1376,18 @@ async fn main(spawner: Spawner) {
                 }
                 match i {
                     buttons::OK => {
-                        if let Some(protocol) = crate::ui::protocol_of(ui.screen) {
-                            let mv = legacy_target_mv(protocol);
+                        let page = if ui.screen == Screen::Detect {
+                            Some((DETECT_ROW, 0))
+                        } else {
+                            crate::ui::protocol_of(ui.screen).map(|protocol| {
+                                (protocol.index() as u8, legacy_target_mv(protocol))
+                            })
+                        };
+                        if let Some((row, mv)) = page {
                             settings::save_boot(
                                 &mut flash,
                                 &mut store,
-                                settings_core::boot_trigger_bits(protocol.index() as u8, mv),
+                                settings_core::boot_trigger_bits(row, mv),
                             );
                         }
                         if ui.pd_modal_drawn && !pd_task::BUSY.load(Ordering::Relaxed) {
@@ -1379,7 +1399,11 @@ async fn main(spawner: Spawner) {
                         pd_reboot_at = Some(now_ms.wrapping_add(8000));
                     }
                     buttons::BACK => {
-                        ui.selecting = true;
+                        if ui.screen == Screen::Detect {
+                            ui.detect_ask = true;
+                        } else {
+                            ui.selecting = true;
+                        }
                         if pd_task::BUSY.load(Ordering::Relaxed) {
                             // The page's next draw (after the exchange)
                             // repaints the body under the box.
@@ -1552,6 +1576,18 @@ async fn main(spawner: Spawner) {
                     // r172: the PPS screen's selection mode toggled.
                     ui.draw_hint(&mut lcd).await;
                 }
+                Press::DetectStart => {
+                    // As a legacy trigger's OK: a PD session of ours holds the
+                    // port, so offer the reboot out of it.
+                    if pd_task::blocks_legacy() && !pd_task::external_pd() {
+                        ui.pd_modal = true;
+                        ui.pd_modal_drawn = false;
+                        sender.push(b"[ui] pd active: detection offers reboot\r\n");
+                    } else {
+                        qc_task::detect::start();
+                    }
+                }
+                Press::DetectStop => qc_task::detect::stop(),
                 Press::CalAdjust(dir) => {
                     // r221: walk the calibration entry toward the
                     // reference meter's value (±1 per press; the held
@@ -2609,7 +2645,16 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             OPEN_TRIGGER.store(0xFE, Ordering::Relaxed);
             send_direct(b"[ui] trigger armed\r\n");
         }
-        b'T' if cmd.len() == 2 && (b'0'..=b'8').contains(&cmd[1]) => {
+        // r367: 'T9' the DETECTION screen; 'D' starts its run, 'D0' stops it.
+        b'D' if cmd == b"D" => {
+            qc_task::detect::start();
+            send_direct(b"[det] console start\r\n");
+        }
+        b'D' if cmd == b"D0" => {
+            qc_task::detect::stop();
+            send_direct(b"[det] console stop\r\n");
+        }
+        b'T' if cmd.len() == 2 && cmd[1].is_ascii_digit() => {
             OPEN_TRIGGER.store(cmd[1] - b'0', Ordering::Relaxed);
             send_direct(b"[ui] trigger page armed\r\n");
         }
@@ -3355,6 +3400,10 @@ fn send_sector_dump(flash: &mut flash::Flash, sector: u32) {
     }
 }
 
+
+/// r367: the DETECTION screen where a TRIGGER row is stored or typed (the PD
+/// ACTIVE reboot's page, console `T9`): the one after the protocols'.
+const DETECT_ROW: u8 = trigger_core::menu::Protocol::ALL.len() as u8;
 
 /// r289: the legacy page's pending target in mV (what its OK would
 /// request) — stored with the PD-ACTIVE modal's TRIGGER-page boot.

@@ -36,6 +36,8 @@ use crate::dac::{self, Line};
 
 /// r314: the UFCS trigger's board flow (handshake, UART, session).
 mod ufcs;
+/// r367: the DETECTION screen's run.
+pub mod detect;
 
 // --- UI-facing state (atomics only) ---
 
@@ -556,10 +558,9 @@ pub async fn run() {
     crate::afc_phy::init();
     log(b"[qc] task up\r\n");
     let mut state = State::Off;
+    let mut detector = trigger_core::detect::Detector::new();
     loop {
         let now = now_ms();
-        let request = request_from_statics();
-        let commit = COMMIT.swap(false, Ordering::Relaxed);
         // PA3 = D+ tap, PA2 = D− tap (user trace: 1 kΩ series each).
         // r314: not while USART2 owns the taps (a UFCS session).
         let (dp_mv, dm_mv) = if crate::ufcs_phy::claimed() {
@@ -586,8 +587,38 @@ pub async fn run() {
             STATE.store(STATE_FAILED, Ordering::Relaxed);
             state = State::Off;
         }
+        // r367: a detection run makes the requests itself. A page's commit ends
+        // it and waits until it has.
+        let was_running = detector.running();
+        let action = detect::step(
+            &mut detector,
+            now,
+            vbus_mv,
+            matches!(state, State::Off),
+            (dp_mv, dm_mv),
+            COMMIT.load(Ordering::Relaxed),
+        );
+        if was_running && !detector.running() {
+            detect::clear();
+        }
+        let (request, commit) = match (action, detector.asking()) {
+            (trigger_core::detect::Action::Start(probe), _) => {
+                detect::prepare(probe);
+                (detect::request(probe, detector.target_mv()), true)
+            }
+            (action, Some(probe)) => (
+                detect::request(probe, detector.target_mv()),
+                matches!(action, trigger_core::detect::Action::Raise(_)),
+            ),
+            _ if detector.running() => (request_from_statics(), false),
+            _ => (request_from_statics(), COMMIT.swap(false, Ordering::Relaxed)),
+        };
         // r330: a PD request takes the port.
+        // r367: during a run also set by a charger that seems unplugged: the
+        // detector ends its own requests, for a PD session (blocks_legacy) too.
         let leaving = crate::pd_task::LEGACY_LEAVE.swap(false, Ordering::Relaxed);
+        let leaving = action == trigger_core::detect::Action::Stop
+            || leaving && !detector.running();
         state = if leaving && !matches!(state, State::Off) {
             leave(state, now, vbus_mv)
         } else {
@@ -597,8 +628,11 @@ pub async fn run() {
             && crate::pd_task::LEGACY_FORGET.swap(false, Ordering::Relaxed)
         {
             forget_charger();
+            detector.forget();
         }
-        crate::pd_task::LEGACY_ACTIVE.store(!matches!(state, State::Off), Ordering::Relaxed);
+        detect::publish(&detector);
+        crate::pd_task::LEGACY_ACTIVE
+            .store(!matches!(state, State::Off) || detector.running(), Ordering::Relaxed);
         UFCS_EXCHANGE.store(
             matches!(&state, State::Ufcs(u) if u.exchanging()),
             Ordering::Relaxed,

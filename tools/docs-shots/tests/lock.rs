@@ -5,9 +5,9 @@ use docs_shots::{block_on, buttons, pd_task as pd};
 use docs_shots::lcd::Lcd;
 use std::sync::atomic::Ordering::Relaxed;
 
-const PAGES: [Screen; 10] = [
+const PAGES: [Screen; 11] = [
     Screen::Trigger, Screen::Profiles, Screen::Pd, Screen::Avs, Screen::Qc,
-    Screen::Qc3, Screen::Afc, Screen::Fcp, Screen::Scp, Screen::Ufcs,
+    Screen::Qc3, Screen::Afc, Screen::Fcp, Screen::Scp, Screen::Ufcs, Screen::Detect,
 ];
 
 fn device(supply: Option<Option<(u16, u16)>>) {
@@ -32,6 +32,7 @@ fn frame(ui: &mut Ui, lcd: &mut Lcd, screen: Screen, now: u32) {
             Screen::Fcp => ui.draw_fcp(lcd).await,
             Screen::Scp => ui.draw_scp(lcd).await,
             Screen::Ufcs => ui.draw_ufcs(lcd).await,
+            Screen::Detect => ui.draw_detect(lcd).await,
             _ => unreachable!(),
         }
     });
@@ -98,6 +99,8 @@ fn a_device_contract_closes_the_trigger_pages_and_gives_them_back() {
         frame(&mut ui, &mut lcd, screen, 1_400);
         let back = ui.on_press(buttons::RIGHT);
         if screen == Screen::Trigger {
+            assert!(matches!(back, Press::Switch(Screen::Detect)));
+        } else if screen == Screen::Detect {
             assert!(matches!(back, Press::Switch(Screen::Energy)));
         } else {
             assert!(matches!(back, Press::Switch(Screen::Trigger)), "page {i}: RIGHT");

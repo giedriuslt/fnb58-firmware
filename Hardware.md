@@ -278,7 +278,7 @@ stay **unverified**.
 The bootloader shows a banner and beeps once; the app beeps once at boot
 (500 Hz).
 
-Navigation: LEFT/RIGHT walk the screen cycle (OVERVIEW, TRIGGER, ENERGY,
+Navigation: LEFT/RIGHT walk the screen cycle (OVERVIEW, TRIGGER, DETECTION, ENERGY,
 RECORDER, GRAPH, PD SNIFFER, CABLE, RIPPLE, SETTINGS, CALIBRATION); OK opens a
 screen's focus or menu; BACK steps back out. The bottom hint row always shows
 what the buttons do on the current screen. On SETTINGS, while no row is
@@ -567,6 +567,35 @@ downstream PD sink (9/15/20 V contracts heard).
   which looks exactly like charger-only power, so the boot falls back to the
   sink. Attach the device first, or the charger after boot.
 
+## Protocol detection (DETECTION screen)
+
+The PD, PPS and AVS rows are the offer the boot listener heard; they need no run.
+OK, then OK again, asks for the D+/D− protocols one after the other, with the
+trigger pages' own entries, exchanges and exits (`trigger-core/src/detect.rs`,
+`firmware/src/qc_task/detect.rs`):
+
+| Step | Request | Counts as found |
+|---|---|---|
+| QC 2.0 | 9, 12, 20 V | the output at 9 V for 0.8 s; the row shows every level it went to |
+| QC 3.0 | 6, 12, 14, 20 V in 0.2 V steps | the output at 6 V for 0.8 s; asked twice when QC 2.0 works. The row shows the highest voltage reached; the climb ends where the output stays put for 2.5 s |
+| AFC, FCP | 9 V | the output at 9 V for 0.8 s (FCP: the row shows the levels the charger lists, which are not all requested) |
+| SCP | 5.5 V | the charger's list of its range |
+| UFCS | 5 V | the charger's list of its range |
+
+Between two steps the lines are released and VBUS has to be at 5 V for 1 s. A charger
+that cuts its output gets 15 s to come back, and the step a second try. The run ends
+on over 100 mA at the output for 0.5 s, an output more than 1.5 V above the
+voltage asked for (10.5 V for requests up to 9 V, 21.5 V for 20 V), a PD session, BACK, or any other
+trigger request.
+
+Rows: `NO` = no answer; `NO 9V` = answered, the output did not follow; `ERROR` = the
+exchange broke off twice; `OUTPUT CUT` = VBUS went away twice. `APPLE 2.4A` in the last
+line is the charger's Apple divider on the idle lines (2.7 V / 2.0 V levels).
+
+Limits: on charger-only power a charger that cuts its output also restarts the tester,
+and the results are lost. VOOC/SuperVOOC and QC 3+ are not tried. In a PD contract the
+screen offers the PD ACTIVE reboot, as the trigger pages do.
+
 ## Legacy fast-charge triggers (D+/D−)
 
 All of these run through the data-line front end: **PA5 (DAC2) drives D+ and
@@ -799,6 +828,7 @@ panic.
 |---|---|
 | `x` | advance one screen (remote navigation) |
 | `T`, `T0`…`T7` | open the TRIGGER picker, or a protocol page by its picker row |
+| `T9`, `D`, `D0` | open DETECTION; start / stop its run (results as `[det]` lines) |
 | `shot` | stream a screenshot of the current screen (see below) |
 | `P<mV>` | PD fixed request (an advertised voltage) |
 | `W<mV>[,<mA>]` | PD PPS request |

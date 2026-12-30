@@ -397,6 +397,32 @@ pub mod lcd {
 }
 
 pub mod qc_task {
+    /// qc_task/detect.rs: what a detection run published.
+    pub mod detect {
+        use std::sync::Mutex;
+        use trigger_core::detect::{End, PROBES, Verdict};
+
+        #[derive(Clone, Copy)]
+        pub struct Report {
+            pub running: bool,
+            pub step: usize,
+            pub end: End,
+            pub verdicts: [Verdict; PROBES],
+            pub apple: Option<u8>,
+        }
+
+        pub static REPORT: Mutex<Report> = Mutex::new(Report {
+            running: false,
+            step: 0,
+            end: End::None,
+            verdicts: [Verdict::Untested; PROBES],
+            apple: None,
+        });
+
+        pub fn report() -> Report {
+            *REPORT.lock().unwrap()
+        }
+    }
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8};
 // --- UI-facing state (atomics only) ---
 

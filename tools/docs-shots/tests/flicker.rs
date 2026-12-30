@@ -8,9 +8,9 @@ use docs_shots::{block_on, pd_task as pd, qc_task as qc};
 use std::sync::atomic::Ordering::Relaxed;
 use trigger_core::menu::Protocol;
 
-const PAGES: [Screen; 10] = [
+const PAGES: [Screen; 11] = [
     Screen::Trigger, Screen::Profiles, Screen::Pd, Screen::Avs, Screen::Qc,
-    Screen::Qc3, Screen::Afc, Screen::Fcp, Screen::Scp, Screen::Ufcs,
+    Screen::Qc3, Screen::Afc, Screen::Fcp, Screen::Scp, Screen::Ufcs, Screen::Detect,
 ];
 
 /// Pixels allowed to blink in one update: a card's top edge crosses its own
@@ -44,6 +44,7 @@ fn draw(ui: &mut Ui, lcd: &mut Lcd, screen: Screen) {
             Screen::Fcp => ui.draw_fcp(lcd).await,
             Screen::Scp => ui.draw_scp(lcd).await,
             Screen::Ufcs => ui.draw_ufcs(lcd).await,
+            Screen::Detect => ui.draw_detect(lcd).await,
             _ => unreachable!(),
         }
         ui.draw_hint(lcd).await;
@@ -74,7 +75,27 @@ fn charger(present: bool) {
 
 /// Change one thing: a button step or the charger's side.
 fn change(rng: &mut Rng, ui: &mut Ui) {
-    match rng.below(14) {
+    match rng.below(16) {
+        14 | 15 => {
+            use trigger_core::detect::{End, Info, Verdict};
+            let ends = [
+                End::None, End::Done, End::Stopped, End::NoInput, End::Load, End::Overvoltage,
+                End::Pd, End::Gone, End::High,
+            ];
+            let infos = [[0; 4], [50, 90, 120, 18], [90, 120, 200, 0], [34, 200, 50, 0]];
+            let found = Verdict::Found { mv: 8_970, info: Info(rng.pick(&infos)) };
+            let verdicts = [
+                Verdict::Untested, Verdict::Testing, found, Verdict::Refused, Verdict::No,
+                Verdict::Broken, Verdict::Cut,
+            ];
+            let mut report = qc::detect::REPORT.lock().unwrap();
+            report.verdicts[rng.below(6) as usize] = rng.pick(&verdicts);
+            report.running = rng.below(2) == 0;
+            report.step = rng.below(6) as usize;
+            report.end = rng.pick(&ends);
+            report.apple = rng.pick(&[None, Some(24), Some(5)]);
+            ui.detect_ask = rng.below(3) == 0;
+        }
         0 => {
             ui.selecting = !ui.selecting;
             ui.trig_pick = ui.selecting;

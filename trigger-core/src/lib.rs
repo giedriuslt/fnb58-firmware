@@ -10,6 +10,7 @@
 //! - [`single_wire`]: the Huawei FCP/SCP trigger driver (r269);
 //! - [`ufcs`]: the UFCS (T/TAF 083) sink - frames, handshake, session (r314);
 //! - [`sniff_history`]: the PD SNIFFER screen's scrollable messages (r349);
+//! - [`detect`]: the DETECTION screen's run through the D+/D- protocols (r367);
 //! - [`debounce`]: the buttons' debounce (r363);
 //! - [`witrn`]: the WITRN K2's PC reports (r357).
 //!
@@ -22,6 +23,7 @@
 pub mod apdo;
 pub mod avs;
 pub mod debounce;
+pub mod detect;
 pub mod limits;
 pub mod menu;
 pub mod single_wire;
