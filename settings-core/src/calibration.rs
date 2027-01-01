@@ -385,11 +385,24 @@ impl Step {
     }
 }
 
-/// Entry steps per Left/Right press and per repeat, in mA or mV: one
-/// display digit, then ten (the repeat is the main loop's held-button
-/// adjust — the FNB58 has no button-repeat of its own).
+/// Entry steps in mA or mV: one display digit per Left/Right press, ten
+/// per repeat while held, and from repeat [`SLOW_REPEATS`] + 1 on a
+/// hundred. r371: the fast steps, 1 V or 1 A a second: after the zero step
+/// the entry starts at 0, and 5 V took over a minute.
 const ENTRY_STEP: i32 = 1;
 const ENTRY_REPEAT: i32 = 10;
+const ENTRY_FAST: i32 = 100;
+/// Repeats of [`ENTRY_REPEAT`] before the fast ones.
+const SLOW_REPEATS: u32 = 10;
+
+/// The wait in ms before held-button repeat `repeat` (1 = the first).
+pub fn repeat_wait_ms(repeat: u32) -> u32 {
+    match repeat {
+        0..=1 => 500,
+        2..=SLOW_REPEATS => 150,
+        _ => 100,
+    }
+}
 
 /// One calibration page in progress — r273 splits kws-x1's single
 /// zero/current/voltage wizard into a voltage page and a current page,
@@ -466,10 +479,15 @@ impl Wizard {
         }
     }
 
-    /// Left (`forward` false) or Right; `repeat` for the held-button
-    /// adjust. A step without a start reading adjusts nothing.
-    pub fn step(&mut self, forward: bool, repeat: bool) {
-        let size = if repeat { ENTRY_REPEAT } else { ENTRY_STEP };
+    /// Left (`forward` false) or Right; `repeat` is 0 for the press and
+    /// counts the repeats while the button stays held. A step without a
+    /// start reading adjusts nothing.
+    pub fn step(&mut self, forward: bool, repeat: u32) {
+        let size = match repeat {
+            0 => ENTRY_STEP,
+            1..=SLOW_REPEATS => ENTRY_REPEAT,
+            _ => ENTRY_FAST,
+        };
         if let Step::Entry {
             start: Some(start),
             adjust,
@@ -565,7 +583,7 @@ mod tests {
         assert_eq!(wizard.step.entered(), Some(1_000));
         // The user walks +20 (two repeats); the entry's OK finishes.
         for _ in 0..2 {
-            wizard.step(true, true);
+            wizard.step(true, 1);
         }
         assert_eq!(wizard.step.entered(), Some(1_020));
         let calibration = wizard.ok(Some(loaded)).unwrap();
@@ -606,7 +624,7 @@ mod tests {
         };
         assert_eq!(wizard.step.entered(), Some(4_996));
         for _ in 0..4 {
-            wizard.step(true, false);
+            wizard.step(true, 0);
         }
         let calibration = wizard.ok(Some(five)).unwrap();
         assert_eq!(calibration.millivolts(4000), 5_000);
@@ -657,18 +675,46 @@ mod tests {
         assert_eq!(wizard.pending.zero_ua, 500);
         assert!(matches!(wizard.step, Step::Entry { quantity: Quantity::Current, .. }));
         // A no-reading entry refuses and keeps the entry.
-        wizard.step(true, false);
+        wizard.step(true, 0);
         assert_eq!(wizard.ok(None), None);
         assert_eq!(wizard.refusal, Some(Refusal::NoReading));
         // Walking a voltage entry past 5% refuses: 5.000 V -> 5.300 V.
         let mut wizard = Wizard::new(Calibration::default(), Quantity::Voltage);
         wizard.skip(Some(idle));
         for _ in 0..30 {
-            wizard.step(true, true);
+            wizard.step(true, 1);
         }
         assert_eq!(wizard.step.entered(), Some(5_300));
         assert_eq!(wizard.ok(Some(idle)), None);
         assert_eq!(wizard.refusal, Some(Refusal::OutOfRange));
+    }
+
+    /// r371: a button held from 0, as after the zero step: 5 V in 7 s, the
+    /// fast part at 1 V a second; a new press starts slow again.
+    #[test]
+    fn a_held_button_speeds_up() {
+        for quantity in [Quantity::Voltage, Quantity::Current] {
+            let mut wizard = Wizard::new(Calibration::default(), quantity);
+            wizard.skip(Some(Mean { uv: 0, ua: 0 }));
+            wizard.step(true, 0);
+            let (mut ms, mut at) = (0, [0; 61]);
+            for repeat in 1..=60 {
+                ms += repeat_wait_ms(repeat);
+                wizard.step(true, repeat);
+                at[repeat as usize] = ms;
+            }
+            assert_eq!(wizard.step.entered(), Some(1 + 10 * 10 + 50 * 100));
+            assert_eq!((at[10], at[11]), (1_850, 1_950));
+            assert_eq!(at[60] - at[10], 5_000);
+            wizard.step(false, 0);
+            wizard.step(false, 1);
+            assert_eq!(wizard.step.entered(), Some(5_090));
+            // Held down past the bottom it stays at 0.
+            for repeat in 2..=100 {
+                wizard.step(false, repeat);
+            }
+            assert_eq!(wizard.step.entered(), Some(0));
+        }
     }
 
     #[test]

@@ -100,7 +100,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r370",
+    None => b"r371",
 };
 /// r363: the least time from the end of one RIPPLE plot to the next.
 const RIPPLE_REST: Duration = Duration::from_millis(60);
@@ -772,9 +772,9 @@ async fn main(spawner: Spawner) {
     // r221: the calibration wizard's raw-reading window (kws-x1's
     // Average, fed by the meter read below; the wizard's OK steps take
     // its mean) and the held-button repeat state for the entry steps
-    // (button bit, direction, next-repeat ms).
+    // (button bit, direction, next repeat's number, its ms).
     let mut cal_average = settings_core::calibration::Average::default();
-    let mut cal_repeat: Option<(u8, i16, u32)> = None;
+    let mut cal_repeat: Option<(u8, i16, u32, u32)> = None;
     // r235: the PPS editors' held-button repeat (kws-x1's PPS_MV/A_REPEAT):
     // (button bit, dir, volts?, next-repeat ms).
     let mut pps_repeat: Option<(u8, i16, bool, u32)> = None;
@@ -1355,13 +1355,18 @@ async fn main(spawner: Spawner) {
         // r221: the calibration entry's held-button repeat — the FNB58
         // has no button-repeat of its own, so the main loop supplies
         // kws-x1's ENTRY_REPEAT: while the adjusted button stays held,
-        // ±10 (one display decade) every 150 ms after a 500 ms delay.
-        if let Some((bit, dir, next_ms)) = cal_repeat {
+        // ±10 (one display decade) every 150 ms after a 500 ms delay, and
+        // after ten of those (r371) ±100 every 100 ms.
+        if let Some((bit, dir, repeat, next_ms)) = cal_repeat {
             if ui.screen != Screen::Cal || held & bit == 0 {
                 cal_repeat = None;
             } else if (now_ms.wrapping_sub(next_ms) as i32) >= 0 {
-                ui.cal_wizard.step(dir > 0, true);
-                cal_repeat = Some((bit, dir, now_ms.wrapping_add(150)));
+                ui.cal_wizard.step(dir > 0, repeat);
+                // From the due time, so the pass length does not slow the
+                // rate; a pass longer than the wait drops the lost steps.
+                let wait = settings_core::calibration::repeat_wait_ms(repeat + 1);
+                let late = now_ms.wrapping_sub(next_ms).min(wait);
+                cal_repeat = Some((bit, dir, repeat + 1, now_ms.wrapping_add(wait - late)));
             }
         }
 
@@ -1643,14 +1648,15 @@ async fn main(spawner: Spawner) {
                 Press::CalAdjust(dir) => {
                     // r221: walk the calibration entry toward the
                     // reference meter's value (±1 per press; the held
-                    // repeat above adds ±10). The entered value logs.
-                    ui.cal_wizard.step(dir > 0, false);
+                    // repeat above adds more). The entered value logs.
+                    ui.cal_wizard.step(dir > 0, 0);
                     let bit = if dir > 0 {
                         1u8 << buttons::RIGHT
                     } else {
                         1u8 << buttons::LEFT
                     };
-                    cal_repeat = Some((bit, dir, now_ms.wrapping_add(500)));
+                    let wait = settings_core::calibration::repeat_wait_ms(1);
+                    cal_repeat = Some((bit, dir, 1, now_ms.wrapping_add(wait)));
                     let mut d = [0u8; 24];
                     let mut n = 0;
                     n = push_bytes(&mut d, n, b"[cal] adj=");

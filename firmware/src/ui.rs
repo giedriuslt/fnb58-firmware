@@ -601,6 +601,8 @@ pub struct Ui {
     /// (a change updates the zero box / NOW row in place).
     cal_ident: u32,
     cal_live: (u16, u16, bool),
+    /// r371: the entry value on the screen; it changes without a body redraw.
+    cal_entered: Option<u32>,
     /// r199: the ripple plot's last redraw (100 ms cadence like the
     /// capture) and the chrome identity at it (focus/hold/scale/timebase
     /// packed — a change redraws immediately, not on the next capture).
@@ -1115,6 +1117,7 @@ impl Ui {
             cal_pick: Quantity::Voltage,
             cal_ident: u32::MAX,
             cal_live: (0, 0, false),
+            cal_entered: None,
             power_struct: u16::MAX,
             power_badge: None,
             power_x: 0,
@@ -3613,18 +3616,19 @@ impl Ui {
         }
         let wizard = self.cal_wizard;
         let entered = wizard.step.entered();
-        // Identity fields: the page and step in 0..8, the entry value in
-        // 8..26 (a bus reading reaches 81919 mV — 17 bits), the refusal
-        // above bit 26 (no aliasing: 81919 << 8 < 2^25 <= 1 << 26).
+        // Identity fields: the page and step in 0..8, the refusal above
+        // bit 26. r371: the entry value is not one of them: its box is
+        // overdrawn in place, a body redraw per step would blink and hold
+        // back the ten steps a second of a held button.
         let zero = wizard.step == Step::Zero;
         let voltage = wizard.quantity == Quantity::Voltage;
         let ident = u32::from(!zero) | u32::from(!voltage) << 1
-            | (entered.unwrap_or(0xFFFF)) << 8
             | (wizard.refusal.map(|r| r as u32 + 1).unwrap_or(0)) << 26;
         let live_changed = (bus, cur, fresh) != self.cal_live;
         if ident != self.cal_ident {
             self.cal_ident = ident;
             self.cal_live = (bus, cur, fresh);
+            self.cal_entered = entered;
             lcd.fill_window(0, 32, 319, 210, BLACK).await;
             // Title, what to do, and (scale 1) the condition the step
             // needs — the voltage gain wants little load: a current
@@ -3665,13 +3669,15 @@ impl Ui {
             if !zero {
                 self.draw_cal_now(lcd, wizard, bus, cur, fresh).await;
             }
-        } else if live_changed {
+        } else {
             self.cal_live = (bus, cur, fresh);
             // Zero step: the box IS the live reading; entry steps: the
             // NOW row moves instead (the box only follows the entry).
-            if zero {
+            if zero && live_changed || entered != self.cal_entered {
+                self.cal_entered = entered;
                 self.draw_cal_value(lcd, wizard, entered, bus, cur, fresh).await;
-            } else {
+            }
+            if !zero && live_changed {
                 self.draw_cal_now(lcd, wizard, bus, cur, fresh).await;
             }
         }

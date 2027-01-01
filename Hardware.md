@@ -716,9 +716,11 @@ gains with the live reading. OK picks a page:
 
 - **VOLTAGE**: short the input, OK takes the offset (RIGHT skips it and keeps
   the applied one); then apply ≥ 4 V and walk the entered value to a reference
-  meter (LEFT/RIGHT ±1, held ±10), OK applies and saves.
+  meter, OK applies and saves. LEFT/RIGHT step 1 mV; held, 10 mV at a time, and
+  after ten of those 100 mV ten times a second (1 V/s). Release to go slow again.
 - **CURRENT**: no load, OK takes the offset (refused above 20 mA); then a
-  steady load ≥ 0.5 A, walk to the reference, OK applies and saves.
+  steady load ≥ 0.5 A, walk to the reference the same way (1 mA, 10 mA, then 1 A/s), OK
+  applies and saves.
 
 Gain corrections are ppm, refused beyond ±5 %. Calibration applies to the
 display, the recorder, the energy totals and the PC-link stream; the protocol
