@@ -4234,6 +4234,8 @@ impl Ui {
                 (crate::rec::STOPPED, true) => (b"REC FULL", ORANGE),
                 (crate::rec::STOPPED, _) => (b"REC STOPPED", YELLOW),
                 (crate::rec::CLEARING, _) => (b"REC CLEARING", ORANGE),
+                (crate::rec::MOVING, _) => (b"REC MOVING", ORANGE),
+                (crate::rec::MOVE_FAILED, _) => (b"REC MOVE FAILED", ORANGE),
                 _ => (b"REC IDLE", GRAY),
             }
             };
@@ -4285,8 +4287,8 @@ impl Ui {
         }
         if live_changed {
             self.rec_live = live_ident;
-            if state == crate::rec::CLEARING {
-                // The clear's progress, fixed x so growing digits leave
+            if matches!(state, crate::rec::CLEARING | crate::rec::MOVING) {
+                // The clear's (r370: or the move's) progress, fixed x so growing digits leave
                 // no residue (the pads erase).
                 let mut l = Line12::new();
                 l.num_u32(u32::from(done), 0);
@@ -4767,7 +4769,7 @@ impl Ui {
         }
         let report = crate::qc_task::detect::report();
         const PD: usize = 3;
-        const ROWS: usize = PD + PROBES + 1;
+        const ROWS: usize = PD + PROBES + 2;
         let mut rows = [(&b""[..], Text::new(), Tone::No); ROWS];
         let facts = trigger_facts();
         rows[0].0 = b"PD";
@@ -4818,11 +4820,18 @@ impl Ui {
         }
         let (value, tone) = detect::apple_text(report.apple, report.idle_mv.is_some());
         rows[ROWS - 1] = (b"APPLE", value, tone);
+        let (value, tone) = detect::dcp_text(report.dcp);
+        rows[ROWS - 2] = (b"DCP", value, tone);
         // The status line.
         let mut status = Text::new();
         let tone = if self.detect_ask {
             status.push(b"20V ON THE OUTPUT, OK?");
             Tone::Busy
+        } else if report.resumes_in != 0 {
+            status.push(b"RESTARTED, GOES ON IN ");
+            status.dec(report.resumes_in.into());
+            status.push(b"S");
+            Tone::Warn
         } else if report.running {
             status.push(b"TEST ");
             status.dec(report.step as u32 + 1);
@@ -4846,11 +4855,13 @@ impl Ui {
             fold(1 + tone as u32, text.bytes().iter().map(|&b| u16::from(b)))
         };
         let mut keys: PageKeys = [0; 12];
-        keys[0] = 0x4445_0002;
-        for (word, row) in keys[1..].iter_mut().zip(&rows) {
-            *word = key(&row.1, row.2);
+        keys[0] = 0x4445_0003;
+        // DCP and APPLE, the last two rows, share a word.
+        let word = |row: usize| 1 + row.min(ROWS - 2);
+        for (i, row) in rows.iter().enumerate() {
+            keys[word(i)] = keys[word(i)].rotate_left(5) ^ key(&row.1, row.2);
         }
-        const STATUS: usize = 1 + ROWS;
+        const STATUS: usize = ROWS;
         // The hint follows these two, in the status word's top bits.
         const HINT: u32 = 3 << 30;
         keys[STATUS] = key(&status, tone) & !HINT
@@ -4861,18 +4872,18 @@ impl Ui {
         };
         let changed = |i: usize| old.is_none_or(|old| old[i] != keys[i]);
         for (i, (label, value, tone)) in rows.iter().enumerate() {
-            let y = 33 + i as u16 * 17;
+            let y = 32 + i as u16 * 16;
             if old.is_none() {
                 text(lcd, 8, y, label, 2, WHITE).await;
             }
-            if changed(1 + i) {
+            if changed(word(i)) {
                 // 18 cells beside the 6 of the longest label.
                 field(lcd, 312 - 18 * 12, y, value.bytes(), 18, true, 2, color(*tone)).await;
             }
         }
         let differs = |mask: u32| old.is_none_or(|old| (old[STATUS] ^ keys[STATUS]) & mask != 0);
         if differs(!HINT) {
-            field(lcd, 8, 205, status.bytes(), 25, false, 2, color(tone)).await;
+            field(lcd, 8, 208, status.bytes(), 25, false, 2, color(tone)).await;
         }
         if differs(HINT) {
             self.draw_hint(lcd).await;

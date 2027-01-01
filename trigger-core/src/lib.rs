@@ -24,6 +24,7 @@ pub mod apdo;
 pub mod avs;
 pub mod debounce;
 pub mod detect;
+pub mod detect_log;
 pub mod limits;
 pub mod menu;
 pub mod single_wire;

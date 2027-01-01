@@ -10,17 +10,47 @@ use super::{
 };
 use crate::console::{push_bytes, push_crlf};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use trigger_core::detect::{
-    Action, Detector, End, Info, PROBES, Probe, Seen, Session, Verdict, Why, apple_text, end_text, text,
+    Action, Dcp, Detector, End, Info, PROBES, Probe, Seen, Session, State, Verdict, Why, apple_text,
+    dcp_text, end_text, text,
 };
 use trigger_core::single_wire::output_reached;
 
 static START: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
-/// An AFC exchange was sent since the charger was powered (`Probe`'s doc).
-pub(super) static AFC_USED: AtomicBool = AtomicBool::new(false);
+
+/// r370: what the main task, which has the flash, is to write for the run
+/// (`trigger_core::detect_log`), its revision, and whether a new run begins.
+#[derive(Clone, Copy)]
+pub struct Record {
+    pub state: State,
+    pub revision: u32,
+    pub new_run: bool,
+}
+static RECORD: Mutex<CriticalSectionRawMutex, Cell<Option<Record>>> = Mutex::new(Cell::new(None));
+static NEW_RUN: AtomicBool = AtomicBool::new(false);
+static SAVED: AtomicU32 = AtomicU32::new(0);
+static SAVE_FAILED: AtomicBool = AtomicBool::new(false);
+static RESTORE: Mutex<CriticalSectionRawMutex, Cell<Option<State>>> = Mutex::new(Cell::new(None));
+
+/// The record that waits for the flash.
+pub fn record() -> Option<Record> {
+    RECORD.lock(Cell::take)
+}
+
+pub fn recorded(revision: u32, ok: bool) {
+    if ok {
+        SAVED.store(revision, Ordering::Relaxed);
+    }
+    SAVE_FAILED.store(!ok, Ordering::Relaxed);
+}
+
+/// After a restart of the tester: go on with this run, or show its results.
+pub fn restore(state: State) {
+    RESTORE.lock(|cell| cell.set(Some(state)));
+}
 
 pub fn start() {
     STOP.store(false, Ordering::Relaxed);
@@ -42,6 +72,9 @@ pub struct Report {
     pub apple: Option<u8>,
     /// The lines it was read from, in mV.
     pub idle_mv: Option<(u16, u16)>,
+    pub dcp: Option<Dcp>,
+    /// Seconds until the run goes on after a restart; 0 = it does not wait.
+    pub resumes_in: u8,
 }
 
 static REPORT: Mutex<CriticalSectionRawMutex, Cell<Report>> = Mutex::new(Cell::new(Report {
@@ -51,13 +84,26 @@ static REPORT: Mutex<CriticalSectionRawMutex, Cell<Report>> = Mutex::new(Cell::n
     verdicts: [Verdict::Untested; PROBES],
     apple: None,
     idle_mv: None,
+    dcp: None,
+    resumes_in: 0,
 }));
 
 pub fn report() -> Report {
     REPORT.lock(Cell::get)
 }
 
-pub(super) fn publish(detector: &Detector) {
+pub(super) fn publish(detector: &Detector, now_ms: u64, written: &mut u32) {
+    if *written != detector.revision() {
+        *written = detector.revision();
+        let record = Record {
+            state: detector.state(),
+            revision: *written,
+            // Kept while an earlier record of it still waits.
+            new_run: NEW_RUN.swap(false, Ordering::Relaxed)
+                | RECORD.lock(Cell::get).is_some_and(|old| old.new_run),
+        };
+        RECORD.lock(|cell| cell.set(Some(record)));
+    }
     let new = Report {
         running: detector.running(),
         step: detector.step(),
@@ -65,6 +111,8 @@ pub(super) fn publish(detector: &Detector) {
         verdicts: *detector.verdicts(),
         apple: detector.apple(),
         idle_mv: detector.idle_mv(),
+        dcp: detector.dcp(),
+        resumes_in: detector.resumes_in(now_ms),
     };
     let old = REPORT.lock(|cell| cell.replace(new));
     if old.idle_mv != new.idle_mv
@@ -76,6 +124,9 @@ pub(super) fn publish(detector: &Detector) {
             &[b"mV dm=", b"mV\r\n"],
         );
         line(b"APPLE", apple_text(new.apple, true).0.bytes());
+    }
+    if old.dcp != new.dcp && new.dcp.is_some() {
+        line(b"DCP", dcp_text(new.dcp).0.bytes());
     }
     for (i, probe) in Probe::ALL.into_iter().enumerate() {
         if old.verdicts[i] != new.verdicts[i]
@@ -151,10 +202,6 @@ pub(super) fn step(
     user_commit: bool,
 ) -> Action {
     let vbus_mv = u16::try_from(vbus_mv).unwrap_or(u16::MAX);
-    // A charger that was unplugged, or cut its output, has forgotten it.
-    if vbus_mv < 1_000 {
-        AFC_USED.store(false, Ordering::Relaxed);
-    }
     let probe = detector.asking();
     let load_ma = crate::settings::applied()
         .microamps(METER_CUR_RAW.load(Ordering::Relaxed))
@@ -170,10 +217,20 @@ pub(super) fn step(
         info: probe.and_then(info),
         dp_mv: lines.0.unwrap_or(0),
         dm_mv: lines.1.unwrap_or(0),
-        afc_used: AFC_USED.load(Ordering::Relaxed),
+        short: probe.filter(|&probe| probe == Probe::Qc2).and_then(|_| short()),
+        saved: SAVED.load(Ordering::Relaxed),
+        save_failed: SAVE_FAILED.load(Ordering::Relaxed),
     };
+    if let Some(state) = RESTORE.lock(Cell::take) {
+        detector.restore(&state, now_ms);
+    }
     if START.swap(false, Ordering::Relaxed) {
+        let was_running = detector.running();
         detector.start(&seen);
+        if detector.running() && !was_running {
+            NEW_RUN.store(true, Ordering::Relaxed);
+            SAVE_FAILED.store(false, Ordering::Relaxed);
+        }
     }
     // A request from a trigger page or the console ends the run; it is taken
     // once the output is back at 5 V.
@@ -181,6 +238,17 @@ pub(super) fn step(
         detector.abort(now_ms);
     }
     detector.poll(&seen)
+}
+
+/// Did the Quick Charge handshake see D- follow D+, the BC1.2 short?
+fn short() -> Option<bool> {
+    match (STATE.load(Ordering::Relaxed), FAILURE.load(Ordering::Relaxed)) {
+        (STATE_ACTIVE, _) => Some(true),
+        // NOENTRY: shorted, but no Quick Charge.
+        (STATE_FAILED, 2) => Some(true),
+        (STATE_FAILED, 1) => Some(false),
+        _ => None,
+    }
 }
 
 fn session(target_mv: u16, vbus_mv: u16) -> Session {

@@ -11,8 +11,8 @@
 //! needs page program + 4 KiB erase. This supersedes the old read-only
 //! rule ("the stock firmware's littlefs must not be disturbed"): the
 //! erase-on-claim is confined to the settings region and only runs when
-//! the store claims a sector. Everything beyond sector 20 stays
-//! untouched.
+//! the store claims a sector. What lies beyond is in Hardware.md's
+//! Storage table.
 
 use embassy_at32::gpio::{Drive, OutputPin, Port};
 use embassy_at32::spi::Spi;
@@ -175,5 +175,28 @@ impl Flash {
         let len = 4 + bytes.len();
         self.command(&tx[..len])?;
         self.wait_ready(PP_POLL_BOUND)
+    }
+}
+
+/// r370: what the recorder's log and the detection log work on.
+impl settings_core::nor::Nor for Flash {
+    fn read(&mut self, addr: u32, out: &mut [u8]) -> Result<(), ()> {
+        let mut tx = [0u8; 4 + PAGE_SIZE];
+        let mut rx = [0u8; 4 + PAGE_SIZE];
+        let len = 4 + out.len();
+        if len > tx.len() {
+            return Err(());
+        }
+        tx[0] = CMD_READ;
+        tx[1..4].copy_from_slice(&addr.to_be_bytes()[1..]);
+        self.transfer(&tx[..len], &mut rx[..len])?;
+        out.copy_from_slice(&rx[4..len]);
+        Ok(())
+    }
+    fn program(&mut self, addr: u32, bytes: &[u8]) -> Result<(), ()> {
+        self.page_program(addr, bytes)
+    }
+    fn erase(&mut self, sector: u32) -> Result<(), ()> {
+        self.erase_sector(sector)
     }
 }

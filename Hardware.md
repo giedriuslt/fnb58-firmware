@@ -578,10 +578,10 @@ trigger pages' own entries, exchanges and exits (`trigger-core/src/detect.rs`,
 |---|---|---|
 | QC 2.0 | 9, 12, 20 V | the output at 9 V for 0.8 s; the row shows every level it went to |
 | QC 3.0 | 6, 12, 14, 20 V in 0.2 V steps | the output at 6 V for 0.8 s; asked twice when QC 2.0 works. The row shows the highest voltage reached; the climb ends where the output stays put for 2.5 s |
-| UFCS | 5 V | the charger's list of its range |
 | AFC | 9, 12 V | the output at 9 V for 0.8 s; the row shows every level it went to |
 | FCP | 9 V | the output at 9 V for 0.8 s; the row shows the levels the charger lists, which are not all requested |
 | SCP | 5.5 V | the charger's list of its range |
+| UFCS | 5 V | the charger's list of its range |
 
 Between two steps the lines are released and VBUS has to be at 5 V for 1 s. A charger
 that cuts its output gets 15 s to come back, and the step a second try. The run ends
@@ -589,11 +589,18 @@ on over 100 mA at the output for 0.5 s, an output more than 1.5 V above the
 voltage asked for (10.5 V for requests up to 9 V, 21.5 V for 20 V), a PD session, BACK, or any other
 trigger request.
 
-UFCS comes before AFC, and is not asked again once AFC was used: a bench charger cut
-its output for about 0.7 s on every UFCS handshake after an AFC one (8 of 8; 0 of 15
-without AFC), until it restarted. A later run shows the first run's UFCS answer. When
-AFC was used before any run, the row says `REPLUG CHARGER`. The UFCS trigger page has no
-such guard: after AFC, replug such a charger first when the tester has no PC power.
+UFCS comes last (r370): a bench charger cut its output for about 0.7 s on a UFCS
+handshake after an AFC one (8 of 8; 0 of 15 without AFC), until it restarted. Such a cut
+restarts a tester on charger power; the second try follows once the output is back.
+
+**Restarts (r370).** The run is kept in flash sectors 20 and 21 (Storage below), so a
+restart does not lose it. A step, and every further voltage within one, is written and read
+back *before* the lines are driven; without that record nothing is asked (`STOPPED:
+FLASH ERROR`). At boot an unfinished run uses up one try in flash first, then DETECTION
+opens, counts down 3 s (BACK stops) and goes on, unless a PD device or a load over 20 mA is
+there. A step is begun twice at most, restarts included, then reads `OUTPUT CUT`; so
+the run always ends. Levels reached before a restart are kept. A finished run is not shown
+again after a restart.
 
 Rows: `NO` = no answer; `NO 9V` = answered, the output did not follow; `ERROR` = the
 exchange broke off twice; `OUTPUT CUT` = VBUS went away twice. APPLE is the
@@ -601,8 +608,10 @@ current the charger's divider on the idle lines stands for, read before the firs
 (D+/D−): 2.7/2.7 V = 2.4 A, 2.7/2.0 V = 2.1 A, 2.0/2.7 V = 1 A, 2.0/2.0 V = 0.5 A. A
 port with D+ and D− shorted or open has none (`NO`).
 
-Limits: on charger-only power a charger that cuts its output also restarts the tester,
-and the results are lost. VOOC/SuperVOOC and QC 3+ are not tried. In a PD contract the
+DCP (r370): `1.2V` = the charger holds both idle lines at 1.2 V; `BC1.2 SHORT` = D−
+followed D+ in the QC 2.0 handshake, a dedicated charging port; `NO` = it did not.
+
+Limits: VOOC/SuperVOOC and QC 3+ are not tried. In a PD contract the
 screen offers the PD ACTIVE reboot, as the trigger pages do.
 
 ## Legacy fast-charge triggers (D+/D−)
@@ -745,8 +754,10 @@ the trace and 3 labelled peaks, 9 AUTO/LOCK mV/div scales, 5 timebases
 |---|---|
 | 0–17 | Settings store (rotating records) |
 | 18–19 | Energy journal (two-sector pair) |
-| 20 | Offline recorder meta |
-| 21–4095 | Offline recorder samples |
+| 20–21 | Detection run (r370) |
+| 22–49 | Free |
+| 50 | Offline recorder meta (r370; 20 before) |
+| 51–4095 | Offline recorder samples (r370; 21–4095 before) |
 
 The stock firmware's littlefs lived on this chip; the regions are claimed (and
 erased) on first use.
@@ -776,34 +787,48 @@ records). The ENERGY SAVE setting picks the checkpoint interval: OFF (RAM only)
 or 5/10/30/60 s. The ENERGY screen shows CHARGE (Ah), ENERGY (Wh) and TIME; OK
 resets them.
 
+**Detection run** (`trigger-core/src/detect_log.rs`): 64-byte records with a CRC-32, each
+the whole state (results so far, step, try). One sector per run, the two taking turns; the
+newest valid record counts. A new run erases the other sector, so the last run's stays
+until then.
+
 **Offline recorder (RECORDER screen)**: calibrated V/I samples, 4 bytes each (u16
-mV, u16 mA, little-endian), 1024 per sector: ~4.17 M samples (~48 days at
+mV, u16 mA, little-endian), 1024 per sector: 4,142,080 samples (~48 days at
 1 s). The interval (SETTINGS: RECORD INTERVAL, 1-2-3-5-10-20-30-60 s) is captured at START;
 RESUME keeps the log's own interval, so a log is single-interval. A log
 interrupted by power loss (no `FEND` mark in the meta) resumes automatically at
 boot. CLEAR erases the meta, then one used sector per main-loop tick (UI stays
 live).
 
-Meta sector, format version 2 (r360):
+Meta sector, format version 3 (r370, `settings-core/src/rec_log.rs`):
 
 | Offset | Content |
 |---|---|
 | 0..3 | `FNRL` |
-| 4 | version the log was started with (1 or 2) |
+| 4 | version the log was started with (1 to 3) |
 | 5 | interval, seconds |
 | 6..7 | 0 |
 | 8..11 | `FEND` after an explicit stop, else blank |
-| 12 | 2 = the marks are valid; blank in a version 1 log |
-| 13..15 | blank |
-| 16..4090 | marks: one bit per 128 samples, lowest bit first, cleared once they are written |
+| 12 | 2 or 3 = the marks are valid; blank in a version 1 log |
+| 13 | in an old log: not blank = its first sectors are copied |
+| 14..15 | blank |
+| 16..4060 | marks: one bit per 128 samples, lowest bit first, cleared once they are written |
 
 At boot the marks give the count to 128 samples and a scan of the next 128 gives
 the rest. The next sample sector is erased before the mark that completes a
-sector, so that scan never meets old data. A version 1 log (no marks) is
-migrated at its first boot: the count comes from a walk over the sectors from
-the first one, and the marks and byte 12 go into bytes version 1 left blank, so
-nothing is erased. Byte 4 of a migrated log stays 1 until RESUME rewrites the
-meta. Older firmware still reads a version 2 log, but does not update the marks.
+sector, so that scan never meets old data.
+
+Samples start at sector 4066, go up to 4095 and continue in 51..4065. So the move of a
+version 1 or 2 log (meta in 20, samples from 21) leaves samples from sector 51 on where they
+are and copies only the first 30 sectors, 21–50, to 4066–4095:
+copy, note that in the old meta, write the new meta, retire the old one. One sector per
+main-loop tick after the first boot (`REC MOVING`), and a power cut at any point is taken up
+at the next boot. A log too long for the smaller area loses its newest samples, which the
+console says. A failed move (`REC MOVE FAILED`) leaves the old log alone and is tried again
+at the next boot; until it is done, no detection run can start.
+
+Firmware before r370 does not see a version 3 log. A log it starts in the old place
+wins at the next boot of r370, and replaces the version 3 one.
 
 Export: console `ri` / `rd <first> <count>`, or
 `python tools/fnb58-rec-export.py out.csv` (columns t_s, v_v, a_a, w_w).

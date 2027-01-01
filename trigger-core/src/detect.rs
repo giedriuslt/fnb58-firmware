@@ -10,26 +10,26 @@
 
 use crate::single_wire::output_reached;
 
-/// The probed protocols, in the order of the run. UFCS comes before AFC: a
-/// charger was seen to cut its output for 0.7 s on every UFCS handshake after an
-/// AFC one, until it restarts (8 of 8; 0 of 15 without AFC), and without a PC
-/// that restarts the tester. AFC comes before FCP and SCP: another charger takes
-/// no AFC after those.
+/// The probed protocols, in the order of the run. AFC comes before FCP and SCP:
+/// a charger was seen to take no AFC after those. UFCS is last (r370): another
+/// charger cuts its output for 0.7 s on a UFCS handshake after an AFC one (8 of
+/// 8), which without a PC restarts the tester. The step's second try, also after
+/// that restart ([`after_restart`]), then finds a charger that has forgotten it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Probe {
     Qc2,
     Qc3,
-    Ufcs,
     Afc,
     Fcp,
     Scp,
+    Ufcs,
 }
 
 pub const PROBES: usize = 6;
 
 impl Probe {
     pub const ALL: [Self; PROBES] =
-        [Self::Qc2, Self::Qc3, Self::Ufcs, Self::Afc, Self::Fcp, Self::Scp];
+        [Self::Qc2, Self::Qc3, Self::Afc, Self::Fcp, Self::Scp, Self::Ufcs];
 
     pub fn index(self) -> usize {
         self as usize
@@ -118,8 +118,12 @@ pub struct Seen {
     pub info: Option<Info>,
     pub dp_mv: u16,
     pub dm_mv: u16,
-    /// This charger has seen an AFC request since it was powered.
-    pub afc_used: bool,
+    /// The Quick Charge handshake saw D+ and D- shorted in the charger, or not.
+    pub short: Option<bool>,
+    /// The latest [`Detector::revision`] that is in flash.
+    pub saved: u32,
+    /// The flash did not take it.
+    pub save_failed: bool,
 }
 
 /// What a charger lists, in 100 mV / 100 mA / W. FCP: up to three levels and
@@ -161,8 +165,6 @@ pub enum Verdict {
     Broken,
     /// It cut its output, twice.
     Cut,
-    /// UFCS, not tried because AFC was used: see [`Probe`].
-    Replug,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -181,6 +183,8 @@ pub enum End {
     Gone,
     /// VBUS did not go back down to 5 V.
     High,
+    /// The step could not be written to flash, so it was not run.
+    Store,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +223,15 @@ const GRACE_MS: u64 = 1_500;
 /// QC 3.0 steps follow each other in 0.1 s, a corrected one in about 0.6 s: an
 /// output that has not moved for this long is at the charger's limit.
 const STALL_MS: u64 = 2_500;
+/// A restart of the tester goes on with the run after this pause: the charger,
+/// and what is connected to it, may not be the same any more.
+const RESUME_MS: u64 = 3_000;
+/// The pause ends the run on more than this.
+pub const RESUME_LOAD_MA: u32 = 20;
+/// Tries per step, those before a restart included.
+const TRIES: u8 = 2;
+/// Longest wait for the flash (the recorder's move may still run at boot).
+const STORE_MS: u64 = 10_000;
 /// Less than half a step is no movement.
 const MOVED_MV: u16 = 100;
 
@@ -235,13 +248,23 @@ pub struct Detector {
     phase: Phase,
     /// The probe that runs or comes next; PROBES = all done.
     step: usize,
-    /// The running probe's second try.
-    again: bool,
+    /// How often the step was begun, the current time included.
+    tries: u8,
+    /// The step is begun in flash, or being written, since when.
+    begun: Option<u64>,
+    /// The next level, which waits for the flash, since when.
+    raising: Option<(usize, u64)>,
+    /// After a restart: its pause is not over.
+    resuming: bool,
+    /// Counts what is to be written.
+    revision: u32,
     /// The running probe's place in its [`Probe::targets_mv`].
     level: usize,
     /// What it has proven so far: the highest output, and the levels.
     top_mv: u16,
     levels: [u8; 4],
+    /// The same over both tries, for a step that ends in a restart.
+    kept: (u16, [u8; 4]),
     /// The output when it last moved, and when.
     moved: (u16, u64),
     /// Ends the run at the next rest.
@@ -253,8 +276,7 @@ pub struct Detector {
     apple: Option<u8>,
     /// D+ and D- it was read from.
     idle_mv: Option<(u16, u16)>,
-    /// This charger's UFCS answer, for the runs after AFC was used.
-    ufcs: Option<Verdict>,
+    short: Option<bool>,
 }
 
 impl Default for Detector {
@@ -268,10 +290,15 @@ impl Detector {
         Self {
             phase: Phase::Off,
             step: 0,
-            again: false,
+            tries: 0,
+            begun: None,
+            raising: None,
+            resuming: false,
+            revision: 0,
             level: 0,
             top_mv: 0,
             levels: [0; 4],
+            kept: (0, [0; 4]),
             moved: (0, 0),
             ending: None,
             stop: false,
@@ -280,7 +307,7 @@ impl Detector {
             verdicts: [Verdict::Untested; PROBES],
             apple: None,
             idle_mv: None,
-            ufcs: None,
+            short: None,
         }
     }
 
@@ -321,12 +348,84 @@ impl Detector {
         self.idle_mv
     }
 
+    /// The dedicated port's sign on the data lines, as kws-x1 tells it: `None`
+    /// before a run has read them.
+    pub fn dcp(&self) -> Option<Dcp> {
+        let (dp, dm) = self.idle_mv?;
+        if BIAS_MV.contains(&dp) && BIAS_MV.contains(&dm) {
+            return Some(Dcp::Bias);
+        }
+        self.short.map(|short| if short { Dcp::Short } else { Dcp::No })
+    }
+
+    /// Seconds until the run goes on after a restart; 0 = it does not wait.
+    pub fn resumes_in(&self, now_ms: u64) -> u8 {
+        let Phase::Rest { steady, .. } = self.phase else {
+            return 0;
+        };
+        if !self.resuming {
+            return 0;
+        }
+        let left = RESUME_MS.saturating_sub(steady.map_or(0, |from| now_ms.saturating_sub(from)));
+        left.div_ceil(1_000).max(1) as u8
+    }
+
+    /// The pause after a restart: nothing is asked yet.
+    pub fn resuming(&self) -> bool {
+        self.resuming
+    }
+
+    /// Changes whenever [`Self::state`] is to be written. A step is begun, and a
+    /// voltage raised, only after that is done ([`Seen::saved`]).
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    pub fn state(&self) -> State {
+        State {
+            running: self.running(),
+            step: self.step as u8,
+            tries: self.tries,
+            kept: self.kept,
+            end: self.end,
+            verdicts: self.verdicts,
+            idle_mv: self.idle_mv,
+            short: self.short,
+        }
+    }
+
+    /// Go on with the run a restart of the tester broke off, from what
+    /// [`after_restart`] made of it, or show its results when that ended it.
+    pub fn restore(&mut self, state: &State, now_ms: u64) {
+        if self.running() {
+            return;
+        }
+        *self = Self {
+            step: usize::from(state.step).min(PROBES),
+            tries: state.tries,
+            // That try is in flash already.
+            begun: state.running.then_some(now_ms),
+            resuming: state.running,
+            kept: state.kept,
+            end: state.end,
+            verdicts: state.verdicts,
+            idle_mv: state.idle_mv,
+            apple: state.idle_mv.and_then(|(dp, dm)| apple(dp, dm)),
+            short: state.short,
+            revision: self.revision,
+            ..Self::new()
+        };
+        if state.running {
+            self.phase = Phase::Rest { since: now_ms, steady: None };
+        }
+    }
+
     /// Start over. A trigger that still runs is stopped first.
     pub fn start(&mut self, seen: &Seen) {
         if self.running() {
             return;
         }
-        *self = Self { ufcs: self.ufcs.filter(|_| seen.afc_used), ..Self::new() };
+        *self = Self { revision: self.revision, ..Self::new() };
         self.end = if seen.pd {
             End::Pd
         } else if seen.load_ma > LOAD_MA {
@@ -353,7 +452,7 @@ impl Detector {
     /// charger that restarts its output looks the same; [`End::Gone`]).
     pub fn forget(&mut self) {
         if !self.running() {
-            *self = Self::new();
+            *self = Self { revision: self.revision, ..Self::new() };
         }
     }
 
@@ -362,6 +461,7 @@ impl Detector {
             return;
         }
         self.ending = Some(end);
+        (self.begun, self.raising) = (None, None);
         if let Phase::Ask { .. } = self.phase {
             self.verdicts[self.step] = Verdict::Untested;
             self.stop = true;
@@ -372,6 +472,8 @@ impl Detector {
     fn off(&mut self, end: End) {
         self.phase = Phase::Off;
         self.end = end;
+        self.resuming = false;
+        self.revision += 1;
         // Ended before a second try.
         for verdict in &mut self.verdicts {
             if *verdict == Verdict::Testing {
@@ -392,34 +494,28 @@ impl Detector {
             }
             _ => false,
         };
-        if retry && !self.again {
-            self.again = true;
-        } else {
-            if self.step == Probe::Ufcs.index()
-                && matches!(verdict, Verdict::Found { .. } | Verdict::No)
-            {
-                self.ufcs = Some(verdict);
-            }
+        if !retry || self.tries >= TRIES {
             self.verdicts[self.step] = verdict;
             self.step += 1;
-            self.again = false;
+            self.tries = 0;
+            self.kept = (0, [0; 4]);
         }
+        (self.begun, self.raising) = (None, None);
+        self.revision += 1;
         self.stop = !seen.idle;
         self.phase = Phase::Rest { since: seen.now_ms, steady: None };
     }
 
     pub fn poll(&mut self, seen: &Seen) -> Action {
         if !self.running() {
-            if !seen.afc_used {
-                self.ufcs = None;
-            }
             return Action::None;
         }
         let now = seen.now_ms;
-        if seen.pd {
+        // Right after a restart the PD listener may still be busy.
+        if seen.pd && !self.resuming {
             self.finish(End::Pd, now);
         }
-        if seen.load_ma > LOAD_MA {
+        if seen.load_ma > if self.resuming { RESUME_LOAD_MA } else { LOAD_MA } {
             if now.saturating_sub(*self.load_since.get_or_insert(now)) >= LOAD_MS {
                 self.finish(End::Load, now);
             }
@@ -430,12 +526,17 @@ impl Detector {
             self.finish(End::Overvoltage, now);
         }
         if let Phase::Ask { since, session, at } = self.phase {
-            let level = self.level;
-            self.ask(since, session, at, seen);
-            if let Some(probe) = self.asking()
-                && self.level != level
-            {
-                return Action::Raise(probe);
+            match (self.raising, self.asking()) {
+                (Some((level, from)), Some(probe)) => match self.stored(from, seen) {
+                    Some(true) => {
+                        self.raising = None;
+                        self.request(level, seen);
+                        return Action::Raise(probe);
+                    }
+                    Some(false) => self.finish(End::Store, now),
+                    None => {}
+                },
+                _ => self.ask(since, session, at, seen),
             }
         }
         if core::mem::take(&mut self.stop) {
@@ -444,17 +545,26 @@ impl Detector {
         let Phase::Rest { since, steady } = self.phase else {
             return Action::None;
         };
-        if !seen.idle || !DEFAULT_MV.contains(&seen.vbus_mv) {
+        let busy = self.resuming && seen.pd;
+        if !seen.idle || busy || !DEFAULT_MV.contains(&seen.vbus_mv) {
             self.phase = Phase::Rest { since, steady: None };
             if now.saturating_sub(since) >= RETURN_MS {
-                let end = if seen.vbus_mv > *DEFAULT_MV.end() { End::High } else { End::Gone };
+                let end = match seen.vbus_mv {
+                    _ if busy => End::Pd,
+                    mv if mv > *DEFAULT_MV.end() => End::High,
+                    _ => End::Gone,
+                };
                 self.off(self.ending.unwrap_or(end));
             }
             return Action::None;
         }
         let from = steady.unwrap_or(now);
         self.phase = Phase::Rest { since, steady: Some(from) };
-        let rest = if self.ending.is_some() { END_REST_MS } else { REST_MS };
+        let rest = match (self.ending, self.resuming) {
+            (Some(_), _) => END_REST_MS,
+            (None, true) => RESUME_MS,
+            (None, false) => REST_MS,
+        };
         if now.saturating_sub(from) < rest {
             return Action::None;
         }
@@ -466,20 +576,41 @@ impl Detector {
             self.off(End::Done);
             return Action::None;
         };
-        if self.step == 0 && !self.again {
+        if self.idle_mv.is_none() {
             self.apple = apple(seen.dp_mv, seen.dm_mv);
             self.idle_mv = Some((seen.dp_mv, seen.dm_mv));
         }
-        if probe == Probe::Ufcs && seen.afc_used {
-            self.verdicts[self.step] = self.ufcs.unwrap_or(Verdict::Replug);
-            self.step += 1;
-            self.again = false;
-            return Action::None;
-        }
         self.verdicts[self.step] = Verdict::Testing;
+        // First into flash: should the tester restart, it knows what it did.
+        // After a restart that is done already ([`after_restart`]).
+        if !core::mem::take(&mut self.resuming) {
+            let Some(from) = self.begun else {
+                self.tries += 1;
+                self.revision += 1;
+                self.begun = Some(now);
+                return Action::None;
+            };
+            match self.stored(from, seen) {
+                Some(true) => {}
+                Some(false) => {
+                    self.finish(End::Store, now);
+                    return Action::None;
+                }
+                None => return Action::None,
+            }
+        }
         (self.top_mv, self.levels) = (0, [0; 4]);
         self.request(0, seen);
         Action::Start(probe)
+    }
+
+    /// The latest revision, waited for since `from`, is in flash (false: it will
+    /// not be).
+    fn stored(&self, from: u64, seen: &Seen) -> Option<bool> {
+        if seen.saved == self.revision {
+            return Some(true);
+        }
+        (seen.save_failed || seen.now_ms.saturating_sub(from) >= STORE_MS).then_some(false)
     }
 
     fn request(&mut self, level: usize, seen: &Seen) {
@@ -500,6 +631,10 @@ impl Detector {
                 if probe.levels() {
                     self.levels[self.level] = Info::hundreds(self.target_mv());
                 }
+                self.kept.0 = self.kept.0.max(self.top_mv);
+                for (kept, level) in self.kept.1.iter_mut().zip(self.levels) {
+                    *kept = level.max(*kept);
+                }
             }
             Some(verdict) if self.level == 0 => return self.settle(verdict, seen),
             // The steps ended at the charger's limit.
@@ -508,7 +643,9 @@ impl Detector {
         }
         // A QC 2.0 charger without 12 V may still have 20 V.
         if more && (miss.is_none() || probe == Probe::Qc2 && miss == Some(Verdict::Refused)) {
-            return self.request(next, seen);
+            self.raising = Some((next, seen.now_ms));
+            self.revision += 1;
+            return;
         }
         let info = if probe.levels() {
             Info(self.levels)
@@ -521,6 +658,9 @@ impl Detector {
     fn ask(&mut self, since: u64, session: Session, at: u64, seen: &Seen) {
         let probe = Probe::ALL[self.step];
         let now = seen.now_ms;
+        if probe == Probe::Qc2 {
+            self.short = seen.short.or(self.short);
+        }
         let at = if session == seen.session { at } else { now };
         self.phase = Phase::Ask { since, session: seen.session, at };
         let held = now.saturating_sub(at);
@@ -577,6 +717,63 @@ impl Detector {
         self.leveled(probe, Some(verdict), seen);
     }
 }
+
+/// A run as it is kept in flash ([`crate::detect_log`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    pub running: bool,
+    /// The step that runs or comes next, and how often it was begun.
+    pub step: u8,
+    pub tries: u8,
+    /// What the step has proven so far: the highest output, and the levels.
+    pub kept: (u16, [u8; 4]),
+    pub end: End,
+    pub verdicts: [Verdict; PROBES],
+    pub idle_mv: Option<(u16, u16)>,
+    pub short: Option<bool>,
+}
+
+/// What is left of a run that a restart of the tester broke off. To be written
+/// before anything else is done with it: every restart then uses up one try, so
+/// there are at most [`TRIES`] x [`PROBES`] of them.
+pub fn after_restart(mut state: State) -> State {
+    let step = usize::from(state.step);
+    if !state.running || step >= PROBES {
+        return State { running: false, end: End::Done, ..state };
+    }
+    if state.tries < TRIES {
+        state.tries += 1;
+        return state;
+    }
+    let (mv, levels) = state.kept;
+    state.verdicts[step] = if mv == 0 {
+        Verdict::Cut
+    } else {
+        let info = if Probe::ALL[step].levels() { Info(levels) } else { Info::default() };
+        Verdict::Found { mv, info }
+    };
+    state.step += 1;
+    state.tries = 1;
+    state.kept = (0, [0; 4]);
+    if usize::from(state.step) == PROBES {
+        (state.running, state.end, state.tries) = (false, End::Done, 0);
+    }
+    state
+}
+
+/// A dedicated charging port's sign on D+ and D-.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dcp {
+    No,
+    /// BC1.2: the two are shorted.
+    Short,
+    /// 1.2 V on both, which some tablet chargers use.
+    Bias,
+}
+
+/// kws-x1's range: TI TPS2514 datasheet, VDP_1.2V / VDM_1.2V 1.12-1.28 V, 3 %
+/// wider for the reading.
+const BIAS_MV: core::ops::RangeInclusive<u16> = 1_086..=1_318;
 
 /// The charging current an Apple divider on the idle lines stands for, in
 /// 100 mA: 2.7 V or 2.0 V on each line. Plain ports divide VBUS with resistors,
@@ -700,10 +897,6 @@ pub fn text(probe: Probe, verdict: Verdict) -> (Text, Tone) {
             t.push(b"OUTPUT CUT");
             Tone::Warn
         }
-        Verdict::Replug => {
-            t.push(b"REPLUG CHARGER");
-            Tone::Warn
-        }
         Verdict::Found { mv, info: Info([a, b, c, w]) } => {
             if probe.lists() {
                 t.range(a.into(), b.into(), c.into());
@@ -759,6 +952,19 @@ pub fn apple_text(amps: Option<u8>, read: bool) -> (Text, Tone) {
     (t, Tone::No)
 }
 
+/// The DCP row.
+pub fn dcp_text(dcp: Option<Dcp>) -> (Text, Tone) {
+    let mut t = Text::new();
+    let (s, tone): (&[u8], _) = match dcp {
+        None => (b"-", Tone::No),
+        Some(Dcp::No) => (b"NO", Tone::No),
+        Some(Dcp::Short) => (b"BC1.2 SHORT", Tone::Yes),
+        Some(Dcp::Bias) => (b"1.2V", Tone::Yes),
+    };
+    t.push(s);
+    (t, tone)
+}
+
 /// The PD PROFILES row: "5/9/12/15/20V 100W" (mV, mA per profile).
 pub fn fixed_text(profiles: impl Iterator<Item = (u16, u16)>) -> Text {
     let mut t = Text::new();
@@ -787,5 +993,6 @@ pub fn end_text(end: End) -> (&'static [u8], Tone) {
         End::Pd => (b"STOPPED: PD ACTIVE", Tone::Warn),
         End::Gone => (b"CHARGER GONE", Tone::Warn),
         End::High => (b"NOT BACK AT 5V", Tone::Warn),
+        End::Store => (b"STOPPED: FLASH ERROR", Tone::Warn),
     }
 }

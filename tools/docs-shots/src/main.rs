@@ -186,7 +186,7 @@ fn main() {
 
     // 21. DETECTION: before, during and after a run on a charger with most of it.
     {
-        use trigger_core::detect::{End, Info, Verdict};
+        use trigger_core::detect::{Dcp, End, Info, Verdict};
         let set = |running, step, end, verdicts| {
             *qc::detect::REPORT.lock().unwrap() =
                 qc::detect::Report {
@@ -196,6 +196,8 @@ fn main() {
                     verdicts,
                     apple: (running || end != End::None).then_some(24),
                     idle_mv: (running || end != End::None).then_some((2_700, 2_700)),
+                    dcp: (running || end != End::None).then_some(Dcp::Short),
+                    resumes_in: 0,
                 };
         };
         let draw = |ui: &mut Ui, lcd: &mut Lcd| block_on(ui.draw_detect(lcd));
@@ -214,19 +216,22 @@ fn main() {
         set(true, 2, End::None, verdicts);
         shoot(&out, "23-detect-running", &mut ui, Screen::Detect, draw);
         verdicts[2..].copy_from_slice(&[
-            Verdict::No,
             hit(Info([90, 120, 0, 0])),
             hit(Info([50, 90, 120, 18])),
             Verdict::Found { mv: 0, info: Info([34, 110, 50, 0]) },
+            Verdict::No,
         ]);
         set(false, 5, End::Done, verdicts);
         shoot(&out, "24-detect-done", &mut ui, Screen::Detect, draw);
         verdicts[2..].copy_from_slice(&[
-            Verdict::Replug,
             Verdict::Refused,
             Verdict::Broken,
             Verdict::Cut,
+            Verdict::No,
         ]);
+        set(true, 4, End::None, verdicts);
+        qc::detect::REPORT.lock().unwrap().resumes_in = 3;
+        shoot(&out, "26-detect-restarted", &mut ui, Screen::Detect, draw);
         set(false, 5, End::Overvoltage, verdicts);
         shoot(&out, "25-detect-odd", &mut ui, Screen::Detect, draw);
         set(false, 0, End::None, [Verdict::Untested; 6]);

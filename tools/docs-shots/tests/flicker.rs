@@ -77,16 +77,16 @@ fn charger(present: bool) {
 fn change(rng: &mut Rng, ui: &mut Ui) {
     match rng.below(16) {
         14 | 15 => {
-            use trigger_core::detect::{End, Info, Verdict};
+            use trigger_core::detect::{Dcp, End, Info, Verdict};
             let ends = [
                 End::None, End::Done, End::Stopped, End::NoInput, End::Load, End::Overvoltage,
-                End::Pd, End::Gone, End::High,
+                End::Pd, End::Gone, End::High, End::Store,
             ];
             let infos = [[0; 4], [50, 90, 120, 18], [90, 120, 200, 0], [34, 200, 50, 0]];
             let found = Verdict::Found { mv: 8_970, info: Info(rng.pick(&infos)) };
             let verdicts = [
                 Verdict::Untested, Verdict::Testing, found, Verdict::Refused, Verdict::No,
-                Verdict::Broken, Verdict::Cut, Verdict::Replug,
+                Verdict::Broken, Verdict::Cut,
             ];
             let mut report = qc::detect::REPORT.lock().unwrap();
             report.verdicts[rng.below(6) as usize] = rng.pick(&verdicts);
@@ -94,6 +94,8 @@ fn change(rng: &mut Rng, ui: &mut Ui) {
             report.step = rng.below(6) as usize;
             report.end = rng.pick(&ends);
             report.apple = rng.pick(&[None, Some(24), Some(5)]);
+            report.dcp = rng.pick(&[None, Some(Dcp::No), Some(Dcp::Short), Some(Dcp::Bias)]);
+            report.resumes_in = rng.pick(&[0, 0, 1, 3]);
             report.idle_mv = rng.pick(&[None, Some((0, 0))]);
             ui.detect_ask = rng.below(3) == 0;
         }

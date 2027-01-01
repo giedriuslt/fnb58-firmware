@@ -1,7 +1,11 @@
-//! r367: whole detection runs against a simulated charger.
+//! r367: whole detection runs against a simulated charger. r370: and with the
+//! tester restarting at any moment of them.
+use settings_core::nor::sim::Sim as Flash;
 use trigger_core::detect::{
-    Action, Detector, End, Info, Probe, Seen, Session, Verdict, Why, apple, apple_text, fixed_text, text,
+    Action, Dcp, Detector, End, Info, Probe, Seen, Session, Verdict, Why, apple, apple_text,
+    dcp_text, fixed_text, text,
 };
+use trigger_core::detect_log::{self, Log};
 
 /// How the charger takes one probe.
 #[derive(Clone, Copy, PartialEq)]
@@ -41,8 +45,14 @@ struct Sim {
     raised: (u64, u16),
     /// The output runs away once this voltage is asked for.
     wild: u16,
-    /// As the firmware keeps it.
+    /// The bench charger: its next UFCS handshake after an AFC one cuts the
+    /// output, which clears this.
+    touchy: bool,
     afc_used: bool,
+    /// The last revision in flash, one tick late; `None`: the flash fails.
+    saved: Option<u32>,
+    lines: (u16, u16),
+    short: Option<bool>,
     started: Vec<Probe>,
 }
 
@@ -65,7 +75,11 @@ impl Sim {
             lacks: 0,
             raised: (0, 0),
             wild: u16::MAX,
+            touchy: false,
             afc_used: false,
+            saved: Some(0),
+            lines: (2_700, 2_700),
+            short: None,
             started: Vec::new(),
         }
     }
@@ -85,6 +99,7 @@ impl Sim {
                 Does::FollowLater => Does::Follow,
                 Does::CutOnce(ms) if first => Does::Cut(ms),
                 Does::CutOnce(_) => Does::Follow,
+                _ if self.touchy && self.afc_used && probe == Probe::Ufcs => Does::Cut(730),
                 does => does,
             };
             if t >= 1_500 {
@@ -143,9 +158,11 @@ impl Sim {
             idle,
             session,
             info,
-            dp_mv: 2_700,
-            dm_mv: 2_700,
-            afc_used: self.afc_used,
+            dp_mv: self.lines.0,
+            dm_mv: self.lines.1,
+            short: self.short,
+            saved: self.saved.unwrap_or(0),
+            save_failed: self.saved.is_none(),
         }
     }
 
@@ -159,6 +176,7 @@ impl Sim {
             Action::Raise(probe) => {
                 assert_eq!(self.asked.map(|(asked, _)| asked), Some(probe));
                 assert!(d.target_mv() > 6_000);
+                assert_eq!(self.saved, Some(d.revision()), "the raise is not in flash");
                 self.raised = (self.now, seen.vbus_mv);
             }
             Action::Start(probe) => {
@@ -167,8 +185,8 @@ impl Sim {
                 self.asked = Some((probe, self.now));
                 self.raised = (0, seen.vbus_mv);
                 self.tries[probe.index()] += 1;
-                // The bench charger cuts its output on this.
-                assert!(probe != Probe::Ufcs || !self.afc_used);
+                assert_eq!(self.saved, Some(d.revision()), "{probe:?} is not in flash");
+                assert!(self.tries[probe.index()] <= 2, "{probe:?} tried more than twice");
                 self.afc_used |= probe == Probe::Afc;
                 self.started.push(probe);
             }
@@ -176,6 +194,9 @@ impl Sim {
         }
         if seen.idle {
             self.asked = self.asked.filter(|&(_, at)| at == self.now);
+        }
+        if self.saved.is_some() {
+            self.saved = Some(d.revision());
         }
         assert!(d.running() || self.asked.is_none(), "the run ended with a request in force");
     }
@@ -213,30 +234,19 @@ fn the_quick_charge_maximum() {
         println!("{cap}: {took} ms");
         assert_eq!(d.end(), End::Done);
         assert_eq!(rows(&d)[..2], [qc2, qc3]);
-        assert_eq!(rows(&d)[3], if cap < 12_000 { "5/9V" } else { "5/9/12V" });
+        assert_eq!(rows(&d)[2], if cap < 12_000 { "5/9V" } else { "5/9/12V" });
         assert_eq!(sim.tries, [1; 6]);
     }
 }
 
-/// After AFC a UFCS handshake may cut the output: the first run's answer stays
-/// until the charger was off.
+/// A charger that cuts its output on UFCS after AFC answers the second time.
 #[test]
-fn ufcs_is_not_asked_after_afc() {
+fn a_ufcs_cut_after_afc_is_tried_again() {
     let (mut d, mut sim) = (Detector::new(), Sim::new([Does::Follow; 6]));
+    sim.touchy = true;
     sim.run(&mut d);
-    let ufcs = d.verdicts()[2];
-    assert!(found(ufcs) && sim.afc_used);
-    sim.run(&mut d);
-    assert_eq!((d.end(), d.verdicts()[2], sim.tries), (End::Done, ufcs, [2, 2, 1, 2, 2, 2]));
-    // Another charger, on which the trigger page used AFC.
-    sim.afc_used = false;
-    sim.tick(&mut d);
-    sim.afc_used = true;
-    sim.run(&mut d);
-    assert_eq!((d.end(), rows(&d)[2].as_str()), (End::Done, "REPLUG CHARGER"));
-    sim.afc_used = false;
-    sim.run(&mut d);
-    assert_eq!((d.verdicts()[2], sim.tries[2]), (ufcs, 2));
+    assert_eq!((d.end(), sim.tries), (End::Done, [1, 1, 1, 1, 1, 2]));
+    assert!(d.verdicts().iter().all(|&v| found(v)));
 }
 
 /// More than 1.5 V above the voltage asked for ends the run.
@@ -278,16 +288,16 @@ fn a_plain_5v_charger() {
 
 #[test]
 fn every_answer_has_its_verdict() {
-    let does = [Does::Follow, Does::Hang, Does::List, Does::Refuse, Does::Ignore, Does::Break];
+    let does = [Does::Follow, Does::Hang, Does::Refuse, Does::Ignore, Does::Break, Does::List];
     let (mut d, mut sim) = (Detector::new(), Sim::new(does));
     sim.run(&mut d);
     let v = d.verdicts();
     assert!(found(v[0]));
     // Asked twice, since QC 2.0 works.
     assert_eq!((v[1], sim.tries[1]), (Verdict::No, 2));
-    assert_eq!((v[3], v[4]), (Verdict::Refused, Verdict::Refused));
-    assert_eq!((v[5], sim.tries[5]), (Verdict::Broken, 2));
-    assert_eq!(v[2], Verdict::Found { mv: 0, info: LIST });
+    assert_eq!((v[2], v[3]), (Verdict::Refused, Verdict::Refused));
+    assert_eq!((v[4], sim.tries[4]), (Verdict::Broken, 2));
+    assert_eq!(v[5], Verdict::Found { mv: 0, info: LIST });
 }
 
 #[test]
@@ -303,13 +313,13 @@ fn a_qc3_miss_is_asked_again() {
 #[test]
 fn a_charger_that_cuts_its_output_is_waited_for() {
     let mut does = [Does::Silent; 6];
-    does[3] = Does::CutOnce(1_700);
-    does[5] = Does::Cut(1_700);
+    does[2] = Does::CutOnce(1_700);
+    does[4] = Does::Cut(1_700);
     let (mut d, mut sim) = (Detector::new(), Sim::new(does));
     sim.run(&mut d);
     assert_eq!(d.end(), End::Done);
-    assert!(found(d.verdicts()[3]));
-    assert_eq!((d.verdicts()[5], sim.tries[5]), (Verdict::Cut, 2));
+    assert!(found(d.verdicts()[2]));
+    assert_eq!((d.verdicts()[4], sim.tries[4]), (Verdict::Cut, 2));
 }
 
 #[test]
@@ -357,7 +367,7 @@ fn an_interruption_at_any_moment_ends_clean() {
         (|sim, _| sim.pd = true, End::Pd),
         (|sim, _| sim.load = 900, End::Load),
     ];
-    let does = [Does::Follow, Does::Hang, Does::List, Does::Break, Does::Follow, Does::Break];
+    let does = [Does::Follow, Does::Hang, Does::Break, Does::Follow, Does::Break, Does::List];
     for (interrupt, end) in breaks {
         for ticks in (0..900).step_by(3) {
             let (mut d, mut sim) = (Detector::new(), Sim::new(does));
@@ -436,4 +446,237 @@ fn row_texts() {
     assert_eq!(row(Probe::Afc, Verdict::Refused), "NO 9V");
     let pd = [(5_000, 3_000), (9_000, 3_000), (12_000, 3_000), (15_000, 3_000), (20_000, 5_000)];
     assert_eq!(fixed_text(pd.into_iter()).bytes(), b"5/9/12/15/20V 100W");
+}
+
+#[test]
+fn dedicated_ports() {
+    let dcp = |lines, short| {
+        let (mut d, mut sim) = (Detector::new(), Sim::new([Does::Silent; 6]));
+        assert_eq!(dcp_text(d.dcp()).0.bytes(), b"-");
+        (sim.lines, sim.short) = (lines, short);
+        sim.run(&mut d);
+        d.dcp()
+    };
+    assert_eq!(dcp((2_700, 2_700), Some(true)), Some(Dcp::Short));
+    assert_eq!(dcp((30, 10), Some(false)), Some(Dcp::No));
+    assert_eq!(dcp((1_200, 1_190), Some(true)), Some(Dcp::Bias));
+    // An open input floats, but not on both lines.
+    assert_eq!(dcp((1_220, 370), Some(false)), Some(Dcp::No));
+}
+
+#[test]
+fn nothing_is_asked_without_the_flash() {
+    let (mut d, mut sim) = (Detector::new(), Sim::new([Does::Follow; 6]));
+    sim.saved = None;
+    sim.run(&mut d);
+    assert_eq!((d.end(), sim.started.len()), (End::Store, 0));
+}
+
+/// The tester with its flash. `boot` is what the firmware does at a restart.
+struct Tester {
+    d: Detector,
+    flash: Flash,
+    log: Log,
+    written: u32,
+    new_run: bool,
+}
+
+impl Tester {
+    fn boot(mut flash: Flash, now: u64) -> Option<Self> {
+        let (log, state) = detect_log::resume(&mut flash).ok()?;
+        let mut d = Detector::new();
+        if let Some(state) = state {
+            d.restore(&state, now);
+        }
+        let written = d.revision();
+        Some(Self { d, flash, log, written, new_run: true })
+    }
+
+    /// False: the power went while writing.
+    fn tick(&mut self, sim: &mut Sim) -> bool {
+        sim.saved = Some(self.written);
+        sim.tick(&mut self.d);
+        let revision = self.d.revision();
+        if revision != self.written {
+            if core::mem::take(&mut self.new_run) && self.log.begin(&mut self.flash).is_err() {
+                return false;
+            }
+            if self.log.append(&mut self.flash, &self.d.state()).is_err() {
+                return false;
+            }
+            self.written = revision;
+        }
+        true
+    }
+}
+
+/// The charger sees the tester go: its lines are free, its output is back.
+fn restart(t: Tester, sim: &mut Sim) -> Option<Tester> {
+    let mut flash = t.flash;
+    flash.left = u32::MAX;
+    sim.asked = None;
+    sim.afc_used = false;
+    sim.now += 3_000;
+    let mut t = Tester::boot(flash, sim.now)?;
+    t.new_run = !t.d.running();
+    Some(t)
+}
+
+fn start(sim: &mut Sim) -> Tester {
+    let mut t = Tester::boot(Flash::default(), sim.now).unwrap();
+    assert!(!t.d.running());
+    let seen = sim.seen(0);
+    t.d.start(&seen);
+    t
+}
+
+/// On charger power: every cut restarts the tester.
+#[test]
+fn a_restart_goes_on_with_the_run() {
+    let (mut sim, mut does) = (Sim::new([Does::Follow; 6]), [Does::Follow; 6]);
+    sim.touchy = true;
+    for always in [false, true] {
+        if always {
+            does[3] = Does::Cut(730);
+            sim = Sim::new(does);
+        }
+        let mut t = start(&mut sim);
+        let mut boots = 0;
+        while t.d.running() {
+            assert!(t.tick(&mut sim));
+            if sim.vbus == 0 {
+                t = restart(t, &mut sim).unwrap();
+                boots += 1;
+                assert!(t.d.resumes_in(sim.now) == 3 && t.d.resuming());
+            }
+        }
+        assert_eq!(t.d.end(), End::Done);
+        let fcp = if always { Verdict::Cut } else { t.d.verdicts()[3] };
+        assert_eq!((boots, t.d.verdicts()[3]), (if always { 2 } else { 1 }, fcp));
+        for i in [0, 1, 2, 4, 5] {
+            assert!(found(t.d.verdicts()[i]), "{i}: {:?}", t.d.verdicts());
+        }
+        assert_eq!(rows(&t.d)[..3], ["5/9/12/20V", "UP TO 20V", "5/9/12V"]);
+        assert_eq!(sim.tries, if always { [1, 1, 1, 2, 1, 1] } else { [1, 1, 1, 1, 1, 2] });
+        // A finished run is not taken up again.
+        assert!(!restart(t, &mut sim).unwrap().d.running());
+    }
+}
+
+/// A charger whose 20 V takes the tester down has still shown 9 and 12 V.
+#[test]
+fn levels_before_a_restart_are_kept() {
+    let mut sim = Sim::new([Does::Follow; 6]);
+    let mut t = start(&mut sim);
+    while t.d.running() {
+        assert!(t.tick(&mut sim));
+        if t.d.asking() == Some(Probe::Qc2) && sim.vbus > 15_000 {
+            t = restart(t, &mut sim).unwrap();
+        }
+    }
+    assert_eq!((t.d.end(), rows(&t.d)[0].as_str(), sim.tries[0]), (End::Done, "5/9/12V", 2));
+}
+
+/// The power goes after any time, and again after any time of every boot: the
+/// run ends, and no step is begun more than twice (`Sim::tick`).
+#[test]
+fn restarts_at_any_moment_end() {
+    let mut most = 0;
+    for first in (1..900).step_by(7) {
+        for again in [0, 1, 30, 62, 64, 90, 100, 130, 200] {
+            let mut sim = Sim::new([Does::Follow; 6]);
+            let mut t = start(&mut sim);
+            let (mut left, mut boots) = (first, 0);
+            while t.d.running() {
+                if left == 0 {
+                    t = restart(t, &mut sim).unwrap();
+                    boots += 1;
+                    left = again;
+                    continue;
+                }
+                left -= 1;
+                assert!(t.tick(&mut sim));
+            }
+            most = most.max(boots);
+            assert!(boots <= 12, "{boots} boots");
+        }
+    }
+    println!("at most {most} boots");
+}
+
+/// And in the middle of every write, at every boot.
+#[test]
+fn restarts_while_writing_end() {
+    for first in 1..60 {
+        for again in 1..6 {
+            let mut sim = Sim::new([Does::Follow; 6]);
+            let mut t = start(&mut sim);
+            t.flash.left = first;
+            t.flash.rng = first * 31 + again;
+            let mut boots = 0;
+            while t.d.running() {
+                if t.tick(&mut sim) {
+                    continue;
+                }
+                boots += 1;
+                assert!(boots <= 13);
+                let Some(next) = restart(t, &mut sim) else { panic!("log unreadable") };
+                t = next;
+                t.flash.left = again;
+            }
+            // Power going while the boot writes its record: no run then.
+            let mut flash = t.flash;
+            flash.left = again;
+            let _ = Tester::boot(flash, sim.now);
+        }
+    }
+}
+
+/// Somebody plugged in something else meanwhile.
+#[test]
+fn a_restart_with_a_device_does_not_go_on() {
+    for (load, pd, vbus, end) in [
+        (60, false, false, End::Load),
+        (0, true, false, End::Pd),
+        (0, false, true, End::Gone),
+    ] {
+        let mut sim = Sim::new([Does::Follow; 6]);
+        let mut t = start(&mut sim);
+        while t.d.asking() != Some(Probe::Qc3) {
+            t.tick(&mut sim);
+        }
+        t = restart(t, &mut sim).unwrap();
+        (sim.load, sim.pd) = (load, pd);
+        if vbus {
+            sim.down_until = u64::MAX;
+        }
+        let asked = sim.started.len();
+        while t.d.running() {
+            assert!(t.tick(&mut sim));
+        }
+        assert_eq!((t.d.end(), sim.started.len()), (end, asked));
+        assert!(!restart(t, &mut sim).unwrap().d.running());
+    }
+}
+
+/// BACK in the pause after a restart.
+#[test]
+fn a_restart_can_be_stopped() {
+    let mut sim = Sim::new([Does::Follow; 6]);
+    let mut t = start(&mut sim);
+    while t.d.asking() != Some(Probe::Afc) {
+        t.tick(&mut sim);
+    }
+    t = restart(t, &mut sim).unwrap();
+    for _ in 0..20 {
+        t.tick(&mut sim);
+    }
+    t.d.abort(sim.now);
+    let asked = sim.started.len();
+    while t.d.running() {
+        assert!(t.tick(&mut sim));
+    }
+    assert_eq!((t.d.end(), sim.started.len()), (End::Stopped, asked));
+    assert!(found(t.d.verdicts()[1]));
+    assert!(!restart(t, &mut sim).unwrap().d.running());
 }

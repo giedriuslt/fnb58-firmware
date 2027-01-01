@@ -11,7 +11,11 @@ pd-protocol.workspace = true
 # r269: the FCP/SCP trigger driver (single_wire) runs the vendored wire layer.
 single-wire-protocols.workspace = true
 
-[dev-dependencies]
-# r346: every legacy row must fit the stored trigger page.
+# r370: the detection log's view of the flash (nor).
 settings-core.workspace = true
+
+[dev-dependencies]
+# r346: every legacy row must fit the stored trigger page. r370: the flash
+# simulator.
+settings-core = { workspace = true, features = ["sim"] }
 usbpd.workspace = true

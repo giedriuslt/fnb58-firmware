@@ -100,7 +100,7 @@ static METER_WAS_OK: core::sync::atomic::AtomicBool =
 /// instead of the bench round number.
 const BUILD: &[u8] = match option_env!("FNB58_VERSION") {
     Some(v) => v.as_bytes(),
-    None => b"r369",
+    None => b"r370",
 };
 /// r363: the least time from the end of one RIPPLE plot to the next.
 const RIPPLE_REST: Duration = Duration::from_millis(60);
@@ -450,9 +450,39 @@ async fn main(spawner: Spawner) {
     // main.rs:1052). The journal keeps only cursor state; the flash is
     // passed per save.
     // r239: the offline recorder's boot recovery — reads the rec meta,
-    // recovers the write cursor, auto-resumes an interrupted log. r360:
-    // also brings a version 1 log to version 2.
+    // recovers the write cursor, auto-resumes an interrupted log. r370: a log
+    // of an older format is moved from the main loop.
     rec::recover(&mut flash);
+    // r370: a detection run that a restart broke off. One try is used up in
+    // flash before anything else, so it can never restart without end.
+    let mut detect_log = None;
+    let mut detect_resumed = None;
+    if !rec::old_log() {
+        match trigger_core::detect_log::resume(&mut flash) {
+            Ok((log, state)) => {
+                detect_log = Some(log);
+                detect_resumed = state;
+            }
+            Err(()) => say(b"[det] log FAIL: no resume\r\n"),
+        }
+    }
+    if let Some(state) = detect_resumed {
+        let mut d = [0u8; 48];
+        let mut n = push_bytes(&mut d, 0, b"[det] restarted in a run: step=");
+        n = push_dec(&mut d, n, u32::from(state.step) + 1);
+        n = push_bytes(&mut d, n, b" try=");
+        n = push_dec(&mut d, n, u32::from(state.tries));
+        n = push_crlf(&mut d, n);
+        say(&d[..n]);
+        qc_task::detect::restore(state);
+        // A page stored for this boot goes first.
+        if boot_screen.is_some() {
+            qc_task::detect::stop();
+            detect_resumed = None;
+        } else {
+            boot_screen = Some((Screen::Detect, 0));
+        }
+    }
     let mut energy_journal = match settings::prepare_energy(&mut flash) {
         settings_core::energy_store::Preparation::Ready => {
             say(b"[en] pair ready
@@ -662,8 +692,9 @@ async fn main(spawner: Spawner) {
                     }
                     ui.selecting = true;
                 }
-                // r367: OK starts it; nothing runs by itself.
-                Screen::Detect => ui.detect_ask = true,
+                // r367: OK starts it; nothing runs by itself. r370: except
+                // the rest of a run that a restart broke off.
+                Screen::Detect => ui.detect_ask = detect_resumed.is_none(),
                 _ => {
                     ui.profiles_edit = true;
                     ui.profiles_sel = 0;
@@ -977,6 +1008,27 @@ async fn main(spawner: Spawner) {
             && !pd_task::BUSY.load(Ordering::Relaxed)
         {
             rec::clear_step(&mut flash);
+        }
+        if rec::state() == rec::MOVING && !pd_task::BUSY.load(Ordering::Relaxed) {
+            rec::move_step(&mut flash);
+        }
+        // r370: the detection run waits for its record. Before its first one
+        // the log's other sector is erased, with the lines still released.
+        if !rec::old_log()
+            && !pd_task::BUSY.load(Ordering::Relaxed)
+            && let Some(record) = qc_task::detect::record()
+        {
+            if detect_log.is_none() {
+                detect_log = trigger_core::detect_log::open(&mut flash).ok().map(|(log, _)| log);
+            }
+            let ok = detect_log.as_mut().is_some_and(|log| {
+                (!record.new_run || log.begin(&mut flash).is_ok())
+                    && log.append(&mut flash, &record.state).is_ok()
+            });
+            if !ok {
+                sender.push(b"[det] log write FAIL\r\n");
+            }
+            qc_task::detect::recorded(record.revision, ok);
         }
         if ui.screen == Screen::Rec && !pd_task::BUSY.load(Ordering::Relaxed) {
             ui.draw_rec(&mut lcd).await;
@@ -1879,7 +1931,7 @@ async fn main(spawner: Spawner) {
                             }
                         }
                         (_, b"CLEAR")
-                            if state == rec::RUNNING || state == rec::STOPPED =>
+                            if matches!(state, rec::RUNNING | rec::STOPPED | rec::MOVE_FAILED) =>
                         {
                             rec::clear_begin(&mut flash);
                         }
@@ -3239,6 +3291,8 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 rec::NO_LOG => b"idle",
                 rec::RUNNING => b"run",
                 rec::STOPPED => b"stop",
+                rec::MOVING => b"moving",
+                rec::MOVE_FAILED => b"movefail",
                 _ => b"clear",
             };
             let mut d = [0u8; 64];
@@ -3253,7 +3307,7 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
             n = push_dec(
                 &mut d,
                 n,
-                crate::rec::REC_FIRST + count / crate::rec::SAMPLES_PER_SECTOR,
+                rec::sector(count / rec::SAMPLES_PER_SECTOR),
             );
             n = push_bytes(&mut d, n, b"\r\n");
             send_direct(&d[..n]);
@@ -3284,7 +3338,9 @@ fn run_flash_command(flash: &mut flash::Flash, cmd: &[u8], sender: &mut Sender) 
                 got += 1;
             }
             let total = rec::count();
-            if got != 2 || rec::state() == rec::NO_LOG {
+            if rec::old_log() {
+                sender.push(b"[rec] ERR old log not moved\r\n");
+            } else if got != 2 || rec::state() == rec::NO_LOG {
                 sender.push(b"[rec] ERR args (rd <first> <count>)\r\n");
             } else if vals[0] >= total {
                 sender.push(b"[rec] ERR past end\r\n");

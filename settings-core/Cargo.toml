@@ -5,3 +5,7 @@ edition = "2024"
 description = "Settings store record format for the FNB58 (kws-x1's rotating KWST records) — pure logic, no hardware."
 license = "MIT OR Apache-2.0"
 publish = false
+
+[features]
+# The flash simulator of nor.rs, for other crates' host tests.
+sim = []

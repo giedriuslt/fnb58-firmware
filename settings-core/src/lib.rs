@@ -21,7 +21,9 @@ pub mod calibration;
 pub mod energy;
 pub mod energy_store;
 pub mod flow;
+pub mod nor;
 pub mod power_history;
+pub mod rec_log;
 pub mod ring;
 
 use calibration::Found;

@@ -400,7 +400,7 @@ pub mod qc_task {
     /// qc_task/detect.rs: what a detection run published.
     pub mod detect {
         use std::sync::Mutex;
-        use trigger_core::detect::{End, PROBES, Verdict};
+        use trigger_core::detect::{Dcp, End, PROBES, Verdict};
 
         #[derive(Clone, Copy)]
         pub struct Report {
@@ -410,6 +410,8 @@ pub mod qc_task {
             pub verdicts: [Verdict; PROBES],
             pub apple: Option<u8>,
             pub idle_mv: Option<(u16, u16)>,
+            pub dcp: Option<Dcp>,
+            pub resumes_in: u8,
         }
 
         pub static REPORT: Mutex<Report> = Mutex::new(Report {
@@ -419,6 +421,8 @@ pub mod qc_task {
             verdicts: [Verdict::Untested; PROBES],
             apple: None,
             idle_mv: None,
+            dcp: None,
+            resumes_in: 0,
         });
 
         pub fn report() -> Report {
@@ -824,8 +828,9 @@ pub mod rec {
     pub const RUNNING: u8 = 1;
     pub const STOPPED: u8 = 2;
     pub const CLEARING: u8 = 3;
+    pub const MOVING: u8 = 4;
+    pub const MOVE_FAILED: u8 = 5;
     pub const SAMPLES_PER_SECTOR: u32 = 1024;
-    pub const REC_FIRST: u32 = 21;
     pub static STATE: AtomicU8 = AtomicU8::new(NO_LOG);
     pub static COUNT: AtomicU32 = AtomicU32::new(0);
     pub static INTERVAL: AtomicU8 = AtomicU8::new(1);
@@ -844,13 +849,14 @@ pub mod rec {
         count().div_ceil(SAMPLES_PER_SECTOR)
     }
     pub fn capacity() -> u32 {
-        (4096 - REC_FIRST) * SAMPLES_PER_SECTOR
+        settings_core::rec_log::CAPACITY
     }
 pub fn menu(state: u8) -> &'static [&'static [u8]] {
     match state {
         NO_LOG => &[b"START"],
         RUNNING => &[b"STOP", b"CLEAR"],
         STOPPED => &[b"RESUME", b"CLEAR"],
+        MOVE_FAILED => &[b"CLEAR"],
         _ => &[],
     }
 }

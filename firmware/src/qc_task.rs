@@ -559,6 +559,7 @@ pub async fn run() {
     log(b"[qc] task up\r\n");
     let mut state = State::Off;
     let mut detector = trigger_core::detect::Detector::new();
+    let mut written = detector.revision();
     loop {
         let now = now_ms();
         // PA3 = D+ tap, PA2 = D− tap (user trace: 1 kΩ series each).
@@ -630,9 +631,12 @@ pub async fn run() {
             forget_charger();
             detector.forget();
         }
-        detect::publish(&detector);
-        crate::pd_task::LEGACY_ACTIVE
-            .store(!matches!(state, State::Off) || detector.running(), Ordering::Relaxed);
+        detect::publish(&detector, now, &mut written);
+        // r370: in the pause after a restart the PD listener still listens.
+        crate::pd_task::LEGACY_ACTIVE.store(
+            !matches!(state, State::Off) || detector.running() && !detector.resuming(),
+            Ordering::Relaxed,
+        );
         UFCS_EXCHANGE.store(
             matches!(&state, State::Ufcs(u) if u.exchanging()),
             Ordering::Relaxed,
@@ -1292,14 +1296,12 @@ fn update(
         }
         State::AfcDetecting { target, direct } if AFC_PROBE.swap(false, Ordering::Relaxed) => {
             let _ = direct;
-            detect::AFC_USED.store(true, Ordering::Relaxed);
             afc_probe(afc_voltage(target).byte());
             release_lines();
             STATE.store(STATE_OFF, Ordering::Relaxed);
             State::Off
         }
         State::AfcDetecting { target, direct } => {
-            detect::AFC_USED.store(true, Ordering::Relaxed);
             // One identification exchange (blocking; the crate's retry
             // policy bounds it, ~60 ms worst case).
             let mut phy = DmWire::new();
